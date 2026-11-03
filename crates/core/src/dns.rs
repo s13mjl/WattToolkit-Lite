@@ -114,6 +114,12 @@ pub fn dns_servers() -> Vec<&'static str> {
 /// compromised resolver cannot pin a poisoned address for an unbounded time.
 const CACHE_TTL_CAP: Duration = Duration::from_secs(594);
 
+/// The original pins every DoH answer for 9.9 minutes regardless of its TTL.
+/// GitHub's A records carry very short TTLs, so honouring them literally made
+/// the proxy query DoH again on almost every page load. Keep a floor (still
+/// refreshing sooner than the original) while capping poisoned long TTLs.
+const CACHE_TTL_FLOOR: Duration = Duration::from_secs(300);
+
 /// Hard bound on live entries. Nothing evicts on its own (there is no
 /// background task), so a long-running proxy would otherwise grow this map
 /// until the process exits; once the bound is hit, expired entries are dropped.
@@ -173,7 +179,9 @@ fn cache_ttl(min_ttl_secs: u32) -> Duration {
     if min_ttl_secs == 0 {
         CACHE_TTL_CAP
     } else {
-        Duration::from_secs(u64::from(min_ttl_secs)).min(CACHE_TTL_CAP)
+        Duration::from_secs(u64::from(min_ttl_secs))
+            .max(CACHE_TTL_FLOOR)
+            .min(CACHE_TTL_CAP)
     }
 }
 
@@ -986,8 +994,12 @@ mod tests {
     }
 
     #[test]
-    fn cache_ttl_uses_the_response_ttl_capped_by_the_original_nine_minutes() {
-        assert_eq!(cache_ttl(60), Duration::from_secs(60));
+    fn cache_ttl_applies_the_floor_and_the_original_nine_minute_cap() {
+        // GitHub's A records carry TTLs far below 5 minutes; pinning them for a
+        // short while mirrors the original's fixed 9.9-minute DoH cache without
+        // re-querying on every page load.
+        assert_eq!(cache_ttl(60), CACHE_TTL_FLOOR);
+        assert_eq!(cache_ttl(301), Duration::from_secs(301));
         assert_eq!(cache_ttl(3600), CACHE_TTL_CAP);
         assert_eq!(cache_ttl(0), CACHE_TTL_CAP);
     }

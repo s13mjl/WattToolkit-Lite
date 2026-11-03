@@ -557,8 +557,8 @@ const UPSTREAM_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 /// data at all. Waiting the full 15 s `RESPONSE_HEAD_TIMEOUT` on such an edge
 /// makes the browser give up before the working edge is ever tried; 6 s covers
 /// a normal trans-Pacific TTFB and leaves room for two more candidates inside
-/// the overall budget.
-const FAST_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// the overall budget (the previous 3 s aborted healthy-but-slow GitHub edges).
+const FAST_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Connect+TLS budget for a non-final accelerated attempt. A censored edge can
 /// also blackhole the TCP/TLS phase, and the original 10 s per-endpoint budget
@@ -707,14 +707,16 @@ struct PooledUpstream {
     /// Established without SNI (`TlsSniPattern.None`).
     no_sni: bool,
     /// When the previous response completed. An upstream idle longer than
-    /// `POOL_IDLE_TIMEOUT` is not reused: GitHub/edge keep-alive timeouts are
-    /// shorter than a user's think time, and a dead socket must not turn into a
-    /// failed POST (which cannot be replayed safely).
+    /// `POOL_IDLE_TIMEOUT` is not reused: a dead socket must not turn into a
+    /// failed POST (which cannot be replayed safely). The original handler
+    /// lifetime is 10 s on first use and 100 s afterwards, so 100 s matches its
+    /// steady-state reuse window (the earlier 15 s forced a new TCP+TLS
+    /// handshake for every burst of page assets).
     returned_at: std::time::Instant,
     stream: tokio_rustls::client::TlsStream<TcpStream>,
 }
 
-const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
 
 /// Process-wide pool of idle upstream connections.
 ///
@@ -765,16 +767,12 @@ fn upstream_pool() -> UpstreamPool {
 
 /// Upstream stream, response head and the body byte(s) already read by the
 /// body-start probe (`stream_response_body` serves them before the stream).
-type UpstreamAnswer = (
-    tokio_rustls::client::TlsStream<TcpStream>,
-    http1::ResponseHead,
-    Vec<u8>,
-);
+type UpstreamAnswer = (UpstreamStream, http1::ResponseHead, Vec<u8>);
 
 /// A winning hedged answer: stream, head, probed body prefix, endpoint, SNI
 /// label and whether SNI was omitted.
 type HedgeAnswer = (
-    tokio_rustls::client::TlsStream<TcpStream>,
+    UpstreamStream,
     http1::ResponseHead,
     Vec<u8>,
     SocketAddr,
@@ -812,6 +810,461 @@ impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Upstream HTTP/2
+//
+// The original `ReverseProxyHttpClientHandler` sets
+// `EnableMultipleHttp2Connections = true` and forwards with the client's HTTP
+// version, so one TLS+h2 connection services many concurrent requests. This
+// module provides the same behaviour for the upstream leg; the h1 path above
+// stays as the fallback for origins that do not negotiate h2.
+// ---------------------------------------------------------------------------
+
+const H2_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
+const H2_POOL_MAX: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+struct H2Key {
+    /// Requested hostname; the pool is per origin, like `LifeTimeKey`.
+    host: String,
+    port: u16,
+    /// SNI actually sent, or empty when SNI was suppressed.
+    sni: String,
+    no_sni: bool,
+}
+
+struct H2Pooled {
+    id: u64,
+    key: H2Key,
+    send: h2::client::SendRequest<bytes::Bytes>,
+    returned_at: std::time::Instant,
+}
+
+fn h2_pool() -> &'static Mutex<Vec<H2Pooled>> {
+    static POOL: OnceLock<Mutex<Vec<H2Pooled>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn h2_next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Take a clone of a live pooled h2 connection. The entry stays in the pool so
+/// concurrent requests can multiplex over the same connection.
+fn h2_pool_take<F: Fn(&H2Key) -> bool>(
+    matches: F,
+) -> Option<(u64, H2Key, h2::client::SendRequest<bytes::Bytes>)> {
+    let mut pool = h2_pool().lock().unwrap();
+    pool.retain(|entry| entry.returned_at.elapsed() < H2_POOL_IDLE_TIMEOUT);
+    let index = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| matches(&entry.key))
+        .max_by_key(|(_, entry)| entry.returned_at)
+        .map(|(index, _)| index)?;
+    pool[index].returned_at = std::time::Instant::now();
+    let entry = &pool[index];
+    Some((entry.id, entry.key.clone(), entry.send.clone()))
+}
+
+fn h2_pool_publish(id: u64, key: H2Key, send: h2::client::SendRequest<bytes::Bytes>) {
+    let mut pool = h2_pool().lock().unwrap();
+    pool.retain(|entry| entry.returned_at.elapsed() < H2_POOL_IDLE_TIMEOUT);
+    if let Some(entry) = pool.iter_mut().find(|entry| entry.id == id) {
+        entry.returned_at = std::time::Instant::now();
+        return;
+    }
+    pool.push(H2Pooled {
+        id,
+        key,
+        send,
+        returned_at: std::time::Instant::now(),
+    });
+    if pool.len() > H2_POOL_MAX {
+        let oldest = pool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.returned_at)
+            .map(|(index, _)| index);
+        if let Some(index) = oldest {
+            pool.remove(index);
+        }
+    }
+}
+
+fn h2_pool_touch(id: u64) {
+    if let Ok(mut pool) = h2_pool().lock() {
+        if let Some(entry) = pool.iter_mut().find(|entry| entry.id == id) {
+            entry.returned_at = std::time::Instant::now();
+        }
+    }
+}
+
+fn h2_pool_remove(id: u64) {
+    if let Ok(mut pool) = h2_pool().lock() {
+        pool.retain(|entry| entry.id != id);
+    }
+}
+
+enum H2BodyMode {
+    Empty,
+    Length(u64),
+    Chunked,
+}
+
+/// A response read from an upstream h2 stream, re-framed as an HTTP/1.1 body.
+///
+/// The rest of the proxy (body probe, client h1 relay, client h2 relay) already
+/// understands h1 framing, so an h2 response is presented as either
+/// `Content-Length` bytes or chunked frames. No body bytes are buffered beyond
+/// one h2 DATA frame, and capacity is released as soon as a frame is copied.
+struct H2Upstream {
+    resp: h2::RecvStream,
+    mode: H2BodyMode,
+    pending: Vec<u8>,
+    pos: usize,
+    done: bool,
+    id: u64,
+    key: H2Key,
+    send: Option<h2::client::SendRequest<bytes::Bytes>>,
+    published: bool,
+}
+
+impl H2Upstream {
+    fn new(
+        resp: h2::RecvStream,
+        mode: H2BodyMode,
+        id: u64,
+        key: H2Key,
+        send: h2::client::SendRequest<bytes::Bytes>,
+    ) -> Self {
+        Self {
+            resp,
+            mode,
+            pending: Vec::new(),
+            pos: 0,
+            done: false,
+            id,
+            key,
+            send: Some(send),
+            published: false,
+        }
+    }
+
+    /// Make the connection available to concurrent requests before its body is
+    /// streamed; h2 streams are independent, so a slow response must not block
+    /// the next page asset.
+    fn publish(&mut self) {
+        if self.published {
+            return;
+        }
+        if let Some(send) = self.send.as_ref() {
+            h2_pool_publish(self.id, self.key.clone(), send.clone());
+            self.published = true;
+        }
+    }
+
+    fn touch(&self) {
+        h2_pool_touch(self.id);
+    }
+}
+
+impl AsyncRead for H2Upstream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        loop {
+            if this.pos < this.pending.len() {
+                let n = (this.pending.len() - this.pos).min(buf.remaining());
+                buf.put_slice(&this.pending[this.pos..this.pos + n]);
+                this.pos += n;
+                if this.pos == this.pending.len() {
+                    this.pending.clear();
+                    this.pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.done {
+                return Poll::Ready(Ok(()));
+            }
+            match this.resp.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let _ = this.resp.flow_control().release_capacity(chunk.len());
+                    match &mut this.mode {
+                        H2BodyMode::Empty => {}
+                        H2BodyMode::Length(remaining) => {
+                            let take = (*remaining).min(chunk.len() as u64) as usize;
+                            if take > 0 {
+                                this.pending.extend_from_slice(&chunk[..take]);
+                                *remaining -= take as u64;
+                            }
+                        }
+                        H2BodyMode::Chunked => {
+                            if !chunk.is_empty() {
+                                this.pending
+                                    .extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                                this.pending.extend_from_slice(&chunk);
+                                this.pending.extend_from_slice(b"\r\n");
+                            }
+                        }
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::other(e)));
+                }
+                Poll::Ready(None) => {
+                    if matches!(this.mode, H2BodyMode::Chunked) {
+                        this.pending.extend_from_slice(b"0\r\n\r\n");
+                    }
+                    this.done = true;
+                }
+            }
+        }
+    }
+}
+
+/// An established upstream connection that yields HTTP/1.1 body framing.
+enum UpstreamStream {
+    /// Boxed: the rustls client stream is large, and this enum is moved through
+    /// the hedge/selection path; the h2 variant stays inline because it is small.
+    H1(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    H2(H2Upstream),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.as_mut().get_mut() {
+            UpstreamStream::H1(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
+            UpstreamStream::H2(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+/// Convert h2 response headers to the h1 head consumed by the rest of the proxy.
+fn h2_response_head(status: http::StatusCode, headers: &http::HeaderMap) -> http1::ResponseHead {
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, value) in headers.iter() {
+        match name.as_str() {
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {
+                continue
+            }
+            _ => {}
+        }
+        if let Ok(value) = value.to_str() {
+            out.push((name.as_str().to_string(), value.to_string()));
+        }
+    }
+    http1::ResponseHead {
+        status: status.as_u16(),
+        reason: status.canonical_reason().unwrap_or("").to_string(),
+        headers: out,
+    }
+}
+
+fn h2_body_mode(head: &http1::ResponseHead, method: &str) -> H2BodyMode {
+    let bodyless = method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&head.status)
+        || head.status == 204
+        || head.status == 304;
+    if bodyless {
+        return H2BodyMode::Empty;
+    }
+    match head
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+    {
+        Some(0) => H2BodyMode::Empty,
+        Some(length) => H2BodyMode::Length(length),
+        None => H2BodyMode::Chunked,
+    }
+}
+
+/// Build the h2 request head. Mirrors `http1::write_request`: hop-by-hop and
+/// framing headers are dropped, split cookies are merged, and the body is
+/// re-framed by the h2 stream itself.
+fn h2_request(req: &http1::HttpRequest, host: &str, port: u16) -> Option<http::Request<()>> {
+    let authority = if port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let uri = if req.path.starts_with("http://") || req.path.starts_with("https://") {
+        req.path.clone()
+    } else {
+        format!("https://{authority}{}", req.path)
+    };
+    let mut builder = http::Request::builder()
+        .method(req.method.as_str())
+        .uri(uri)
+        .version(http::Version::HTTP_2);
+    let mut cookies: Vec<&str> = Vec::new();
+    for (key, value) in &req.headers {
+        let lower = key.to_ascii_lowercase();
+        match lower.as_str() {
+            "host"
+            | "connection"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "keep-alive"
+            | "upgrade"
+            | "expect"
+            | "transfer-encoding"
+            | "content-length"
+            | "te" => continue,
+            "cookie" => {
+                if !value.trim().is_empty() {
+                    cookies.push(value.trim());
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let name = http::header::HeaderName::from_bytes(key.as_bytes()).ok()?;
+        let value = http::header::HeaderValue::from_str(value).ok()?;
+        builder = builder.header(name, value);
+    }
+    if !cookies.is_empty() {
+        builder = builder.header(http::header::COOKIE, cookies.join("; "));
+    }
+    if !req.body.is_empty() {
+        builder = builder.header(http::header::CONTENT_LENGTH, req.body.len());
+    }
+    builder.body(()).ok()
+}
+
+/// Write the request body into the h2 stream with the same capacity loop the
+/// client-facing writer uses. 10 s matches the h1 request-write timeout.
+async fn h2_send_body(
+    send: &mut h2::SendStream<bytes::Bytes>,
+    body: &[u8],
+) -> Result<(), AttemptFailure> {
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let rest = &body[offset..];
+        send.reserve_capacity(rest.len());
+        loop {
+            let capacity = send.capacity();
+            if capacity > 0 {
+                let n = capacity.min(rest.len());
+                let last = offset + n == body.len();
+                send.send_data(bytes::Bytes::copy_from_slice(&rest[..n]), last)
+                    .map_err(|_| AttemptFailure::Write)?;
+                offset += n;
+                break;
+            }
+            match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                Some(Ok(_)) => continue,
+                _ => return Err(AttemptFailure::Write),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Send one request on an established h2 connection and wait for the response
+/// head. The returned stream owns the receive side; `send` goes into the pool.
+async fn h2_roundtrip(
+    mut send: h2::client::SendRequest<bytes::Bytes>,
+    req: &http1::HttpRequest,
+    host: &str,
+    port: u16,
+    head_timeout: std::time::Duration,
+    id: u64,
+    key: H2Key,
+) -> Result<(H2Upstream, http1::ResponseHead), AttemptFailure> {
+    // A fresh connection is not writable until its preface is flushed by the
+    // spawned `Connection` future; `send_request` alone only queues the stream.
+    // `ready` also applies the peer's MAX_CONCURRENT_STREAMS to a pooled
+    // connection before a new stream is opened.
+    send = tokio::time::timeout(head_timeout, send.ready())
+        .await
+        .map_err(|_| AttemptFailure::NoResponse)?
+        .map_err(|_| AttemptFailure::Connect)?;
+    let request = h2_request(req, host, port).ok_or(AttemptFailure::Connect)?;
+    let has_body = !req.body.is_empty();
+    let (response, mut body) = send
+        .send_request(request, !has_body)
+        .map_err(|_| AttemptFailure::Write)?;
+    if has_body {
+        match tokio::time::timeout(http1::CONNECT_TIMEOUT, h2_send_body(&mut body, &req.body)).await
+        {
+            Ok(Ok(())) => {}
+            _ => return Err(AttemptFailure::Write),
+        }
+    }
+    let response = match tokio::time::timeout(head_timeout, response).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) | Err(_) => return Err(AttemptFailure::NoResponse),
+    };
+    let (parts, recv) = response.into_parts();
+    let mut head = h2_response_head(parts.status, &parts.headers);
+    let mode = h2_body_mode(&head, &req.method);
+    if matches!(mode, H2BodyMode::Chunked) {
+        // The rest of the proxy relays h1 framing, so the synthesized head must
+        // advertise the chunked framing the adapter emits.
+        head.headers
+            .push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+    }
+    Ok((H2Upstream::new(recv, mode, id, key, send), head))
+}
+
+/// Dial a fresh h2 connection and send the request over it.
+async fn h2_attempt(
+    stream: tokio_rustls::client::TlsStream<TcpStream>,
+    req: &http1::HttpRequest,
+    host: &str,
+    port: u16,
+    head_timeout: std::time::Duration,
+    key: H2Key,
+) -> Result<UpstreamAnswer, AttemptFailure> {
+    let (send, connection) =
+        tokio::time::timeout(http1::CONNECT_TIMEOUT, h2::client::handshake(stream))
+            .await
+            .map_err(|_| AttemptFailure::Connect)?
+            .map_err(|_| AttemptFailure::Connect)?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    log::debug!(
+        target: "wtlite_core::proxy",
+        "[MITM] upstream {host}:{port} negotiated h2 (no-SNI={})",
+        key.no_sni
+    );
+    let id = h2_next_id();
+    let (mut upstream, head) = h2_roundtrip(send, req, host, port, head_timeout, id, key).await?;
+    let prefix = probe_body(&mut upstream, &head, &req.method).await?;
+    Ok((UpstreamStream::H2(upstream), head, prefix))
+}
+
+fn alpn_is_h2(stream: &tokio_rustls::client::TlsStream<TcpStream>) -> bool {
+    stream.get_ref().1.alpn_protocol() == Some(b"h2")
+}
+
+/// True when the request asks to switch protocols (WebSocket and similar).
+fn is_upgrade_request(req: &http1::HttpRequest) -> bool {
+    req.header("Upgrade").is_some()
+        && req
+            .header("Connection")
+            .map(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+            .unwrap_or(false)
+}
+
 /// Whether this response carries a body (a gateway error is retried before any
 /// body is read).
 fn response_has_body(head: &http1::ResponseHead, method: &str) -> bool {
@@ -837,8 +1290,8 @@ fn response_has_body(head: &http1::ResponseHead, method: &str) -> bool {
 /// a head with zero bytes and waits out the body idle timeout. One byte is
 /// enough to tell a live body from a blackholed one; it is handed to
 /// `stream_response_body` through `PrefixedReader`.
-async fn probe_body(
-    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+async fn probe_body<R: AsyncRead + Unpin>(
+    stream: &mut R,
     head: &http1::ResponseHead,
     method: &str,
 ) -> Result<Vec<u8>, AttemptFailure> {
@@ -906,9 +1359,18 @@ async fn attempt_upstream(
         Ok(Some(stream)) => stream,
         Ok(None) | Err(_) => return Err(AttemptFailure::Connect),
     };
+    if alpn_is_h2(&stream) {
+        let key = H2Key {
+            host: host.to_string(),
+            port,
+            sni: sni.to_string(),
+            no_sni: false,
+        };
+        return h2_attempt(stream, req, host, port, head_timeout, key).await;
+    }
     let head = exchange(&mut stream, req, host, port, head_timeout).await?;
     let prefix = probe_body(&mut stream, &head, &req.method).await?;
-    Ok((stream, head, prefix))
+    Ok((UpstreamStream::H1(Box::new(stream)), head, prefix))
 }
 
 /// `attempt_upstream` with the SNI extension suppressed. The connector must be
@@ -943,9 +1405,18 @@ async fn attempt_upstream_no_sni(
         Ok(Some(stream)) => stream,
         Ok(None) | Err(_) => return Err(AttemptFailure::Connect),
     };
+    if alpn_is_h2(&stream) {
+        let key = H2Key {
+            host: host.to_string(),
+            port,
+            sni: String::new(),
+            no_sni: true,
+        };
+        return h2_attempt(stream, req, host, port, head_timeout, key).await;
+    }
     let head = exchange(&mut stream, req, host, port, head_timeout).await?;
     let prefix = probe_body(&mut stream, &head, &req.method).await?;
-    Ok((stream, head, prefix))
+    Ok((UpstreamStream::H1(Box::new(stream)), head, prefix))
 }
 
 /// One hedged candidate: a TLS mode against one endpoint.
@@ -1106,7 +1577,7 @@ async fn hedged_attempts(
 /// after a failure) is tried with the same request. This is what makes a
 /// partially blackholed GitHub reachable; a connect-only fallback keeps the
 /// first blackholed edge forever.
-async fn forward_one<W: AsyncWrite + Unpin>(
+async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
     host: &str,
@@ -1119,7 +1590,15 @@ async fn forward_one<W: AsyncWrite + Unpin>(
     let accelerated = crate::fwd::is_accelerated(host, &rt.domains.read().unwrap());
     let retry_response = accelerated && retryable_response(&req.method, &req.path);
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
-    let connector = tls_connector();
+    // An h1 `Upgrade` cannot be carried over an h2 upstream stream, so those
+    // requests pin the upstream to HTTP/1.1 (the original forwards them with the
+    // client's protocol, which is h1 for a WebSocket handshake).
+    let upgrade_request = is_upgrade_request(req);
+    let connector = if upgrade_request {
+        tls_connector_h1()
+    } else {
+        tls_connector()
+    };
     // Computed before the budget so a pooled connection can be matched and used
     // without re-running DNS or the endpoint sequence.
     let fake_name = crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), host)
@@ -1137,10 +1616,99 @@ async fn forward_one<W: AsyncWrite + Unpin>(
     // cover it (e.g. api.github.com) falls through to the SNI attempts below.
     let no_sni_allowed = accelerated && fake_name.is_none();
     let no_sni_tls = if no_sni_allowed {
-        no_sni_connector(host)
+        no_sni_connector(host, upgrade_request)
     } else {
         None
     };
+
+    // Reuse a live upstream h2 connection (the original's
+    // `EnableMultipleHttp2Connections` pool). Clones of one h2 connection serve
+    // concurrent streams, so this is both a latency and a handshake saving.
+    let pooled_h2 = if upgrade_request {
+        None
+    } else {
+        h2_pool_take(|key| {
+            key.port == port
+                && ((key.no_sni && no_sni_allowed)
+                    || (!key.no_sni && sni_list.iter().any(|sni| sni == &key.sni)))
+        })
+    };
+    if let Some((id, key, send)) = pooled_h2 {
+        let head_timeout = if retry_response {
+            FAST_HEAD_TIMEOUT
+        } else {
+            http1::RESPONSE_HEAD_TIMEOUT
+        };
+        rt.send_log(format!(
+            "[MITM] h2 reuse {host}:{port} sni={}",
+            if key.no_sni { "<none>" } else { &key.sni }
+        ));
+        match h2_roundtrip(send, req, host, port, head_timeout, id, key.clone()).await {
+            Ok((mut upstream, head)) => {
+                if retry_response && retryable_status(head.status) {
+                    h2_pool_remove(id);
+                    rt.send_log(format!(
+                        "[MITM] reused h2 upstream for {host} returned {}, dialling another endpoint",
+                        head.status
+                    ));
+                } else {
+                    match probe_body(&mut upstream, &head, &req.method).await {
+                        Ok(prefix) => {
+                            let winner = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port);
+                            let answer: HedgeAnswer = (
+                                UpstreamStream::H2(upstream),
+                                head,
+                                prefix,
+                                winner,
+                                key.sni.clone(),
+                                key.no_sni,
+                            );
+                            return finish_response(
+                                write_half,
+                                req,
+                                host,
+                                connect_host,
+                                port,
+                                rt,
+                                pool,
+                                agent_on,
+                                Ok(answer),
+                            )
+                            .await;
+                        }
+                        Err(_) => {
+                            h2_pool_remove(id);
+                            rt.send_log(format!(
+                                "[MITM] reused h2 upstream for {host} sent headers but no body; dialling again"
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(failure) => {
+                h2_pool_remove(id);
+                rt.send_log(format!(
+                    "[MITM] reused h2 upstream for {host} failed: {failure:?}; dialling again"
+                ));
+                if !retry_response
+                    && matches!(failure, AttemptFailure::Write | AttemptFailure::NoResponse)
+                {
+                    return finish_response(
+                        write_half,
+                        req,
+                        host,
+                        connect_host,
+                        port,
+                        rt,
+                        pool,
+                        agent_on,
+                        Err(UpstreamFailure::NoResponse),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
 
     // Reuse an idle upstream connection for the same target, exactly like the
     // original's pooled HttpClient. The pool is process-wide so concurrent
@@ -1200,7 +1768,7 @@ async fn forward_one<W: AsyncWrite + Unpin>(
                 };
                 if !prefix.is_empty() || !response_has_body(&head, &req.method) {
                     let outcome = Ok((
-                        stream,
+                        UpstreamStream::H1(Box::new(stream)),
                         head,
                         prefix,
                         peer,
@@ -1684,7 +2252,7 @@ async fn forward_one<W: AsyncWrite + Unpin>(
 /// Stream the response to the client and decide whether the upstream connection
 /// can be kept for the next request.
 #[allow(clippy::too_many_arguments)]
-async fn finish_response<W: AsyncWrite + Unpin>(
+async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
     host: &str,
@@ -1695,7 +2263,7 @@ async fn finish_response<W: AsyncWrite + Unpin>(
     agent_on: bool,
     outcome: Result<HedgeAnswer, UpstreamFailure>,
 ) -> bool {
-    let (stream, head, prefix, winner, sni, no_sni) = match outcome {
+    let (mut stream, head, prefix, winner, sni, no_sni) = match outcome {
         Ok(answer) => answer,
         Err(_) => {
             // The specific cause was logged where it was detected; what matters
@@ -1707,12 +2275,39 @@ async fn finish_response<W: AsyncWrite + Unpin>(
             return false;
         }
     };
+    // An h2 connection can serve other requests while this body streams; make
+    // it visible to the pool before the (potentially long) body relay.
+    if let UpstreamStream::H2(upstream) = &mut stream {
+        upstream.publish();
+    }
+    if head.status == 101 {
+        // WebSocket (or another Upgrade protocol): relay the handshake, then
+        // switch to a raw bidirectional copy. An h2 upstream cannot be upgraded
+        // here (browsers use RFC 8441 for that), so only the h1 leg qualifies.
+        let UpstreamStream::H1(mut upstream) = stream else {
+            write_502(write_half).await;
+            return false;
+        };
+        if write_upgrade_head(write_half, &head).await.is_err() {
+            return false;
+        }
+        rt.send_log(format!(
+            "[MITM] {} {host} upgraded to {}",
+            req.method, head.reason
+        ));
+        let _ = tokio::io::copy_bidirectional(write_half, &mut upstream).await;
+        return false;
+    }
     let bytes = (head.headers.len() as u64) + req.body.len() as u64;
     {
         let mut s = rt.stats.lock().unwrap();
         s.total_bytes += bytes;
         *s.by_domain.entry(host.to_string()).or_insert(0) += bytes;
     }
+    let h2_connection_id = match &stream {
+        UpstreamStream::H2(upstream) => Some(upstream.id),
+        UpstreamStream::H1(_) => None,
+    };
     rt.send_log(format!("[MITM] {} {} -> {}", req.method, host, head.status));
     let mut reader = PrefixedReader {
         prefix,
@@ -1726,20 +2321,54 @@ async fn finish_response<W: AsyncWrite + Unpin>(
                 // request for the host can start with it.
                 remember_last_good(host, winner.ip());
             }
-            if keep {
-                pool.put(PooledUpstream {
-                    host: connect_host.to_string(),
-                    port,
-                    sni,
-                    no_sni,
-                    returned_at: std::time::Instant::now(),
-                    stream: reader.into_inner(),
-                });
+            match reader.into_inner() {
+                UpstreamStream::H1(stream) => {
+                    if keep {
+                        pool.put(PooledUpstream {
+                            host: connect_host.to_string(),
+                            port,
+                            sni,
+                            no_sni,
+                            returned_at: std::time::Instant::now(),
+                            stream: *stream,
+                        });
+                    }
+                }
+                UpstreamStream::H2(upstream) => upstream.touch(),
             }
             keep
         }
-        Err(_) => false,
+        Err(_) => {
+            // A body that stalls/fails after the connection was published may
+            // belong to a blackholed edge; stop reusing that h2 connection for
+            // new requests. Concurrent streams are unaffected.
+            if let Some(id) = h2_connection_id {
+                h2_pool_remove(id);
+            }
+            false
+        }
     }
+}
+
+/// Forward a 101 response head, keeping the `Upgrade` header and rewriting the
+/// hop-by-hop `Connection` value to `Upgrade` (the original YARP forwarder
+/// preserves the protocol switch).
+async fn write_upgrade_head<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    head: &http1::ResponseHead,
+) -> Result<(), ()> {
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
+    for (key, value) in &head.headers {
+        match key.to_ascii_lowercase().as_str() {
+            "connection" | "keep-alive" | "proxy-connection" => continue,
+            _ => {}
+        }
+        out.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"Connection: Upgrade\r\n\r\n");
+    writer.write_all(&out).await.map_err(|_| ())?;
+    writer.flush().await.map_err(|_| ())
 }
 
 fn webpki_roots() -> Arc<rustls::RootCertStore> {
@@ -1759,14 +2388,37 @@ fn webpki_roots() -> Arc<rustls::RootCertStore> {
 /// Built once: `RootCertStore::from_iter` parses the whole webpki bundle, and
 /// doing that per request was pure CPU on the page's critical path. The
 /// connector is cheap to clone (an `Arc` inside).
+/// HTTP/1.1-only connector for requests that need a protocol upgrade
+/// (WebSocket). The original forwards with the client's protocol, and an h1
+/// client's `Upgrade` cannot be represented over an h2 upstream stream.
+fn tls_connector_h1() -> tokio_rustls::TlsConnector {
+    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            let mut config = rustls::ClientConfig::builder()
+                .with_root_certificates(webpki_roots())
+                .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+        })
+        .clone()
+}
+
 pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
     static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     CONNECTOR
         .get_or_init(|| {
             ensure_crypto_provider();
-            let config = rustls::ClientConfig::builder()
+            let mut config = rustls::ClientConfig::builder()
                 .with_root_certificates(webpki_roots())
                 .with_no_client_auth();
+            // Mirrors the original SocketsHttpHandler, which negotiates HTTP/2
+            // (and would use HTTP/3 where available) on the upstream leg. Without
+            // ALPN the origin can only answer HTTP/1.1, so a browser's h2 streams
+            // each cost a fresh TCP+TLS handshake. http/1.1 stays as the fallback
+            // for origins that do not offer h2.
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             tokio_rustls::TlsConnector::from(Arc::new(config))
         })
         .clone()
@@ -1823,17 +2475,22 @@ impl ServerCertVerifier for NoSniVerifier {
 
 /// Connector that sends no SNI but verifies the upstream certificate against
 /// `verify_host` (the requested domain).
-fn no_sni_connector(verify_host: &str) -> Option<tokio_rustls::TlsConnector> {
+fn no_sni_connector(verify_host: &str, h1_only: bool) -> Option<tokio_rustls::TlsConnector> {
     ensure_crypto_provider();
     let inner = WebPkiServerVerifier::builder(webpki_roots()).build().ok()?;
     let verifier = Arc::new(NoSniVerifier {
         host: verify_host.to_string(),
         inner,
     });
-    let config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    config.alpn_protocols = if h1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
     Some(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
@@ -1869,6 +2526,211 @@ fn sni_candidates<'a>(primary: &'a str, fallback: &'a str) -> Vec<&'a str> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn an_h2_request_merges_cookies_and_drops_hop_by_hop() {
+        let req = http1::HttpRequest {
+            method: "POST".to_string(),
+            path: "/search?q=1".to_string(),
+            headers: vec![
+                ("Host".to_string(), "github.com".to_string()),
+                ("Connection".to_string(), "keep-alive".to_string()),
+                ("Proxy-Connection".to_string(), "keep-alive".to_string()),
+                ("TE".to_string(), "trailers".to_string()),
+                ("Cookie".to_string(), "a=1".to_string()),
+                ("Cookie".to_string(), "b=2".to_string()),
+                ("Content-Length".to_string(), "3".to_string()),
+                ("X-Test".to_string(), "v".to_string()),
+            ],
+            body: b"abc".to_vec(),
+        };
+        let h2 = h2_request(&req, "github.com", 443).unwrap();
+        assert_eq!(h2.uri().to_string(), "https://github.com/search?q=1");
+        assert_eq!(h2.version(), http::Version::HTTP_2);
+        assert_eq!(h2.headers().get("cookie").unwrap(), "a=1; b=2");
+        for dropped in ["connection", "proxy-connection", "te", "host"] {
+            assert!(h2.headers().get(dropped).is_none(), "{dropped} leaked");
+        }
+        assert_eq!(h2.headers().get("content-length").unwrap(), "3");
+        assert_eq!(h2.headers().get("x-test").unwrap(), "v");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_response_keeps_the_switching_headers() {
+        let request = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "/socket".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.test".to_string()),
+                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Upgrade".to_string(), "websocket".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        assert!(is_upgrade_request(&request));
+        let mut plain = request.clone();
+        plain
+            .headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("Connection"));
+        assert!(!is_upgrade_request(&plain));
+
+        let head = http1::ResponseHead {
+            status: 101,
+            reason: "Switching Protocols".to_string(),
+            headers: vec![
+                ("Upgrade".to_string(), "websocket".to_string()),
+                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Sec-WebSocket-Accept".to_string(), "abc".to_string()),
+            ],
+        };
+        let mut out = Vec::new();
+        write_upgrade_head(&mut out, &head).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("Upgrade: websocket\r\n"), "{text}");
+        assert!(text.contains("Sec-WebSocket-Accept: abc\r\n"), "{text}");
+        assert_eq!(text.matches("Connection:").count(), 1, "{text}");
+        assert!(text.ends_with("Connection: Upgrade\r\n\r\n"), "{text}");
+    }
+
+    #[test]
+    fn h2_response_modes_match_the_h1_relay_semantics() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-length", "12".parse().unwrap());
+        let head = h2_response_head(http::StatusCode::OK, &headers);
+        assert_eq!(head.status, 200);
+        assert_eq!(head.reason, "OK");
+        assert!(matches!(h2_body_mode(&head, "GET"), H2BodyMode::Length(12)));
+        assert!(matches!(h2_body_mode(&head, "HEAD"), H2BodyMode::Empty));
+        headers.remove("content-length");
+        let head = h2_response_head(http::StatusCode::OK, &headers);
+        assert!(matches!(h2_body_mode(&head, "GET"), H2BodyMode::Chunked));
+    }
+
+    /// Real h2-over-TCP round trip: request body, chunked re-framing, fixed
+    /// length pass-through, and reuse of one `SendRequest` for a second stream
+    /// (the multiplexing the original gets from `EnableMultipleHttp2Connections`).
+    #[tokio::test]
+    async fn an_h2_upstream_is_reframed_and_multiplexed() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(tcp).await.unwrap();
+            // The accept loop must keep polling the connection: `body.data()`
+            // alone does not drive the socket, so each stream is handled in its
+            // own task while `accept()` continues to read frames.
+            while let Some(accepted) = conn.accept().await {
+                let (request, mut respond) = accepted.unwrap();
+                tokio::spawn(async move {
+                    let (parts, mut body) = request.into_parts();
+                    let mut received = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.unwrap();
+                        received.extend_from_slice(&chunk);
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                    }
+                    if parts.uri.path() == "/chunked" {
+                        let response = http::Response::builder().status(200).body(()).unwrap();
+                        let mut send = respond.send_response(response, false).unwrap();
+                        send.send_data(bytes::Bytes::from_static(b"hello"), false)
+                            .unwrap();
+                        send.send_data(bytes::Bytes::from_static(b"world"), true)
+                            .unwrap();
+                    } else {
+                        assert_eq!(parts.method, http::Method::POST);
+                        assert_eq!(received, b"abcde");
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-length", "10")
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(response, false).unwrap();
+                        send.send_data(bytes::Bytes::from_static(b"helloworld"), true)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (send, connection) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let key = H2Key {
+            host: "example.test".to_string(),
+            port: 443,
+            sni: "example.test".to_string(),
+            no_sni: false,
+        };
+
+        let request = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "/chunked".to_string(),
+            headers: vec![("Host".to_string(), "example.test".to_string())],
+            body: Vec::new(),
+        };
+        let (mut upstream, head) = h2_roundtrip(
+            send.clone(),
+            &request,
+            "example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            1,
+            key.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.status, 200);
+        assert!(head
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v == "chunked"));
+        let mut body = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            upstream.read_to_end(&mut body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(body, b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n");
+
+        let request = http1::HttpRequest {
+            method: "POST".to_string(),
+            path: "/length".to_string(),
+            headers: vec![("Host".to_string(), "example.test".to_string())],
+            body: b"abcde".to_vec(),
+        };
+        let (mut upstream, head) = h2_roundtrip(
+            send,
+            &request,
+            "example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            2,
+            key,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.status, 200);
+        let mut body = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            upstream.read_to_end(&mut body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(body, b"helloworld");
+        server.abort();
+    }
 
     /// A `MitmRuntime` for tests.
     ///
@@ -2138,5 +3000,178 @@ mod tests {
             sni_candidates("cdn.example.net", "cdn.example.net"),
             vec!["cdn.example.net"]
         );
+    }
+
+    /// Live probe (ignored by default): proves that GitHub really negotiates
+    /// h2 with the new upstream ALPN, that a page body streams intact, and that
+    /// the same connection is taken from the pool for a second request.
+    #[tokio::test]
+    #[ignore = "requires live network access to github.com"]
+    async fn live_github_upstream_negotiates_h2_and_reuses_the_connection() {
+        use tokio::io::AsyncReadExt as _;
+
+        let cfg = ProxySettings::default();
+        let mut ips = dns::resolve_a(
+            "github.com",
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
+        if ips.is_empty() {
+            ips.extend(github_fallback_ips("github.com"));
+        }
+        assert!(!ips.is_empty(), "no github endpoint discovered");
+        let request = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "github.com".to_string()),
+                (
+                    "User-Agent".to_string(),
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64)".to_string(),
+                ),
+                ("Accept-Encoding".to_string(), "gzip".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let key = H2Key {
+            host: "github.com".to_string(),
+            port: 443,
+            sni: "github.com".to_string(),
+            no_sni: false,
+        };
+        // GitHub's DNS answer can be a blackholed edge that completes TLS and
+        // then answers nothing; try the published edges too, like the proxy's
+        // own fallback.
+        let mut candidates = ips;
+        for ip in github_fallback_ips("github.com") {
+            if !candidates.contains(&ip) {
+                candidates.push(ip);
+            }
+        }
+        let mut chosen = None;
+        for ip in candidates {
+            let Some(tls) = crate::fwd::dial_upstream_tls(
+                &cfg,
+                &[SocketAddr::new(ip, 443)],
+                "github.com",
+                443,
+                &tls_connector(),
+            )
+            .await
+            else {
+                continue;
+            };
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+                continue;
+            }
+            let (send, connection) = h2::client::handshake(tls).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            match h2_roundtrip(
+                send.clone(),
+                &request,
+                "github.com",
+                443,
+                std::time::Duration::from_secs(6),
+                1,
+                key.clone(),
+            )
+            .await
+            {
+                Ok((upstream, head)) => {
+                    chosen = Some((send, upstream, head));
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        let (send, mut upstream, head) = chosen.expect("no github edge answered over h2");
+        assert_eq!(head.status, 200);
+        let mut body = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            upstream.read_to_end(&mut body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(body.len() > 10_000, "body was only {} bytes", body.len());
+        // The h2 body is presented to the client as h1 chunked framing (or as
+        // raw bytes when Content-Length was advertised); decode it before
+        // checking the gzip magic.
+        fn dechunk(mut rest: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let Some(end) = rest.windows(2).position(|window| window == b"\r\n") else {
+                    break;
+                };
+                let line = std::str::from_utf8(&rest[..end]).unwrap();
+                let size = usize::from_str_radix(line.split(';').next().unwrap(), 16).unwrap();
+                rest = &rest[end + 2..];
+                if size == 0 {
+                    break;
+                }
+                out.extend_from_slice(&rest[..size]);
+                rest = &rest[size + 2..];
+            }
+            out
+        }
+        let chunked = head.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding") && v.to_lowercase().contains("chunked")
+        });
+        let decoded = if chunked {
+            dechunk(&body)
+        } else {
+            body.clone()
+        };
+        assert!(
+            decoded.len() > 10_000,
+            "decoded body was only {} bytes",
+            decoded.len()
+        );
+        if head
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v.contains("gzip"))
+        {
+            assert_eq!(&decoded[..2], &[0x1f, 0x8b], "gzip body is corrupt");
+        }
+
+        upstream.publish();
+        let connection_id = upstream.id;
+        let (pooled_id, _pooled_key, send) = h2_pool_take(|pooled| pooled.host == "github.com")
+            .expect("the h2 connection was not pooled");
+        assert_eq!(pooled_id, connection_id);
+
+        let request = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "/robots.txt".to_string(),
+            headers: vec![("Host".to_string(), "github.com".to_string())],
+            body: Vec::new(),
+        };
+        let (mut upstream, head) = h2_roundtrip(
+            send,
+            &request,
+            "github.com",
+            443,
+            std::time::Duration::from_secs(10),
+            2,
+            key,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.status, 200);
+        let mut body = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            upstream.read_to_end(&mut body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!body.is_empty());
     }
 }

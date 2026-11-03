@@ -201,17 +201,40 @@ pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -
     let mut has_host = false;
     let mut has_conn = false;
     let mut body_was_framed = false;
+    // WebSocket/other protocol upgrades are the one case where the hop-by-hop
+    // `Upgrade` header must reach the origin; without it the 101 handshake can
+    // never happen. `Upgrade` alone is not enough - RFC 7230 requires the
+    // `Connection` header to nominate it.
+    let connection_upgrade = req
+        .header("Connection")
+        .map(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        })
+        .unwrap_or(false);
+    let upgrade = connection_upgrade
+        .then(|| req.header("Upgrade"))
+        .flatten()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     // HTTP/2 clients may split the cookie jar across several `cookie` headers;
     // HTTP/1.1 upstreams expect one. Merge them (RFC 6265 §5.4).
     let mut cookies: Vec<&str> = Vec::new();
     for (k, v) in &req.headers {
         let kl = k.to_lowercase();
+        if kl == "upgrade" {
+            if upgrade.is_some() {
+                out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+            }
+            continue;
+        }
         // Hop-by-hop headers must not be forwarded.
         if kl == "proxy-connection"
             || kl == "proxy-authorization"
             || kl == "proxy-authenticate"
             || kl == "keep-alive"
-            || kl == "upgrade"
             || kl == "expect"
         {
             continue;
@@ -233,6 +256,10 @@ pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -
         }
         if kl == "connection" {
             has_conn = true;
+            if upgrade.is_some() {
+                // Re-emitted once below as `Connection: Upgrade`.
+                continue;
+            }
         }
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
@@ -247,7 +274,9 @@ pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -
     if body_was_framed {
         out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
     }
-    if !has_conn {
+    if upgrade.is_some() {
+        out.extend_from_slice(b"Connection: Upgrade\r\n");
+    } else if !has_conn {
         out.extend_from_slice(b"Connection: keep-alive\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -1047,5 +1076,52 @@ mod tests {
             "the head read waited {:?}, the timeout did not fire",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn an_upgrade_request_keeps_the_upgrade_handshake_headers() {
+        // WebSocket negotiation is impossible if `Upgrade`/`Connection: Upgrade`
+        // are stripped as ordinary hop-by-hop headers (P0-B in report section 7).
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/socket".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Upgrade".to_string(), "websocket".to_string()),
+                (
+                    "Sec-WebSocket-Key".to_string(),
+                    "dGhlIHNhbXBsZQ==".to_string(),
+                ),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert!(wire.contains("Upgrade: websocket\r\n"), "{wire}");
+        assert!(wire.contains("Connection: Upgrade\r\n"), "{wire}");
+        assert_eq!(wire.matches("Connection:").count(), 1, "{wire}");
+        assert!(!wire.contains("Connection: keep-alive"), "{wire}");
+        assert!(
+            wire.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZQ==\r\n"),
+            "{wire}"
+        );
+    }
+
+    #[test]
+    fn a_normal_request_still_drops_hop_by_hop_headers() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Upgrade".to_string(), "h2c".to_string()),
+                ("Proxy-Connection".to_string(), "keep-alive".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert!(!wire.contains("Upgrade:"), "{wire}");
+        assert!(!wire.contains("Proxy-Connection:"), "{wire}");
+        assert!(wire.contains("Connection: keep-alive\r\n"), "{wire}");
     }
 }

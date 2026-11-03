@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 /// Per-domain flow statistics.
@@ -65,6 +66,91 @@ fn proxy_bind_ip(configured: &str) -> IpAddr {
             );
             loopback
         }
+    }
+}
+
+/// Serve the original `ListenHttpReverseProxy` role: a plain port-80 listener
+/// that redirects accelerated hosts to https. Without it a user typing
+/// `github.com` (browser defaults to http) lands on `127.0.0.1:80` and gets a
+/// connection refused instead of the original's 302.
+async fn run_http_redirect_on(
+    listener: tokio::net::TcpListener,
+    domains: Arc<RwLock<HashSet<String>>>,
+) {
+    loop {
+        let (mut tcp, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        let domains = domains.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(1024);
+            let read = async {
+                let mut byte = [0u8; 1];
+                loop {
+                    if tcp.read(&mut byte).await.ok()? == 0 {
+                        return None;
+                    }
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        return Some(());
+                    }
+                    if buf.len() > 16 * 1024 {
+                        return None;
+                    }
+                }
+            };
+            if tokio::time::timeout(std::time::Duration::from_secs(10), read)
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                return;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let mut lines = text.lines();
+            let Some(request_line) = lines.next() else {
+                return;
+            };
+            let mut parts = request_line.split_whitespace();
+            let (Some(_method), Some(target)) = (parts.next(), parts.next()) else {
+                return;
+            };
+            let host = lines.take_while(|line| !line.is_empty()).find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("host")
+                    .then(|| value.trim().to_string())
+            });
+            let Some(host_header) = host else {
+                return;
+            };
+            let hostname = if let Some(rest) = host_header.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(rest).to_string()
+            } else {
+                host_header
+                    .rsplit_once(':')
+                    .map(|(host, port)| {
+                        if port.chars().all(|c| c.is_ascii_digit()) {
+                            host
+                        } else {
+                            host_header.as_str()
+                        }
+                    })
+                    .unwrap_or(&host_header)
+                    .to_string()
+            };
+            let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
+            let response = if accelerated {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://{hostname}{target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = tcp.write_all(response.as_bytes()).await;
+        });
     }
 }
 
@@ -650,8 +736,28 @@ impl ProxyManager {
                 let task = tokio::spawn(async move {
                     let _ = run_mitm_on(mitm_listener, rt).await;
                 });
+                // Mirrors `EnableHttpProxyToHttps` + `ListenHttpReverseProxy`:
+                // plain-http requests to a mapped host are redirected, not
+                // refused.
+                let mut redirect_task = None;
+                if settings.enable_http_proxy_to_https {
+                    match tokio::net::TcpListener::bind(SocketAddr::new(hosts_bind_ip, 80u16)).await
+                    {
+                        Ok(listener) => {
+                            let domains = domains_arc.clone();
+                            redirect_task = Some(tokio::spawn(async move {
+                                run_http_redirect_on(listener, domains).await
+                            }));
+                        }
+                        Err(e) => log::warn!(
+                            target: "wtlite_core::proxy",
+                            "80 端口监听绑定失败（http→https 重定向不可用）: {e}"
+                        ),
+                    }
+                }
                 let mut g = self.inner.lock().unwrap();
                 g.tasks.push(task);
+                g.tasks.extend(redirect_task);
             }
             ProxyMode::System => {
                 let ip = proxy_bind_ip(&settings.system_proxy_ip);
@@ -901,9 +1007,33 @@ impl ProxyManager {
                     let wd = wd.clone();
                     move || wd.run()
                 });
+                // DNS answers point at loopback, so the plain-http redirect
+                // listener covers both loopback families (same role as the
+                // original `ListenHttpReverseProxy` when EnableHttpProxyToHttps).
+                let mut redirect_tasks = Vec::new();
+                if settings.enable_http_proxy_to_https {
+                    for bind in [
+                        SocketAddr::from(([127, 0, 0, 1], 80u16)),
+                        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 80u16)),
+                    ] {
+                        match tokio::net::TcpListener::bind(bind).await {
+                            Ok(listener) => {
+                                let domains = domains_arc.clone();
+                                redirect_tasks.push(tokio::spawn(async move {
+                                    run_http_redirect_on(listener, domains).await
+                                }));
+                            }
+                            Err(e) => log::warn!(
+                                target: "wtlite_core::proxy",
+                                "{bind} 监听绑定失败（http→https 重定向不可用）: {e}"
+                            ),
+                        }
+                    }
+                }
                 let mut g = self.inner.lock().unwrap();
                 g.tasks.extend(tasks_443);
                 g.tasks.push(task_fwd);
+                g.tasks.extend(redirect_tasks);
                 g.windivert_stop = Some(stop_flag);
             }
         }
@@ -1255,5 +1385,41 @@ mod tests {
                 "{site:?}: {disabled}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_plain_http_listener_redirects_accelerated_hosts() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, RwLock};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let domains = Arc::new(RwLock::new(HashSet::from(["github.com".to_string()])));
+        let task = tokio::spawn(super::run_http_redirect_on(listener, domains));
+
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET /foo?x=1 HTTP/1.1\r\nHost: github.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 302 Found\r\n"), "{text}");
+        assert!(
+            text.contains("Location: https://github.com/foo?x=1\r\n"),
+            "{text}"
+        );
+
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+
+        task.abort();
     }
 }

@@ -103,9 +103,11 @@ impl CertificateManager {
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, ROOT_CERT_NAME);
         params.distinguished_name = dn;
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        // The original CA sets pathLenConstraint=1 and starts one day early so
+        // a client clock slightly behind the issuer still validates the chain.
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
         let now = OffsetDateTime::now_utc();
-        params.not_before = now;
+        params.not_before = now - time::Duration::days(1);
         params.not_after = now + time::Duration::days(CERT_VALID_DAYS);
         let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
 
@@ -134,12 +136,12 @@ impl CertificateManager {
     }
 
     /// Generate a leaf (server) certificate for the given SNI, signed by the root.
-    /// Returns (cert_der, leaf_key_pkcs8_der).
+    /// Returns (cert_der, leaf_key_pkcs8_der, not_after).
     pub fn leaf_for(
         &self,
         sni: &str,
         rc: &Arc<RootCertificate>,
-    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    ) -> Result<(Vec<u8>, Vec<u8>, SystemTime), String> {
         let root_key = KeyPair::from_pkcs8_der_and_sign_algo(
             &PrivatePkcs8KeyDer::from(rc.key_pkcs8.clone()),
             &PKCS_ECDSA_P256_SHA256,
@@ -149,15 +151,42 @@ impl CertificateManager {
             .map_err(|e| e.to_string())?;
 
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
-        let mut params =
-            CertificateParams::new(vec![sni.to_string()]).map_err(|e| e.to_string())?;
+        // The original leaf SAN is domain + MachineName + both loopback IPs; the
+        // loopback entries matter when a client connects to 127.0.0.1 / ::1
+        // directly (Hosts mode) and validates the name against the address.
+        let mut dns_names = vec![sni.to_string()];
+        if let Ok(machine) = std::env::var("COMPUTERNAME") {
+            if !machine.is_empty() {
+                dns_names.push(machine);
+            }
+        }
+        let mut params = CertificateParams::new(dns_names).map_err(|e| e.to_string())?;
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::from([
+                127, 0, 0, 1,
+            ])));
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V6(
+                std::net::Ipv6Addr::LOCALHOST,
+            )));
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, sni);
         params.distinguished_name = dn;
         let now = OffsetDateTime::now_utc();
-        params.not_before = now;
-        params.not_after = now + time::Duration::days(30);
-        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.not_before = now - time::Duration::days(1);
+        // Original: one year clamped to the CA, whose own validity is 300 days.
+        // Browsers otherwise reject a cached leaf after 30 days until restart.
+        let leaf_not_after_sys = std::cmp::min(
+            SystemTime::now() + Duration::from_secs(365 * 86400),
+            rc.not_after,
+        );
+        params.not_after = OffsetDateTime::from(leaf_not_after_sys);
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
         params.key_usages = vec![
             rcgen::KeyUsagePurpose::DigitalSignature,
             rcgen::KeyUsagePurpose::KeyEncipherment,
@@ -165,7 +194,11 @@ impl CertificateManager {
         let cert = params
             .signed_by(&leaf_key, &issuer)
             .map_err(|e| e.to_string())?;
-        Ok((cert.der().to_vec(), leaf_key.serialize_der()))
+        Ok((
+            cert.der().to_vec(),
+            leaf_key.serialize_der(),
+            leaf_not_after_sys,
+        ))
     }
 
     /// Install the root certificate into the LocalMachine Root store (needs admin).
@@ -375,10 +408,18 @@ impl Default for CertificateManager {
 }
 
 /// Cache of generated leaf certificates (per SNI).
+///
+/// Entries expire with the leaf itself. The original `CertService` sets an
+/// absolute cache expiration, so a long-running proxy never hands out a stale
+/// (expired) leaf after the root is regenerated or the 300-day CA window slides.
+type LeafCacheEntry = (Vec<u8>, Vec<u8>, SystemTime);
+
 #[derive(Default)]
 pub struct LeafCache {
-    map: Mutex<HashMap<String, (Vec<u8>, Vec<u8>)>>,
+    map: Mutex<HashMap<String, LeafCacheEntry>>,
 }
+
+const LEAF_CACHE_MAX: usize = 512;
 
 impl LeafCache {
     pub fn get_or_create(
@@ -387,18 +428,31 @@ impl LeafCache {
         cm: &CertificateManager,
         root: &Arc<RootCertificate>,
     ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let now = SystemTime::now();
         {
-            if let Ok(g) = self.map.lock() {
-                if let Some(v) = g.get(sni) {
-                    return Some((v.0.clone(), v.1.clone()));
+            if let Ok(mut g) = self.map.lock() {
+                if let Some((cert, key, not_after)) = g.get(sni) {
+                    if now < *not_after {
+                        return Some((cert.clone(), key.clone()));
+                    }
+                    g.remove(sni);
                 }
             }
         }
-        let v = cm.leaf_for(sni, root).ok()?;
-        if let Ok(mut g) = self.map.lock() {
-            g.insert(sni.to_string(), (v.0.clone(), v.1.clone()));
+        let (cert, key, not_after) = cm.leaf_for(sni, root).ok()?;
+        if SystemTime::now() >= not_after {
+            return None;
         }
-        Some(v)
+        if let Ok(mut g) = self.map.lock() {
+            g.retain(|_, (_, _, expires)| SystemTime::now() < *expires);
+            if g.len() >= LEAF_CACHE_MAX {
+                if let Some(evict) = g.keys().next().cloned() {
+                    g.remove(&evict);
+                }
+            }
+            g.insert(sni.to_string(), (cert.clone(), key.clone(), not_after));
+        }
+        Some((cert, key))
     }
 }
 
