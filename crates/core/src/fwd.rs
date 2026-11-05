@@ -1711,12 +1711,93 @@ mod tests {
         handle_http_full(cfg, domains, tree, target, limit).await
     }
 
-    /// `handle_http_with` with a `ProxyType::Redirect` table in hand.
+    /// `handle_http_full` and the flow that run reported.
+    async fn handle_http_and_flow(
+        cfg: ProxySettings,
+        tree: Vec<crate::manifest::Node>,
+        target: &str,
+    ) -> (String, crate::proxy::FlowStatistics) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = Arc::new(Mutex::new(crate::proxy::FlowStats::default()));
+        let rt = FwdRuntime {
+            config: Arc::new(RwLock::new(cfg)),
+            domains: Arc::new(RwLock::new(HashSet::new())),
+            stats: stats.clone(),
+            log_tx,
+            mitm: None,
+            manifest: Arc::new(RwLock::new(tree)),
+        };
+        let req = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: target.to_string(),
+            headers: vec![("Host".to_string(), "127.0.0.1".to_string())],
+            body: Vec::new(),
+        };
+        let task = tokio::spawn(async move {
+            handle_http(&mut server, req, &rt).await.unwrap();
+        });
+        let mut buf = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut buf),
+        )
+        .await
+        .expect("the handler did not answer within its budget")
+        .unwrap();
+        task.await.unwrap();
+        let flow = stats.lock().unwrap().statistics(std::time::Instant::now());
+        (String::from_utf8_lossy(&buf).to_string(), flow)
+    }
+
+    /// The counters follow the bytes rather than an estimate: everything handed to
+    /// the client is the download, and the request that came off it is the upload.
+    #[tokio::test]
+    async fn the_forward_leg_reports_the_bytes_it_relays() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+        let tree = test_tree(vec![crate::model::AccelerateProject {
+            three_state_enable: Some(true),
+            match_domain_names: "src.test".to_string(),
+            proxy_type: crate::model::ProxyType::Redirect,
+            forward_domain_names: Some("127.0.0.1".to_string()),
+            port,
+            ..Default::default()
+        }]);
+        let (answer, flow) =
+            handle_http_and_flow(ProxySettings::default(), tree, "http://src.test/foo").await;
+        assert!(answer.contains("hello"), "unexpected answer: {answer}");
+        assert_eq!(
+            flow.total_write,
+            answer.len() as u64,
+            "the download is exactly what the client was handed"
+        );
+        assert!(flow.total_read > 0, "the request went uncounted");
+        assert_eq!(flow.read_rate, flow.total_read as f64 / 5.0);
+        assert_eq!(flow.write_rate, flow.total_write as f64 / 5.0);
+        fake.abort();
+    }
+
+    /// `handle_http_with` with a manifest tree in hand.
     async fn handle_http_full(
         cfg: ProxySettings,
         domains: HashSet<String>,
         tree: Vec<crate::manifest::Node>,
-
         target: &str,
         limit: std::time::Duration,
     ) -> String {
