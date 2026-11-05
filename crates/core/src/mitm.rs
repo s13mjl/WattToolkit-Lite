@@ -1161,8 +1161,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     let connector = upstream_connector(agent_on, cert_relaxed);
     // Computed before the budget so a pooled connection can be matched and used
     // without re-running DNS or the endpoint sequence.
-    let fake_name = crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), host)
-        .map(str::to_string);
+    let fake_template =
+        crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), host)
+            .map(str::to_string);
     // `ProxyType::Redirect` (original `IDomainConfig.Destination`, consumed by
     // `GetDestinationPrefix` L232-L243): the middleware rewrites the whole request
     // URI, so the Host header, the dial target and the certificate name check all
@@ -1185,6 +1186,11 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         Some((dest, dest_port)) => (dest.as_str(), dest.as_str(), *dest_port),
         None => (host, connect_host, port),
     };
+    // `WithDomain(uri.Host)` runs on the rewritten request URI, so the template
+    // sees the destination rather than the name the client asked for.
+    let fake_name = fake_template
+        .as_deref()
+        .map(|template| crate::fwd::expand_sni_template(template, host));
     let sni_primary = fake_name.clone().unwrap_or_else(|| host.to_string());
     let sni_list: Vec<String> = sni_candidates(&sni_primary, connect_host)
         .into_iter()

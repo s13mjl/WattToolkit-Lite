@@ -722,6 +722,21 @@ pub(crate) fn redirect_for<'a>(
 /// `Request.Headers.UserAgent = domainConfig.UserAgent.Replace("${origin}",
 /// Request.Headers.UserAgent, OrdinalIgnoreCase)` - the header value is
 /// replaced wholesale, and `${origin}` matches case-insensitively.
+/// Expands a manifest `FakeServerName` the way the original's `TlsSniPattern`
+/// does: `@domain` becomes the requested host and `@random` a varying tick, both
+/// replaced case-insensitively (`WithDomain` / `WithRandom`, TlsSniPattern.cs
+/// L58-L94). `@ipaddress` is deliberately not expanded: the original substitutes
+/// it per connect attempt with the address being dialled, while this program's
+/// attempts are per SNI name across all addresses.
+pub(crate) fn expand_sni_template(template: &str, domain: &str) -> String {
+    let ticks = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_default();
+    let with_domain = replace_ignore_case(template, "@domain", domain);
+    replace_ignore_case(&with_domain, "@random", &ticks)
+}
+
 pub(crate) fn apply_fake_user_agent(req: &mut http1::HttpRequest, template: &str) {
     let origin = req.header("User-Agent").unwrap_or("").to_string();
     let value = replace_ignore_case(template, "${origin}", &origin);
@@ -1015,6 +1030,27 @@ pub(crate) async fn dial_upstream_tls_no_sni(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// `TlsSniPattern` substitutes `@domain` (case-insensitively) with the request
+    /// host and `@random` with a varying tick; `@ipaddress` is per connect attempt
+    /// and is not expanded here.
+    #[test]
+    fn the_sni_template_expands_domain_and_random() {
+        assert_eq!(
+            expand_sni_template("SNI.@DOMAIN.example", "api.github.com"),
+            "SNI.api.github.com.example"
+        );
+        let expanded = expand_sni_template("@random.example", "a.test");
+        let tick = expanded.trim_end_matches(".example");
+        assert!(
+            tick.parse::<u128>().is_ok(),
+            "unexpected @random expansion: {expanded}"
+        );
+        assert_eq!(
+            expand_sni_template("@ipaddress.example", "a.test"),
+            "@ipaddress.example"
+        );
+    }
 
     #[test]
     fn the_fake_user_agent_template_replaces_the_origin_case_insensitively() {
