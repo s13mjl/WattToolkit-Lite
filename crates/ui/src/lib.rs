@@ -40,6 +40,7 @@ const WM_APP_INIT_SYNC: u32 = wm::WM_APP + 3;
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
     static DARK_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
+    static PAGE_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
     static LAST_MOUSE_DOWN: Cell<(usize, Instant)> =
         Cell::new((0, Instant::now()));
 }
@@ -175,14 +176,14 @@ unsafe fn ctl_color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     } else {
         Gdi::SetTextColor(hdc, 0);
     }
-    // Title/status sit on the window background; every other label sits on the
-    // white tab page.
+    // The tab control paints its page with the Windows 11 light body colour
+    // (#F9F9F9); title/status sit on the window's button-face background.
     if id == ids::TITLE || id == ids::STATUS {
         Gdi::SetBkColor(hdc, Gdi::GetSysColor(Gdi::COLOR_BTNFACE));
         Gdi::GetSysColorBrush(Gdi::COLOR_BTNFACE) as LRESULT
     } else {
-        Gdi::SetBkColor(hdc, 0x00FF_FFFF);
-        Gdi::GetSysColorBrush(Gdi::COLOR_WINDOW) as LRESULT
+        Gdi::SetBkColor(hdc, win32::rgb(249, 249, 249));
+        PAGE_BRUSH.with(|b| b.get()) as LRESULT
     }
 }
 
@@ -311,6 +312,7 @@ pub fn run(icon: IconData) -> Result<(), String> {
         let dpi = app.dpi;
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
+        PAGE_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(249, 249, 249))));
 
         let (ow, oh) = win32::adjusted_window_size(960, 680, dpi);
         let (sw, sh) = win32::screen_size();
@@ -396,6 +398,12 @@ pub fn run(icon: IconData) -> Result<(), String> {
         drop(app);
         toast::cleanup();
         DARK_BRUSH.with(|b| {
+            let brush = b.replace(std::ptr::null_mut());
+            if !brush.is_null() {
+                Gdi::DeleteObject(brush as Gdi::HGDIOBJ);
+            }
+        });
+        PAGE_BRUSH.with(|b| {
             let brush = b.replace(std::ptr::null_mut());
             if !brush.is_null() {
                 Gdi::DeleteObject(brush as Gdi::HGDIOBJ);

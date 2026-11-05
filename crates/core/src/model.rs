@@ -133,6 +133,12 @@ pub struct AccelerateProject {
     /// Fake TLS SNI (optional).
     #[serde(default)]
     pub fake_server_name: Option<String>,
+    /// Fake User-Agent (original `FakeUserAgent`, surfaced to the reverse proxy
+    /// as `IDomainConfig.UserAgent`). A `${origin}` substring is replaced with
+    /// the client's own User-Agent, case-insensitively - verbatim from
+    /// `HttpReverseProxyMiddleware` L134-L137.
+    #[serde(default)]
+    pub fake_user_agent: Option<String>,
     /// Listened domain names (semicolon-separated) written to hosts.
     pub listen_domain_names: String,
     #[serde(default)]
@@ -191,6 +197,7 @@ impl Default for AccelerateProject {
             ip_address: Vec::new(),
             ignore_ssl_cert_verification: false,
             fake_server_name: None,
+            fake_user_agent: None,
             listen_domain_names: String::new(),
             checked: false,
             three_state_enable: None,

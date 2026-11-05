@@ -25,6 +25,11 @@ pub type ConfiguredIps = Arc<RwLock<Vec<(String, Vec<IpAddr>)>>>;
 /// `ForwardDestination` alias only implies.
 pub type FakeNames = Arc<RwLock<Vec<(String, String)>>>;
 
+/// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`,
+/// `HttpReverseProxyMiddleware` L134-L137). Same first-pattern-wins list as
+/// `FakeNames`.
+pub type FakeUserAgents = Arc<RwLock<Vec<(String, String)>>>;
+
 /// Shared runtime state for the forward proxy.
 #[derive(Clone)]
 pub struct FwdRuntime {
@@ -46,6 +51,8 @@ pub struct FwdRuntime {
     /// honoured). They lead the candidate sequence, but the TLS handshake still
     /// decides whether an address is usable.
     pub configured_ips: ConfiguredIps,
+    /// Manifest `FakeUserAgent` per pattern (original `UserAgent`).
+    pub fake_user_agents: FakeUserAgents,
 }
 
 impl FwdRuntime {
@@ -682,6 +689,45 @@ pub(crate) fn manifest_fake_name_for<'a>(
     fake_name_for(table, host)
 }
 
+/// Rewrite the outgoing request's `User-Agent` from the manifest template,
+/// mirroring `HttpReverseProxyMiddleware` L134-L137 exactly:
+/// `Request.Headers.UserAgent = domainConfig.UserAgent.Replace("${origin}",
+/// Request.Headers.UserAgent, OrdinalIgnoreCase)` - the header value is
+/// replaced wholesale, and `${origin}` matches case-insensitively.
+pub(crate) fn apply_fake_user_agent(req: &mut http1::HttpRequest, template: &str) {
+    let origin = req.header("User-Agent").unwrap_or("").to_string();
+    let value = replace_ignore_case(template, "${origin}", &origin);
+    match req
+        .headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+    {
+        Some((_, v)) => *v = value,
+        None => req.headers.push(("User-Agent".to_string(), value)),
+    }
+}
+
+fn replace_ignore_case(hay: &str, needle: &str, with: &str) -> String {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    let mut out = String::with_capacity(hay.len());
+    let mut i = 0usize;
+    while i < h.len() {
+        if i + n.len() <= h.len() && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            out.push_str(with);
+            i += n.len();
+        } else {
+            let ch = hay[i..]
+                .chars()
+                .next()
+                .expect("byte index at char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// The second-level agent as configured, or `None` while the feature is off.
 ///
 /// Mirrors the `WebProxy` the original `ReverseProxyHttpClientFactory` builds from
@@ -943,6 +989,35 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn the_fake_user_agent_template_replaces_the_origin_case_insensitively() {
+        let mut req = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![(
+                "User-Agent".to_string(),
+                "Chrome/150.0.6478.183".to_string(),
+            )],
+            body: Vec::new(),
+        };
+        apply_fake_user_agent(&mut req, "Watt/1.0 ${OrIgIn} ext");
+        assert_eq!(
+            req.header("User-Agent"),
+            Some("Watt/1.0 Chrome/150.0.6478.183 ext")
+        );
+
+        // No inbound header at all: `${origin}` expands to the empty string,
+        // and the header is created.
+        let mut bare = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        apply_fake_user_agent(&mut bare, "Only ${origin}");
+        assert_eq!(bare.header("User-Agent"), Some("Only "));
+    }
+
+    #[test]
     fn wildcard_matching() {
         let mut domains = HashSet::new();
         domains.insert("*.pdx01.abs.hls.ttvnw.net".to_string());
@@ -1119,6 +1194,7 @@ mod tests {
             mitm: None,
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(configured)),
+            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1480,6 +1556,7 @@ mod tests {
             mitm: None,
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(configured)),
+            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -1512,6 +1589,7 @@ mod tests {
             mitm: None,
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
+            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1605,6 +1683,7 @@ mod tests {
             mitm: None,
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
+            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -1653,6 +1732,7 @@ mod tests {
             mitm: None,
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
+            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1910,6 +1990,7 @@ mod tests {
             mitm: None,
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
+            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
         };
         // The browser end of a loopback pair; the accepted end stands in for the
         // socket `run_steered_tunnel_on` would have handed to the handler.
@@ -2518,6 +2599,16 @@ async fn handle_http(
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
     let accelerated = is_accelerated(&host, &domains);
+
+    // `UserAgent` comes from the matched domain config, so the same
+    // `OnlyEnableProxyScript` gate that hides the manifest applies (see
+    // `manifest_fake_name_for`).
+    if !cfg.only_enable_proxy_script {
+        let ua_table = rt.fake_user_agents.read().unwrap();
+        if let Some(template) = fake_name_for(&ua_table, &host) {
+            apply_fake_user_agent(&mut req2, template);
+        }
+    }
 
     // Plain-HTTP requests are answered with a redirect before any upstream work,
     // mirroring the original `HttpReverseProxyMiddleware`: for an http request to

@@ -113,6 +113,8 @@ pub struct MitmRuntime {
     /// host. Absent means the requested host itself is presented (see
     /// `sni_candidates`).
     pub fake_names: crate::fwd::FakeNames,
+    /// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`).
+    pub fake_user_agents: crate::fwd::FakeUserAgents,
 }
 
 /// Build the rustls server config.
@@ -1122,6 +1124,22 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     pool: &UpstreamPool,
 ) -> bool {
     let cfg = rt.config.read().unwrap().clone();
+    // `UserAgent` comes from the matched domain config
+    // (`HttpReverseProxyMiddleware` L134-L137). The same
+    // `OnlyEnableProxyScript` gate that hides the rest of the manifest hides
+    // it too, and the request is only cloned for projects that actually carry
+    // a `FakeUserAgent`.
+    let req_with_agent: Option<http1::HttpRequest> = if cfg.only_enable_proxy_script {
+        None
+    } else {
+        let table = rt.fake_user_agents.read().unwrap();
+        crate::fwd::fake_name_for(&table, host).map(|template| {
+            let mut owned = req.clone();
+            crate::fwd::apply_fake_user_agent(&mut owned, template);
+            owned
+        })
+    };
+    let req = req_with_agent.as_ref().unwrap_or(req);
     let accelerated = crate::fwd::is_accelerated(host, &rt.domains.read().unwrap());
     let retry_response = accelerated && retryable_response(&req.method, &req.path);
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
@@ -2237,6 +2255,7 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             )),
+            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
             fake_names: Arc::new(RwLock::new(

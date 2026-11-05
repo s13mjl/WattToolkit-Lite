@@ -3,7 +3,8 @@
 
 use crate::cert::CertificateManager;
 use crate::fwd::{
-    run_forward_proxy_on, run_steered_tunnel_on, ConfiguredIps, FakeNames, FwdRuntime,
+    run_forward_proxy_on, run_steered_tunnel_on, ConfiguredIps, FakeNames, FakeUserAgents,
+    FwdRuntime,
 };
 use crate::hosts;
 use crate::mitm::{run_mitm_on, MitmRuntime};
@@ -231,6 +232,40 @@ fn leaf_local_alias(leaf: &AccelerateProject) -> Option<String> {
     Some(aliases.to_lowercase())
 }
 
+/// The manifest's fake User-Agents (original `FakeUserAgent`, surfaced to the
+/// reverse proxy as `IDomainConfig.UserAgent`): one entry per
+/// `MatchDomainNames` pattern, in manifest order, same gates as
+/// `collect_fake_names`. The value keeps its case (only `${origin}` matching
+/// is case-insensitive).
+fn collect_fake_user_agents(groups: &[AccelerateProjectGroup]) -> Vec<(String, String)> {
+    let mut user_agents: Vec<(String, String)> = Vec::new();
+    for grp in groups {
+        if grp.three_state_enable != Some(true) {
+            continue;
+        }
+        for proj in &grp.items {
+            for leaf in proj.all_leaves() {
+                if leaf.three_state_enable != Some(true) {
+                    continue;
+                }
+                if let Some(ua) = &leaf.fake_user_agent {
+                    let ua = ua.trim();
+                    if ua.is_empty() {
+                        continue;
+                    }
+                    for d in leaf.match_domain_names.split(';') {
+                        let d = d.trim().to_lowercase();
+                        if !d.is_empty() {
+                            user_agents.push((d, ua.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    user_agents
+}
+
 fn collect_fake_names(groups: &[AccelerateProjectGroup]) -> Vec<(String, String)> {
     let mut fake_names: Vec<(String, String)> = Vec::new();
     for grp in groups {
@@ -379,6 +414,8 @@ struct Inner {
     /// `ReverseProxyConfig.FakeServerName`), the SNI the MITM upstream presents.
     /// Same list/order reasoning as `configured_ips`.
     pub fake_names: FakeNames,
+    /// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`).
+    pub fake_user_agents: FakeUserAgents,
     pub started_at: Option<SystemTime>,
 }
 
@@ -390,6 +427,7 @@ impl ProxyManager {
         let forward = Arc::new(RwLock::new(std::collections::HashMap::new()));
         let configured_ips = Arc::new(RwLock::new(Vec::new()));
         let fake_names = Arc::new(RwLock::new(Vec::new()));
+        let fake_user_agents = Arc::new(RwLock::new(Vec::new()));
         let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -405,6 +443,7 @@ impl ProxyManager {
                 forward,
                 configured_ips,
                 fake_names,
+                fake_user_agents,
                 started_at: None,
             })),
             cert: Arc::new(CertificateManager::new()),
@@ -562,6 +601,7 @@ impl ProxyManager {
             }
         }
         let fake_names = collect_fake_names(groups);
+        let fake_user_agents = collect_fake_user_agents(groups);
         // Blocked host -> reachable substitute hostname (original
         // `ForwardDestination` + `TlsSni`). Mirrors the official data, where
         // sites are aliased onto their CDN hostnames.
@@ -601,6 +641,7 @@ impl ProxyManager {
         *g.forward.write().unwrap() = forward.clone();
         *g.configured_ips.write().unwrap() = configured_ips.clone();
         *g.fake_names.write().unwrap() = fake_names.clone();
+        *g.fake_user_agents.write().unwrap() = fake_user_agents.clone();
         *g.config.write().unwrap() = settings.clone();
         log::info!(
             target: "wtlite_core::proxy",
@@ -642,6 +683,7 @@ impl ProxyManager {
         let forward_arc = g.forward.clone();
         let configured_ips_arc = g.configured_ips.clone();
         let fake_names_arc = g.fake_names.clone();
+        let fake_user_agents_arc = g.fake_user_agents.clone();
         let cert = self.cert.clone();
         // Root cert is needed by the MITM path (Hosts + DnsIntercept modes).
         let root_for_mitm = cert.root().ok();
@@ -701,6 +743,7 @@ impl ProxyManager {
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
                     fake_names: fake_names_arc.clone(),
+                    fake_user_agents: fake_user_agents_arc.clone(),
                     domains: domains_arc.clone(),
                     cert_relaxed: cert_relaxed_arc.clone(),
                 })
@@ -745,6 +788,7 @@ impl ProxyManager {
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
                     fake_names: fake_names_arc.clone(),
+                    fake_user_agents: fake_user_agents_arc.clone(),
                     domains: domains_arc.clone(),
                     cert_relaxed: cert_relaxed_arc.clone(),
                 };
@@ -795,6 +839,7 @@ impl ProxyManager {
                     mitm: mitm_rt.clone(),
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
+                    fake_user_agents: fake_user_agents_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -851,6 +896,7 @@ impl ProxyManager {
                     mitm: mitm_rt.clone(),
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
+                    fake_user_agents: fake_user_agents_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -979,6 +1025,7 @@ impl ProxyManager {
                             forward: forward_arc.clone(),
                             configured_ips: configured_ips_arc.clone(),
                             fake_names: fake_names_arc.clone(),
+                            fake_user_agents: fake_user_agents_arc.clone(),
                             domains: domains_arc.clone(),
                             cert_relaxed: cert_relaxed_arc.clone(),
                         };
@@ -994,6 +1041,7 @@ impl ProxyManager {
                             mitm: None,
                             forward: forward_arc.clone(),
                             configured_ips: configured_ips_arc.clone(),
+                            fake_user_agents: fake_user_agents_arc.clone(),
                         };
                         tokio::spawn(async move {
                             let _ = run_steered_tunnel_on(mitm_listener, rt).await;
@@ -1009,6 +1057,7 @@ impl ProxyManager {
                     mitm: mitm_rt.clone(),
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
+                    fake_user_agents: fake_user_agents_arc.clone(),
                 };
                 let task_fwd = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(fwd_listener, fwd_rt).await;
@@ -1106,9 +1155,9 @@ impl Default for ProxyManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_cert_relaxed, collect_fake_names, is_decrypting_mode, leaf_local_alias,
-        leaf_local_ips, local_decryption_fallback_warning, proxy_bind_ip, should_decrypt_locally,
-        DecryptionSite,
+        collect_cert_relaxed, collect_fake_names, collect_fake_user_agents, is_decrypting_mode,
+        leaf_local_alias, leaf_local_ips, local_decryption_fallback_warning, proxy_bind_ip,
+        should_decrypt_locally, DecryptionSite,
     };
     use crate::model::{AccelerateProject, AccelerateProjectGroup, ProxyMode, ProxyType};
     use std::net::IpAddr;
@@ -1171,9 +1220,41 @@ mod tests {
             three_state_enable: Some(enabled),
             match_domain_names: pattern.to_string(),
             fake_server_name: fake.map(str::to_string),
+            fake_user_agent: None,
             ignore_ssl_cert_verification: ignore_cert,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn fake_user_agents_follow_the_manifest_gates_and_pattern_order() {
+        let with_agent = AccelerateProject {
+            three_state_enable: Some(true),
+            match_domain_names: "*.a.com;b.com".to_string(),
+            fake_user_agent: Some("Watt/1.0 ${origin}".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            collect_fake_user_agents(&[group(true, vec![with_agent.clone()])]),
+            vec![
+                ("*.a.com".to_string(), "Watt/1.0 ${origin}".to_string()),
+                ("b.com".to_string(), "Watt/1.0 ${origin}".to_string()),
+            ]
+        );
+        // Disabled group and disabled leaf are both skipped, like the other
+        // manifest collectors.
+        assert!(collect_fake_user_agents(&[group(false, vec![with_agent.clone()])]).is_empty());
+        let disabled_leaf = AccelerateProject {
+            three_state_enable: Some(false),
+            ..with_agent.clone()
+        };
+        assert!(collect_fake_user_agents(&[group(true, vec![disabled_leaf])]).is_empty());
+        // An empty template is no template at all.
+        let blank = AccelerateProject {
+            fake_user_agent: Some("   ".to_string()),
+            ..with_agent
+        };
+        assert!(collect_fake_user_agents(&[group(true, vec![blank])]).is_empty());
     }
 
     fn group(enabled: bool, items: Vec<AccelerateProject>) -> AccelerateProjectGroup {
@@ -1276,6 +1357,7 @@ mod tests {
                         three_state_enable: Some(true),
                         match_domain_names: "parent.example.com".to_string(),
                         fake_server_name: Some("parent-cdn.example.net".to_string()),
+                        fake_user_agent: None,
                         items: vec![leaf(
                             " A.com ;*.B.com",
                             Some(" CDN.Example.NET "),
