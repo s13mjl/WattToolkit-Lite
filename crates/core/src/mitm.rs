@@ -1875,13 +1875,21 @@ pub(crate) fn upstream_connector(agent_on: bool, cert_relaxed: bool) -> tokio_ru
 /// Built once: `RootCertStore::from_iter` parses the whole webpki bundle, and
 /// doing that per request was pure CPU on the page's critical path. The
 /// connector is cheap to clone (an `Arc` inside).
+///
+/// "Standard" here means webpki's chain and name rules **plus** the original's
+/// second look at a name mismatch - see `SanFallbackVerifier`.
 pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
     static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     CONNECTOR
         .get_or_init(|| {
             ensure_crypto_provider();
+            let inner = WebPkiServerVerifier::builder(webpki_roots())
+                .build()
+                .expect("webpki verifier");
+            let verifier = Arc::new(SanFallbackVerifier { inner });
             let config = rustls::ClientConfig::builder()
-                .with_root_certificates(webpki_roots())
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth();
             // Deliberately no ALPN: the original `ConnectCallback` never sets
             // `ApplicationProtocols`, so upstream stays HTTP/1.1 (see the note
@@ -1889,6 +1897,114 @@ pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
             tokio_rustls::TlsConnector::from(Arc::new(config))
         })
         .clone()
+}
+
+/// The original's answer to `RemoteCertificateNameMismatch` when the manifest
+/// does not set `TlsIgnoreNameMismatch` (`ValidateServerCertificate`,
+/// `ReverseProxyHttpClientHandler.cs` L320-L334): it reads the certificate's own
+/// SAN dNSName list (`ReadDnsNames` L377-L417 - SAN only, no CN fallback) and
+/// re-checks the requested domain with `IsMatch` (L425-L440): name equal, or a
+/// leading `*` compared by `domain.EndsWith(dnsName[1..])`.
+///
+/// webpki lets `*` stand for a single leftmost label, so a certificate carrying
+/// `*.github.com` is refused for `a.b.github.com` where the original accepts it -
+/// and the rejected handshake would push the request onto the next candidate
+/// address.
+fn san_covers_domain(end_entity: &CertificateDer<'_>, domain: &str) -> bool {
+    let lower = domain.to_ascii_lowercase();
+    let loose = |name: &str| -> bool {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return false;
+        }
+        name == lower || (name.starts_with('*') && lower.ends_with(&name[1..]))
+    };
+    match x509_parser::parse_x509_certificate(end_entity.as_ref()) {
+        Ok((_, cert)) => cert.extensions().iter().any(|ext| {
+            if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) =
+                ext.parsed_extension()
+            {
+                return san.general_names.iter().any(|gn| {
+                    matches!(gn, x509_parser::extensions::GeneralName::DNSName(name) if loose(name))
+                });
+            }
+            false
+        }),
+        Err(_) => false,
+    }
+}
+
+/// Name-mismatch second look shared by the strict and the no-SNI verifiers.
+fn accept_name_mismatch_after_san(
+    result: Result<ServerCertVerified, rustls::Error>,
+    end_entity: &CertificateDer<'_>,
+    server_name: &ServerName<'_>,
+) -> Result<ServerCertVerified, rustls::Error> {
+    let mismatch = matches!(
+        result,
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. }
+        ))
+    );
+    if mismatch {
+        if let ServerName::DnsName(name) = server_name {
+            if san_covers_domain(end_entity, name.as_ref()) {
+                return Ok(ServerCertVerified::assertion());
+            }
+        }
+    }
+    result
+}
+
+/// The webpki verifier with the original's SAN fallback on top: only a *name*
+/// mismatch is re-judged, an untrusted chain or an expired certificate still
+/// rejects exactly as `errors == SslPolicyErrors.None` does there.
+#[derive(Debug)]
+struct SanFallbackVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for SanFallbackVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let result = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        accept_name_mismatch_after_san(result, end_entity, server_name)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Certificate verifier for a no-SNI handshake.
@@ -1920,7 +2036,9 @@ impl ServerCertVerifier for NoSniVerifier {
         if self.tolerate_name_mismatch {
             return NameMismatchTolerantVerifier::accept_name_mismatch(result);
         }
-        result
+        // Without `TlsIgnoreNameMismatch` the original still re-judges the
+        // mismatch against the certificate's SAN list.
+        accept_name_mismatch_after_san(result, end_entity, &name)
     }
 
     fn verify_tls12_signature(
@@ -2163,6 +2281,84 @@ mod tests {
 
     /// `TlsIgnoreNameMismatch`, verbatim: a certificate the chain accepts but
     /// that names another host is tolerated; a chain failure is not.
+    /// A certificate whose only SAN is `*.github.com` covers `a.b.github.com` for
+    /// the original (`IsMatch` compares by `EndsWith(dnsName[1..])`,
+    /// `ReverseProxyHttpClientHandler.cs` L425-L440) while webpki limits `*` to one
+    /// leftmost label; and a name the SAN list really does not cover stays refused.
+    #[test]
+    fn a_wildcard_san_covers_deeper_labels_like_the_original() {
+        ensure_crypto_provider();
+        let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut rp = rcgen::CertificateParams::new(vec!["wtlite-san-root".to_string()]).unwrap();
+        rp.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = rp.self_signed(&root_key).unwrap();
+        let root_der = rustls::pki_types::CertificateDer::from(root.der().to_vec());
+        let issuer = rcgen::Issuer::from_ca_cert_der(&root_der.clone(), root_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let lp = rcgen::CertificateParams::new(vec!["*.github.com".to_string()]).unwrap();
+        let leaf = lp.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_der = rustls::pki_types::CertificateDer::from(leaf.der().to_vec());
+
+        let mut store = rustls::RootCertStore::empty();
+        store.add(root_der).unwrap();
+        let store = Arc::new(store);
+        let now = UnixTime::now();
+        let name = |host: &str| rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+        let strict_inner = || {
+            WebPkiServerVerifier::builder(store.clone())
+                .build()
+                .unwrap()
+        };
+
+        // webpki on its own refuses the deeper label; that rejection is what used
+        // to push the request onto the next candidate address.
+        let deeper = name("a.b.github.com");
+        assert!(strict_inner()
+            .verify_server_cert(&leaf_der, &[], &deeper, &[], now)
+            .is_err());
+        let with_fallback = SanFallbackVerifier {
+            inner: strict_inner(),
+        };
+        assert!(with_fallback
+            .verify_server_cert(&leaf_der, &[], &deeper, &[], now)
+            .is_ok());
+
+        // `*.github.com` requires the dot, so the bare domain is not covered -
+        // exactly the original's `EndsWith`, which refuses it too.
+        let bare = name("github.com");
+        assert!(with_fallback
+            .verify_server_cert(&leaf_der, &[], &bare, &[], now)
+            .is_err());
+
+        // Neither is a name outside the tree, and an untrusted chain is still
+        // refused for a name the SAN does cover.
+        let outside = name("gitlab.com");
+        assert!(with_fallback
+            .verify_server_cert(&leaf_der, &[], &outside, &[], now)
+            .is_err());
+        let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut op = rcgen::CertificateParams::new(vec!["wtlite-san-other".to_string()]).unwrap();
+        op.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let other_root = op.self_signed(&other_key).unwrap();
+        let mut other_store = rustls::RootCertStore::empty();
+        other_store
+            .add(rustls::pki_types::CertificateDer::from(
+                other_root.der().to_vec(),
+            ))
+            .unwrap();
+        let untrusted = SanFallbackVerifier {
+            inner: WebPkiServerVerifier::builder(Arc::new(other_store))
+                .build()
+                .unwrap(),
+        };
+        assert!(
+            untrusted
+                .verify_server_cert(&leaf_der, &[], &deeper, &[], now)
+                .is_err(),
+            "a broken chain was accepted by the SAN fallback"
+        );
+    }
+
     #[test]
     fn the_relaxed_verifier_tolerates_only_a_name_mismatch() {
         ensure_crypto_provider();
