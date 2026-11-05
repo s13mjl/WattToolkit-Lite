@@ -115,6 +115,10 @@ pub struct MitmRuntime {
     pub fake_names: crate::fwd::FakeNames,
     /// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`).
     pub fake_user_agents: crate::fwd::FakeUserAgents,
+    /// Pattern -> `ProxyType::Redirect` destination (original
+    /// `IDomainConfig.Destination`). Only the https destinations (port 443) are
+    /// rewritten here; see `forward_one`.
+    pub redirects: crate::fwd::Redirects,
 }
 
 /// Build the rustls server config.
@@ -1154,17 +1158,33 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // off entirely (`=> true`, L111); a manifest entry asking for
     // `TlsIgnoreNameMismatch` tolerates only the name mismatch (L320-L334).
     let cert_relaxed = crate::fwd::is_accelerated(host, &rt.cert_relaxed.read().unwrap());
-    let connector = if agent_on {
-        insecure_tls_connector()
-    } else if cert_relaxed {
-        relaxed_tls_connector()
-    } else {
-        tls_connector()
-    };
+    let connector = upstream_connector(agent_on, cert_relaxed);
     // Computed before the budget so a pooled connection can be matched and used
     // without re-running DNS or the endpoint sequence.
     let fake_name = crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), host)
         .map(str::to_string);
+    // `ProxyType::Redirect` (original `IDomainConfig.Destination`, consumed by
+    // `GetDestinationPrefix` L232-L243): the middleware rewrites the whole request
+    // URI, so the Host header, the dial target and the certificate name check all
+    // follow the destination while the path stays as it was. Every manifest lookup
+    // above is keyed on the *requested* host because the original selects its
+    // domain config before the rewrite.
+    //
+    // A plaintext destination - any port but 443, per the original's
+    // `Scheme = Port == 443 ? https : http` - is not rewritten here: the original
+    // would forward it in the clear, and every upstream connection on this path is
+    // TLS. Those patterns are announced at startup.
+    let redirect_dest: Option<(String, u16)> = if cfg.only_enable_proxy_script {
+        None
+    } else {
+        let table = rt.redirects.read().unwrap();
+        crate::fwd::redirect_for(&table, host)
+            .and_then(|(_, dest, port, https)| (*https).then(|| (dest.clone(), *port)))
+    };
+    let (host, connect_host, port) = match &redirect_dest {
+        Some((dest, dest_port)) => (dest.as_str(), dest.as_str(), *dest_port),
+        None => (host, connect_host, port),
+    };
     let sni_primary = fake_name.clone().unwrap_or_else(|| host.to_string());
     let sni_list: Vec<String> = sni_candidates(&sni_primary, connect_host)
         .into_iter()
@@ -1834,6 +1854,21 @@ fn webpki_roots() -> Arc<rustls::RootCertStore> {
         .clone()
 }
 
+/// The connector an upstream leg for `host` uses, shared by the decrypting path
+/// and the plain forward leg: with the second-level agent on the original turns
+/// certificate validation off entirely (`ReverseProxyHttpClientHandler.cs` L111,
+/// `=> true`); a manifest entry asking for `TlsIgnoreNameMismatch` tolerates only
+/// the name mismatch (L320-L334); everything else is verified against the roots.
+pub(crate) fn upstream_connector(agent_on: bool, cert_relaxed: bool) -> tokio_rustls::TlsConnector {
+    if agent_on {
+        insecure_tls_connector()
+    } else if cert_relaxed {
+        relaxed_tls_connector()
+    } else {
+        tls_connector()
+    }
+}
+
 /// TLS client connector for upstream dialling, with standard certificate
 /// verification.
 ///
@@ -2256,6 +2291,7 @@ mod tests {
                     .collect(),
             )),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
+            redirects: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
             fake_names: Arc::new(RwLock::new(

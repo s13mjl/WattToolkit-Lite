@@ -74,9 +74,16 @@ impl fmt::Display for ProxyMode {
 #[serde(rename_all = "camelCase")]
 pub enum ProxyType {
     #[default]
-    /// Normal local reverse proxy.
+    /// Normal local reverse proxy (the original `ProxyType.Local`; the aliases
+    /// accept a hand-edited or original-tool cache that keeps the official name).
+    #[serde(alias = "local", alias = "Local")]
     Normal,
+    /// Reverse-proxy to `ForwardDomainNames:Port` (original
+    /// `ProxyType.Redirect`, `IDomainConfig.Destination`).
+    #[serde(alias = "Redirect")]
+    Redirect,
     /// Server-side (remote) acceleration, Beta.
+    #[serde(alias = "ServerAccelerate")]
     ServerAccelerate,
 }
 
@@ -130,6 +137,10 @@ pub struct AccelerateProject {
     pub ip_address: Vec<IpAddr>,
     #[serde(default)]
     pub ignore_ssl_cert_verification: bool,
+    /// Destination port for `ProxyType::Redirect` entries (original DTO
+    /// `Port`); unused otherwise.
+    #[serde(default)]
+    pub port: u16,
     /// Fake TLS SNI (optional).
     #[serde(default)]
     pub fake_server_name: Option<String>,
@@ -196,6 +207,7 @@ impl Default for AccelerateProject {
             forward_domain_names: None,
             ip_address: Vec::new(),
             ignore_ssl_cert_verification: false,
+            port: 0,
             fake_server_name: None,
             fake_user_agent: None,
             listen_domain_names: String::new(),
@@ -292,5 +304,42 @@ impl Default for AccelerateProjectGroup {
             three_state_enable: None,
             items: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lite's own manifest stores the field names in snake case and the proxy type
+    /// in camel case, but a hand-edited file may keep the original's PascalCase
+    /// enum names, and a leaf that says nothing about the destination still has to
+    /// load - an unknown variant would fail the whole manifest.
+    #[test]
+    fn a_manifest_leaf_reads_proxy_type_and_port() {
+        let leaf: AccelerateProject = serde_json::from_str(
+            r#"{"id":"1","name":"m","match_domain_names":"a.com","proxy_type":"redirect",
+                 "forward_domain_names":"mirror.example","port":443}"#,
+        )
+        .unwrap();
+        assert_eq!(leaf.proxy_type, ProxyType::Redirect);
+        assert_eq!(leaf.port, 443);
+        assert_eq!(leaf.forward_domain_names.as_deref(), Some("mirror.example"));
+
+        for (text, expected) in [
+            (r#""local""#, ProxyType::Normal),
+            (r#""Local""#, ProxyType::Normal),
+            (r#""Redirect""#, ProxyType::Redirect),
+            (r#""serverAccelerate""#, ProxyType::ServerAccelerate),
+            (r#""ServerAccelerate""#, ProxyType::ServerAccelerate),
+        ] {
+            let parsed: ProxyType = serde_json::from_str(text).unwrap();
+            assert_eq!(parsed, expected, "{text}");
+        }
+
+        let bare: AccelerateProject =
+            serde_json::from_str(r#"{"id":"2","name":"n","match_domain_names":"b.com"}"#).unwrap();
+        assert_eq!(bare.proxy_type, ProxyType::Normal);
+        assert_eq!(bare.port, 0);
     }
 }

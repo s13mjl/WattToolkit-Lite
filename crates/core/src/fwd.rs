@@ -30,6 +30,15 @@ pub type FakeNames = Arc<RwLock<Vec<(String, String)>>>;
 /// `FakeNames`.
 pub type FakeUserAgents = Arc<RwLock<Vec<(String, String)>>>;
 
+/// A `ProxyType::Redirect` destination: pattern -> (host, port, https).
+///
+/// Mirrors `AccelerateProjectDTO`'s `IDomainConfig.Destination`:
+/// `UriBuilder { Scheme = Port == 443 ? https : http, Host = ForwardDomainNames,
+/// Port }` - only port 443 yields an https destination; every other port is
+/// plaintext. The tuple carries that bit so the forward path can pick TLS or a
+/// plain dial accordingly.
+pub type Redirects = Arc<RwLock<Vec<(String, String, u16, bool)>>>;
+
 /// Shared runtime state for the forward proxy.
 #[derive(Clone)]
 pub struct FwdRuntime {
@@ -53,6 +62,13 @@ pub struct FwdRuntime {
     pub configured_ips: ConfiguredIps,
     /// Manifest `FakeUserAgent` per pattern (original `UserAgent`).
     pub fake_user_agents: FakeUserAgents,
+    /// `ProxyType::Redirect` destinations by manifest pattern.
+    pub redirects: Redirects,
+    /// Acceleration patterns whose manifest entry sets
+    /// `ignore_ssl_cert_verification` (original `TlsIgnoreNameMismatch`). Only the
+    /// TLS leg of `handle_http` reads it - the decrypting path carries the same
+    /// set on `MitmRuntime`.
+    pub cert_relaxed: Arc<RwLock<std::collections::HashSet<String>>>,
 }
 
 impl FwdRuntime {
@@ -689,6 +705,18 @@ pub(crate) fn manifest_fake_name_for<'a>(
     fake_name_for(table, host)
 }
 
+/// The redirect destination configured for `host`, or `None` while
+/// `OnlyEnableProxyScript` is on (the original then never reaches a domain
+/// config at all). First matching pattern wins, like the other manifest lists.
+pub(crate) fn redirect_for<'a>(
+    table: &'a [(String, String, u16, bool)],
+    host: &str,
+) -> Option<&'a (String, String, u16, bool)> {
+    table
+        .iter()
+        .find(|(pattern, ..)| domain_matches(pattern, host))
+}
+
 /// Rewrite the outgoing request's `User-Agent` from the manifest template,
 /// mirroring `HttpReverseProxyMiddleware` L134-L137 exactly:
 /// `Request.Headers.UserAgent = domainConfig.UserAgent.Replace("${origin}",
@@ -1017,6 +1045,31 @@ mod tests {
         assert_eq!(bare.header("User-Agent"), Some("Only "));
     }
 
+    /// A destination table in manifest order: the first pattern that matches wins,
+    /// and only a port-443 entry carries the https flag.
+    #[test]
+    fn the_first_matching_redirect_pattern_wins() {
+        let table: Vec<(String, String, u16, bool)> = vec![
+            (
+                "*.a.com".to_string(),
+                "mirror.example".to_string(),
+                443,
+                true,
+            ),
+            (
+                "x.a.com".to_string(),
+                "other.example".to_string(),
+                8080,
+                false,
+            ),
+        ];
+        let hit = redirect_for(&table, "x.a.com").unwrap();
+        assert_eq!(hit.1, "mirror.example");
+        assert_eq!(hit.2, 443);
+        assert!(hit.3);
+        assert!(redirect_for(&table, "b.com").is_none());
+    }
+
     #[test]
     fn wildcard_matching() {
         let mut domains = HashSet::new();
@@ -1195,6 +1248,8 @@ mod tests {
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(configured)),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
+            redirects: Arc::new(RwLock::new(Vec::new())),
+            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1536,10 +1591,69 @@ mod tests {
     /// dials the *system* answer of a name spends one connect attempt per endpoint
     /// the OS yields, and an unreachable link-local endpoint costs about two
     /// seconds - enough to sit uncomfortably close to the fixed five.
+    /// A `Redirect` destination is dialled in place of the requested host, with the
+    /// destination's own authority in the `Host` header and the path kept - the
+    /// plaintext (port other than 443) half of the original's `UriBuilder`, which
+    /// this leg can serve in the clear.
+    #[tokio::test]
+    async fn a_redirect_destination_is_dialled_with_its_own_authority() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let seen = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = format!("received:{seen}");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let answer = handle_http_full(
+            ProxySettings::default(),
+            HashSet::new(),
+            Vec::new(),
+            vec![("src.test".to_string(), "127.0.0.1".to_string(), port, false)],
+            "http://src.test/foo",
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            answer.contains("GET /foo HTTP/1.1\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(
+            answer.contains(&format!("Host: 127.0.0.1:{port}\r\n")),
+            "unexpected answer: {answer}"
+        );
+        assert!(
+            !answer.contains("src.test"),
+            "the destination must replace the requested host: {answer}"
+        );
+        fake.abort();
+    }
+
     async fn handle_http_with(
         cfg: ProxySettings,
         domains: HashSet<String>,
         configured: Vec<(String, Vec<IpAddr>)>,
+        target: &str,
+        limit: std::time::Duration,
+    ) -> String {
+        handle_http_full(cfg, domains, configured, Vec::new(), target, limit).await
+    }
+
+    /// `handle_http_with` with a `ProxyType::Redirect` table in hand.
+    async fn handle_http_full(
+        cfg: ProxySettings,
+        domains: HashSet<String>,
+        configured: Vec<(String, Vec<IpAddr>)>,
+        redirects: Vec<(String, String, u16, bool)>,
         target: &str,
         limit: std::time::Duration,
     ) -> String {
@@ -1557,6 +1671,8 @@ mod tests {
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(configured)),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
+            redirects: Arc::new(RwLock::new(redirects)),
+            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -1590,6 +1706,8 @@ mod tests {
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
+            redirects: Arc::new(RwLock::new(Vec::new())),
+            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1684,6 +1802,8 @@ mod tests {
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
+            redirects: Arc::new(RwLock::new(Vec::new())),
+            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -1733,6 +1853,8 @@ mod tests {
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
+            redirects: Arc::new(RwLock::new(Vec::new())),
+            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1991,6 +2113,8 @@ mod tests {
             forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
+            redirects: Arc::new(RwLock::new(Vec::new())),
+            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
         };
         // The browser end of a loopback pair; the accepted end stands in for the
         // socket `run_steered_tunnel_on` would have handed to the handler.
@@ -2587,7 +2711,7 @@ async fn handle_http(
     // https:// absolute target is port 443. The old default of 443 made every
     // portless plain-HTTP proxy request dial the TLS port and fail.
     let default_port = if is_plain_http(uri) { 80 } else { 443 };
-    let (host, port) = parse_host_port_default(&hostpart, default_port)
+    let (mut host, mut port) = parse_host_port_default(&hostpart, default_port)
         .unwrap_or_else(|| (hostpart.clone(), default_port));
     let path = match r.find('/') {
         Some(i) => r[i..].to_string(),
@@ -2599,23 +2723,19 @@ async fn handle_http(
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
     let accelerated = is_accelerated(&host, &domains);
-
-    // `UserAgent` comes from the matched domain config, so the same
-    // `OnlyEnableProxyScript` gate that hides the manifest applies (see
-    // `manifest_fake_name_for`).
-    if !cfg.only_enable_proxy_script {
-        let ua_table = rt.fake_user_agents.read().unwrap();
-        if let Some(template) = fake_name_for(&ua_table, &host) {
-            apply_fake_user_agent(&mut req2, template);
-        }
-    }
+    // The manifest tables are keyed on the *requested* host: the original selects
+    // its domain config from the request host (`HttpReverseProxyMiddleware` L77)
+    // and only rewrites the request URI afterwards (L124-L132), so a `Redirect`
+    // destination must not feed the other lookups.
+    let req_host = host.clone();
 
     // Plain-HTTP requests are answered with a redirect before any upstream work,
-    // mirroring the original `HttpReverseProxyMiddleware`: for an http request to
-    // a proxied host it replies
+    // mirroring the original `HttpReverseProxyMiddleware` L118-L121: for an http
+    // request to a proxied host it replies
     // `Redirect("https://" + Request.Host.Host + RawUrl())`, i.e. the scheme is
-    // swapped, the port is dropped and the path + query are preserved. The scope
-    // here is narrowed to accelerated hosts (the original redirects every
+    // swapped, the port is dropped and the path + query are preserved - and it
+    // uses the *request* host, not any destination the config might rewrite to.
+    // The scope here is narrowed to accelerated hosts (the original redirects every
     // domain-like host, matched or not) - deviation note in the review report
     // (P1-7). The predicate itself is a second deviation, recorded there as P2-9:
     // the original tests `Request.Scheme == Uri.UriSchemeHttp`, and that is the
@@ -2627,7 +2747,7 @@ async fn handle_http(
     // and a client that keeps using absolute form over the plain proxy would loop
     // there; no real client sends that shape (browsers CONNECT for https).
     if cfg.enable_http_proxy_to_https && is_plain_http(uri) && accelerated {
-        let location = format!("https://{host}{}", req2.path);
+        let location = format!("https://{req_host}{}", req2.path);
         let head = format!(
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
@@ -2635,14 +2755,49 @@ async fn handle_http(
             .await
             .map_err(|e| e.to_string())?;
         rt.send_log(format!(
-            "[HTTP] {} {host}:{port} -> 302 {location}",
+            "[HTTP] {} {req_host}:{port} -> 302 {location}",
             req.method
         ));
         return Ok(());
     }
 
+    // `UserAgent` comes from the matched domain config, so the same
+    // `OnlyEnableProxyScript` gate that hides the manifest applies (see
+    // `manifest_fake_name_for`).
+    if !cfg.only_enable_proxy_script {
+        let ua_table = rt.fake_user_agents.read().unwrap();
+        if let Some(template) = fake_name_for(&ua_table, &req_host) {
+            apply_fake_user_agent(&mut req2, template);
+        }
+    }
+
+    // `ProxyType::Redirect`: the original rewrites the forward target to
+    // `destinationPrefix` (GetDestinationPrefix L232-L243) and the upstream
+    // handler then sets `Host` to the destination authority
+    // (ReverseProxyHttpClientHandler.cs L38) - resolution, dial and Host all
+    // follow the destination, the path/query do not change.
+    let mut redirect_https: Option<bool> = None;
+    if !cfg.only_enable_proxy_script {
+        let dest = {
+            let table = rt.redirects.read().unwrap();
+            redirect_for(&table, &req_host).cloned()
+        };
+        if let Some((_, dest_host, dest_port, https)) = dest {
+            host = dest_host;
+            port = dest_port;
+            redirect_https = Some(https);
+        }
+    }
+    // The transport follows the destination's scheme, which the original gives
+    // https only for port 443 (`UriBuilder` in `AccelerateProjectDTO`). Without a
+    // destination the prefix is built from the *connection* scheme - Kestrel
+    // reports http for a plain proxy connection even when the request line is
+    // absolute (`HttpProtocol.cs` L402-L408) - so an absolute-form `https://`
+    // target is still forwarded in the clear here, exactly like the original.
+    let upstream_tls = redirect_https.unwrap_or(false);
+
     let preferred: Vec<IpAddr> =
-        manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &host).to_vec();
+        manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &req_host).to_vec();
     // Only an accelerated host is resolved through B's own DoH-first chain. Every
     // other host is dialled by name below (P2-9b), the same way the CONNECT path
     // answers an unmatched host, so the two paths finally agree.
@@ -2756,12 +2911,71 @@ async fn handle_http(
             return Ok(());
         }
     };
-    let (mut u_r, mut u_w) = upstream.into_split();
-    let wire = http1::write_request(&req2, &host, port, false);
-    if u_w.write_all(&wire).await.is_err() || u_w.flush().await.is_err() {
+    // The destination's scheme picks the transport, exactly as YARP dials the
+    // scheme of `destinationPrefix`: an https target gets the TLS handshake on top
+    // of the (possibly agent-provided) TCP connection, with the same certificate
+    // rules as the decrypting path.
+    if upstream_tls {
+        let cert_relaxed = is_accelerated(&req_host, &rt.cert_relaxed.read().unwrap());
+        let connector = crate::mitm::upstream_connector(agent_config(&cfg).is_some(), cert_relaxed);
+        let dns_name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
+            Ok(name) => name,
+            Err(_) => {
+                let _ = tcp
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
+            }
+        };
+        // One connect budget for the handshake, as on every other TLS leg.
+        let handshake = tokio::time::timeout(
+            http1::CONNECT_TIMEOUT,
+            connector.connect(dns_name, upstream),
+        )
+        .await;
+        match handshake {
+            Ok(Ok(tls)) => transmit_http(tls, tcp, rt, &req2, &host, port, &req.method).await,
+            _ => {
+                rt.send_log(format!("[HTTP] {host}:{port} TLS handshake failed"));
+                let _ = tcp
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                Ok(())
+            }
+        }
+    } else {
+        transmit_http(upstream, tcp, rt, &req2, &host, port, &req.method).await
+    }
+}
+
+/// Write the forwarded request and stream the answer back.
+///
+/// Generic over the transport because a `Redirect` destination with an https
+/// scheme is dialled over TLS while an ordinary plain target stays in the clear.
+/// The request is written before the response is read and nothing is ever written
+/// back to the upstream afterwards, so one stream handle serves both directions
+/// here.
+async fn transmit_http<S>(
+    mut upstream: S,
+    tcp: &mut TcpStream,
+    rt: &FwdRuntime,
+    req2: &http1::HttpRequest,
+    host: &str,
+    port: u16,
+    method: &str,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let wire = http1::write_request(req2, host, port, false);
+    if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
         return Ok(());
     }
-    let head = match http1::read_response_head(&mut u_r, http1::RESPONSE_HEAD_TIMEOUT).await {
+    let head = match http1::read_response_head(&mut upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
         Some(h) => h,
         None => {
             // An upstream that accepts the request but stalls must not leave the
@@ -2775,11 +2989,8 @@ async fn handle_http(
             return Ok(());
         }
     };
-    rt.send_log(format!(
-        "[HTTP] {} {host}:{port} -> {}",
-        req.method, head.status
-    ));
-    let _keep = http1::stream_response_body(&mut u_r, tcp, &head, &req.method)
+    rt.send_log(format!("[HTTP] {method} {host}:{port} -> {}", head.status));
+    let _keep = http1::stream_response_body(&mut upstream, tcp, &head, method)
         .await
         .unwrap_or(false);
     Ok(())

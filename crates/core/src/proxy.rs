@@ -4,7 +4,7 @@
 use crate::cert::CertificateManager;
 use crate::fwd::{
     run_forward_proxy_on, run_steered_tunnel_on, ConfiguredIps, FakeNames, FakeUserAgents,
-    FwdRuntime,
+    FwdRuntime, Redirects,
 };
 use crate::hosts;
 use crate::mitm::{run_mitm_on, MitmRuntime};
@@ -298,6 +298,57 @@ fn collect_fake_names(groups: &[AccelerateProjectGroup]) -> Vec<(String, String)
     fake_names
 }
 
+/// The `ProxyType::Redirect` destinations of the manifest: pattern ->
+/// (host, port, https), one entry per `MatchDomainNames` pattern in manifest
+/// order and under the same gates as `collect_fake_names`.
+///
+/// Mirrors `AccelerateProjectDTO`'s `IDomainConfig.Destination`, which the
+/// original builds with `new UriBuilder { Scheme = Port == 443 ? https : http,
+/// Host = ForwardDomainNames, Port }`: only port 443 yields an https
+/// destination, every other port stays plaintext.
+fn collect_redirect_destinations(
+    groups: &[AccelerateProjectGroup],
+) -> Vec<(String, String, u16, bool)> {
+    let mut redirects: Vec<(String, String, u16, bool)> = Vec::new();
+    for grp in groups {
+        if grp.three_state_enable != Some(true) {
+            continue;
+        }
+        for proj in &grp.items {
+            for leaf in proj.all_leaves() {
+                if leaf.three_state_enable != Some(true) || leaf.proxy_type != ProxyType::Redirect {
+                    continue;
+                }
+                let dest = leaf
+                    .forward_domain_names
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if dest.is_empty() {
+                    continue;
+                }
+                if leaf.port == 0 {
+                    log::warn!(
+                        target: "wtlite_core::proxy",
+                        "加速项目 {} 声明 Redirect 但端口为 0，已忽略该目标",
+                        leaf.name
+                    );
+                    continue;
+                }
+                let dest = dest.to_lowercase();
+                let https = leaf.port == 443;
+                for d in leaf.match_domain_names.split(';') {
+                    let d = d.trim().to_lowercase();
+                    if !d.is_empty() {
+                        redirects.push((d, dest.clone(), leaf.port, https));
+                    }
+                }
+            }
+        }
+    }
+    redirects
+}
+
 /// Which listener fell back to a bare tunnel. The warning differs per listener,
 /// and, more importantly, per reason - see `local_decryption_fallback_warning`.
 #[derive(Clone, Copy, Debug)]
@@ -416,6 +467,9 @@ struct Inner {
     pub fake_names: FakeNames,
     /// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`).
     pub fake_user_agents: FakeUserAgents,
+    /// Pattern -> `ProxyType::Redirect` destination (original
+    /// `IDomainConfig.Destination`).
+    pub redirects: Redirects,
     pub started_at: Option<SystemTime>,
 }
 
@@ -428,6 +482,7 @@ impl ProxyManager {
         let configured_ips = Arc::new(RwLock::new(Vec::new()));
         let fake_names = Arc::new(RwLock::new(Vec::new()));
         let fake_user_agents = Arc::new(RwLock::new(Vec::new()));
+        let redirects = Arc::new(RwLock::new(Vec::new()));
         let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -444,6 +499,7 @@ impl ProxyManager {
                 configured_ips,
                 fake_names,
                 fake_user_agents,
+                redirects,
                 started_at: None,
             })),
             cert: Arc::new(CertificateManager::new()),
@@ -602,6 +658,7 @@ impl ProxyManager {
         }
         let fake_names = collect_fake_names(groups);
         let fake_user_agents = collect_fake_user_agents(groups);
+        let redirects = collect_redirect_destinations(groups);
         // Blocked host -> reachable substitute hostname (original
         // `ForwardDestination` + `TlsSni`). Mirrors the official data, where
         // sites are aliased onto their CDN hostnames.
@@ -637,20 +694,31 @@ impl ProxyManager {
             let bare = target.strip_prefix("*.").unwrap_or(target);
             hosts_entries.retain(|(h, _)| h.as_str() != target && h.as_str() != bare);
         }
+        // A `Redirect` destination is dialled, not intercepted, for exactly the
+        // reason above: answering it with the local address would make the proxy
+        // connect to itself.
+        for (_, dest, _, _) in &redirects {
+            domains.remove(dest.as_str());
+            domains.remove(&format!("*.{dest}"));
+            let bare = dest.strip_prefix("*.").unwrap_or(dest.as_str());
+            hosts_entries.retain(|(h, _)| h.as_str() != dest.as_str() && h.as_str() != bare);
+        }
         *g.domains.write().unwrap() = domains.clone();
         *g.forward.write().unwrap() = forward.clone();
         *g.configured_ips.write().unwrap() = configured_ips.clone();
         *g.fake_names.write().unwrap() = fake_names.clone();
         *g.fake_user_agents.write().unwrap() = fake_user_agents.clone();
+        *g.redirects.write().unwrap() = redirects.clone();
         *g.config.write().unwrap() = settings.clone();
         log::info!(
             target: "wtlite_core::proxy",
-            "starting proxy: mode={mode:?} port={} domains={} forward={} configured_ips={} fake_names={}",
+            "starting proxy: mode={mode:?} port={} domains={} forward={} configured_ips={} fake_names={} redirects={}",
             settings.system_proxy_port,
             domains.len(),
             forward.len(),
             configured_ips.len(),
-            fake_names.len()
+            fake_names.len(),
+            redirects.len()
         );
         if domains.is_empty() {
             log::warn!(
@@ -684,6 +752,7 @@ impl ProxyManager {
         let configured_ips_arc = g.configured_ips.clone();
         let fake_names_arc = g.fake_names.clone();
         let fake_user_agents_arc = g.fake_user_agents.clone();
+        let redirects_arc = g.redirects.clone();
         let cert = self.cert.clone();
         // Root cert is needed by the MITM path (Hosts + DnsIntercept modes).
         let root_for_mitm = cert.root().ok();
@@ -744,6 +813,7 @@ impl ProxyManager {
                     configured_ips: configured_ips_arc.clone(),
                     fake_names: fake_names_arc.clone(),
                     fake_user_agents: fake_user_agents_arc.clone(),
+                    redirects: redirects_arc.clone(),
                     domains: domains_arc.clone(),
                     cert_relaxed: cert_relaxed_arc.clone(),
                 })
@@ -789,6 +859,7 @@ impl ProxyManager {
                     configured_ips: configured_ips_arc.clone(),
                     fake_names: fake_names_arc.clone(),
                     fake_user_agents: fake_user_agents_arc.clone(),
+                    redirects: redirects_arc.clone(),
                     domains: domains_arc.clone(),
                     cert_relaxed: cert_relaxed_arc.clone(),
                 };
@@ -840,6 +911,8 @@ impl ProxyManager {
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
                     fake_user_agents: fake_user_agents_arc.clone(),
+                    redirects: redirects_arc.clone(),
+                    cert_relaxed: cert_relaxed_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -897,6 +970,8 @@ impl ProxyManager {
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
                     fake_user_agents: fake_user_agents_arc.clone(),
+                    redirects: redirects_arc.clone(),
+                    cert_relaxed: cert_relaxed_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -1026,6 +1101,7 @@ impl ProxyManager {
                             configured_ips: configured_ips_arc.clone(),
                             fake_names: fake_names_arc.clone(),
                             fake_user_agents: fake_user_agents_arc.clone(),
+                            redirects: redirects_arc.clone(),
                             domains: domains_arc.clone(),
                             cert_relaxed: cert_relaxed_arc.clone(),
                         };
@@ -1042,6 +1118,8 @@ impl ProxyManager {
                             forward: forward_arc.clone(),
                             configured_ips: configured_ips_arc.clone(),
                             fake_user_agents: fake_user_agents_arc.clone(),
+                            redirects: redirects_arc.clone(),
+                            cert_relaxed: cert_relaxed_arc.clone(),
                         };
                         tokio::spawn(async move {
                             let _ = run_steered_tunnel_on(mitm_listener, rt).await;
@@ -1058,6 +1136,8 @@ impl ProxyManager {
                     forward: forward_arc.clone(),
                     configured_ips: configured_ips_arc.clone(),
                     fake_user_agents: fake_user_agents_arc.clone(),
+                    redirects: redirects_arc.clone(),
+                    cert_relaxed: cert_relaxed_arc.clone(),
                 };
                 let task_fwd = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(fwd_listener, fwd_rt).await;
@@ -1155,9 +1235,9 @@ impl Default for ProxyManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_cert_relaxed, collect_fake_names, collect_fake_user_agents, is_decrypting_mode,
-        leaf_local_alias, leaf_local_ips, local_decryption_fallback_warning, proxy_bind_ip,
-        should_decrypt_locally, DecryptionSite,
+        collect_cert_relaxed, collect_fake_names, collect_fake_user_agents,
+        collect_redirect_destinations, is_decrypting_mode, leaf_local_alias, leaf_local_ips,
+        local_decryption_fallback_warning, proxy_bind_ip, should_decrypt_locally, DecryptionSite,
     };
     use crate::model::{AccelerateProject, AccelerateProjectGroup, ProxyMode, ProxyType};
     use std::net::IpAddr;
@@ -1221,6 +1301,7 @@ mod tests {
             match_domain_names: pattern.to_string(),
             fake_server_name: fake.map(str::to_string),
             fake_user_agent: None,
+            port: 0,
             ignore_ssl_cert_verification: ignore_cert,
             ..Default::default()
         }
@@ -1255,6 +1336,64 @@ mod tests {
             ..with_agent
         };
         assert!(collect_fake_user_agents(&[group(true, vec![blank])]).is_empty());
+    }
+
+    /// `UriBuilder { Scheme = Port == 443 ? https : http, Host =
+    /// ForwardDomainNames, Port }` - only 443 becomes an https destination, and a
+    /// port of 0 is a manifest typo rather than a target.
+    #[test]
+    fn redirect_destinations_take_their_scheme_from_the_port() {
+        let redirect = |port: u16, dest: &str| AccelerateProject {
+            three_state_enable: Some(true),
+            proxy_type: ProxyType::Redirect,
+            match_domain_names: "*.a.com;b.com".to_string(),
+            forward_domain_names: Some(dest.to_string()),
+            port,
+            ..Default::default()
+        };
+        let expected = |dest: &str, port: u16, https: bool| {
+            vec![
+                ("*.a.com".to_string(), dest.to_string(), port, https),
+                ("b.com".to_string(), dest.to_string(), port, https),
+            ]
+        };
+        assert_eq!(
+            collect_redirect_destinations(&[group(
+                true,
+                vec![redirect(443, "Mirror.Example.COM")]
+            )]),
+            expected("mirror.example.com", 443, true)
+        );
+        assert_eq!(
+            collect_redirect_destinations(&[group(true, vec![redirect(8080, "127.0.0.1")])]),
+            expected("127.0.0.1", 8080, false)
+        );
+        // Port 0 and an empty destination are skipped; so is any other proxy type.
+        assert!(
+            collect_redirect_destinations(&[group(true, vec![redirect(0, "x.example")])])
+                .is_empty()
+        );
+        assert!(
+            collect_redirect_destinations(&[group(true, vec![redirect(443, "  ")])]).is_empty()
+        );
+        let local = AccelerateProject {
+            proxy_type: ProxyType::Normal,
+            ..redirect(443, "x.example")
+        };
+        assert!(
+            collect_redirect_destinations(&[group(true, vec![local])]).is_empty(),
+            "a local project's ForwardDomainNames is an alias, not a destination"
+        );
+        // ... and the usual group/leaf gates.
+        assert!(
+            collect_redirect_destinations(&[group(false, vec![redirect(443, "x.example")])])
+                .is_empty()
+        );
+        let disabled_leaf = AccelerateProject {
+            three_state_enable: Some(false),
+            ..redirect(443, "x.example")
+        };
+        assert!(collect_redirect_destinations(&[group(true, vec![disabled_leaf])]).is_empty());
     }
 
     fn group(enabled: bool, items: Vec<AccelerateProject>) -> AccelerateProjectGroup {
@@ -1358,6 +1497,7 @@ mod tests {
                         match_domain_names: "parent.example.com".to_string(),
                         fake_server_name: Some("parent-cdn.example.net".to_string()),
                         fake_user_agent: None,
+                        port: 0,
                         items: vec![leaf(
                             " A.com ;*.B.com",
                             Some(" CDN.Example.NET "),
