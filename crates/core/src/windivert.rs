@@ -559,16 +559,13 @@ fn modify_dns_packet(
     } // A / AAAA
     let qend = i + 4;
     let domain = labels.join(".");
-    let dl = domain.to_lowercase();
-    // Every sub-pattern of a `;` blob is tested (`DomainPattern`'s own split);
-    // both a `*.x.com` and a bare `x.com` cover sub-domains here, because a
-    // query that belongs to an accelerated name must be answered from loopback
-    // whatever shape the manifest wrote it in.
-    let matched = domains.iter().flat_map(|blob| blob.split(';')).any(|p| {
-        let p = p.trim().to_lowercase();
-        let base = p.strip_prefix("*.").unwrap_or(&p);
-        !base.is_empty() && (dl == base || dl.ends_with(&format!(".{base}")))
-    });
+    // `DnsInterceptor.cs` L112 asks the manifest - `reverseProxyConfig.IsMatch(
+    // question.Name)` - so this is the same `DomainPattern` match as everywhere
+    // else: a `*.github.com` entry answers `codeload.github.com` from loopback and
+    // leaves `notgithub.com` to the real resolver.
+    let matched = domains
+        .iter()
+        .any(|blob| crate::fwd::pattern_matches(blob, &domain));
     if !matched {
         return None;
     }

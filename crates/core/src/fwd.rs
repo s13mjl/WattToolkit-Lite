@@ -146,9 +146,7 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
     let (host, port) = match parse_host_port(target) {
         Some(v) => v,
         None => {
-            let _ = tcp
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return Ok(());
         }
     };
@@ -516,32 +514,6 @@ async fn pump<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     let _ = w.shutdown().await;
 }
 
-/// Domain match mirroring the original
-/// `ReverseProxyHttpClientHandler.IsMatch(dnsName, domain)`: exact match, or
-/// a leading `*` wildcard matching any sub-domain suffix.
-///
-/// This is the *certificate* rule (see `mitm::san_covers_domain`) and the rule
-/// the PAC gate uses; the manifest's own selection uses `pattern_matches`, which
-/// is deliberately stricter about `*` and looser about the end of the string.
-fn domain_matches(pattern: &str, host: &str) -> bool {
-    let p = pattern.trim().to_lowercase();
-    let h = host.trim().to_lowercase();
-    if p.is_empty() || h.is_empty() {
-        return false;
-    }
-    if p == h {
-        return true;
-    }
-    if p.starts_with('*') {
-        // Mirror the original ReverseProxyHttpClientHandler.IsMatch:
-        // domain.EndsWith(dnsName[1..]) — no length restriction, so
-        // `*.example.com` matches both `example.com` and any subdomain.
-        let suffix = p[1..].trim_start_matches('.');
-        return h.ends_with(suffix);
-    }
-    false
-}
-
 /// The subject the original matches its manifest patterns against.
 ///
 /// `HttpReverseProxyMiddleware` L77 passes `url.Remove(0, Request.Scheme.Length +
@@ -562,7 +534,7 @@ pub(crate) fn url_subject(host: &str, port: u16, path: &str) -> String {
 /// the pattern blob is split on `;`, and each sub-pattern becomes a
 /// case-insensitive regex that is anchored at the **start only** -
 /// `Regex.Escape(s).Replace("\\*", "[^\\.]*")`. So `*` cannot cross a dot (unlike
-/// the PAC's `shExpMatch`, and unlike the certificate rule in `domain_matches`),
+/// the PAC's `shExpMatch`, and unlike the certificate rule in `mitm::san_covers_domain`),
 /// while a plain pattern also matches any longer subject that merely starts with
 /// it (a path-scoped entry, or - as in the original - an unrelated longer host).
 /// A sub-pattern that starts with `/` is taken as a raw regular expression.
@@ -623,25 +595,20 @@ pub(crate) fn compare_domain_patterns(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-/// True when the host was routed here as an accelerated one.
+/// True when the manifest accelerates this host.
 ///
-/// A manifest pattern is a `;`-separated blob (`DomainPattern.GeneralSeparator`),
-/// so every sub-pattern of every entry is tested. Like the original's matcher, a
-/// `*` never crosses a dot; unlike `DomainPattern`, a bare pattern is also taken to
-/// cover its own sub-domains, because a host that a browser already sent to this
-/// proxy must not be dialled through the system resolver instead of the DoH chain.
+/// This is the original's `IReverseProxyConfig.IsMatch(x)` - which is
+/// `TryGetDomainConfig(x)` over the dictionary's keys, i.e.
+/// `DomainPattern.IsMatch`: `^` + the escaped pattern with `*` replaced by
+/// `[^\.]*`, case-insensitive, **no end anchor** - and the original applies it to
+/// the bare host in exactly two places, `TunnelMiddleware`'s resolver choice
+/// (L104) and `DnsInterceptor`'s answer decision (L112). Both of those used a
+/// looser suffix rule here, which is how `notgithub.com` counted as accelerated
+/// while the original hands it to the real resolver.
 pub(crate) fn is_accelerated(host: &str, domains: &[String]) -> bool {
-    let host = host.trim().to_lowercase();
-    domains.iter().flat_map(|blob| blob.split(';')).any(|d| {
-        let d = d.trim();
-        if d.starts_with('*') {
-            domain_matches(d, &host)
-        } else {
-            !d.is_empty() && (host == d || host.ends_with(&format!(".{d}")))
-        }
-    })
+    let host = host.trim();
+    domains.iter().any(|blob| pattern_matches(blob, host))
 }
-
 /// The manifest entry that answers for `subject`, or nothing while the original's
 /// `OnlyEnableProxyScript` hides the manifest (`TryGetDomainConfig` skips the whole
 /// lookup there).
@@ -1039,31 +1006,24 @@ mod tests {
         assert!(!is_accelerated("store.steamstatic.com", &domains));
         assert!(!is_accelerated("example.com", &domains));
         // A manifest key is a `;`-separated blob (`DomainPattern.GeneralSeparator`),
-        // and every sub-pattern of it is tested - which is also what the PAC script
-        // writes out, one `shExpMatch` per sub-pattern.
+        // and every sub-pattern of it is tested - the same split the PAC script
+        // writes out.
         let blob = vec!["github.com;*.github.com".to_string()];
         assert!(is_accelerated("github.com", &blob));
         assert!(is_accelerated("codeload.github.com", &blob));
-        // The rule is deliberately looser than the original's `DomainPattern` (a
-        // `*` here may cross dots, so `notgithub.com` counts as accelerated). This
-        // function only answers "was this host routed to me as an accelerated one":
-        // a false positive costs a DoH lookup, a false negative would dial a blocked
-        // host through the poisoned system resolver.
-        assert!(is_accelerated("notgithub.com", &blob));
-        assert!(domain_matches("*.st.dl.eccdnx.com", "a.b.st.dl.eccdnx.com"));
-        assert!(domain_matches("*.st.dl.eccdnx.com", "st.dl.eccdnx.com"));
-        assert!(!domain_matches("*.st.dl.eccdnx.com", "st.dl.eccdnx.org"));
-        // A bare manifest pattern covers its sub-domains here too, so a host the
-        // PAC routed to this proxy is never dialled through the system resolver
-        // (GitHub's asset hosts hang off the bare `githubusercontent.com` entry).
+        assert!(!is_accelerated("notgithub.com", &blob));
+        // The missing end anchor is the original's own looseness: a longer host
+        // that merely starts with the pattern matches it.
+        assert!(is_accelerated("github.com.evil.test", &blob));
+        // A bare entry covers sub-domains only through its `*.` companion - which
+        // is why the built-in data spells both (`create_pac` writes patterns as
+        // spelled, and so does the original's script).
         let bare = vec!["githubusercontent.com".to_string()];
-        assert!(is_accelerated("avatars.githubusercontent.com", &bare));
         assert!(is_accelerated("githubusercontent.com", &bare));
-        // The bare branch stays label-anchored, unlike the `*` branch above.
-        assert!(!is_accelerated("notgithubusercontent.com", &bare));
-        assert!(!is_accelerated("githubusercontent.com.evil.test", &bare));
+        assert!(!is_accelerated("avatars.githubusercontent.com", &bare));
+        let both = vec!["githubusercontent.com;*.githubusercontent.com".to_string()];
+        assert!(is_accelerated("avatars.githubusercontent.com", &both));
     }
-
     /// CONNECT targets default to 443, but an absolute-form HTTP target must
     /// default per scheme (80) - the old shared default sent `http://host/path`
     /// to the TLS port.
