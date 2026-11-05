@@ -107,6 +107,18 @@ pub unsafe fn build(app: &mut App) {
         std::ptr::null(),
     );
 
+    app.ui.traffic_up = crate::pages::left_label(
+        h,
+        &state::flow_line("上行流量", 0, 0.0),
+        ids::TRAFFIC_UP,
+        ui,
+    );
+    app.ui.traffic_down = crate::pages::left_label(
+        h,
+        &state::flow_line("下行流量", 0, 0.0),
+        ids::TRAFFIC_DOWN,
+        ui,
+    );
     app.ui.traffic_total = crate::pages::left_label(h, "总流量: 0 字节", ids::TRAFFIC_TOTAL, ui);
     app.ui.traffic_list = controls::make_list(h, ids::TRAFFIC_LIST, Rect::default(), ui);
     controls::list_columns(app.ui.traffic_list, &[("域名", 300), ("字节", 100)]);
@@ -323,15 +335,34 @@ pub unsafe fn refresh_logs(app: &mut App) {
 
 pub unsafe fn refresh_traffic(app: &mut App) {
     let stats = app.proxy.stats();
-    let (total, rows) = {
-        let s = stats.lock().unwrap();
-        state::traffic_snapshot(s.total_bytes, &s.by_domain)
+    let (up_line, down_line, total, rows) = {
+        let mut s = stats.lock().unwrap();
+        // `ProxyChartView.FlushFlowChartAsync` asks for the statistics once a second
+        // and shows `TotalRead` / `TotalWrite` - the read side is what the browser
+        // sent (上行), the write side what came back (下行). The rate is the sliding
+        // five-second window, which the original only draws into the chart.
+        let flow = s.statistics(std::time::Instant::now());
+        let (total, rows) = state::traffic_snapshot(s.total_bytes, &s.by_domain);
+        (
+            state::flow_line("上行流量", flow.total_read, flow.read_rate),
+            state::flow_line("下行流量", flow.total_write, flow.write_rate),
+            total,
+            rows,
+        )
     };
-    if total == app.traffic_total && rows == app.traffic_rows {
+    if up_line == app.traffic_up_line
+        && down_line == app.traffic_down_line
+        && total == app.traffic_total
+        && rows == app.traffic_rows
+    {
         return;
     }
+    app.traffic_up_line = up_line;
+    app.traffic_down_line = down_line;
     app.traffic_total = total;
     app.traffic_rows = rows.clone();
+    win32::set_text(app.ui.traffic_up, &app.traffic_up_line);
+    win32::set_text(app.ui.traffic_down, &app.traffic_down_line);
     win32::set_text(app.ui.traffic_total, &format!("总流量: {total} 字节"));
     controls::list_clear(app.ui.traffic_list);
     for (domain, bytes) in rows {

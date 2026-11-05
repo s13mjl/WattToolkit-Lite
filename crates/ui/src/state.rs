@@ -217,6 +217,41 @@ pub fn traffic_snapshot(total: u64, by_domain: &HashMap<String, u64>) -> (u64, V
     (total, rows)
 }
 
+/// `IOPath.GetDisplayFileSizeString` (`BD.Common/IO/_/Path/IOPath.Size.cs` L21-L51):
+/// divide by 1024 until the value falls below 1024, print it with two decimals and
+/// that unit. Zero is `0.00 B` - the original's guard is `length > 0D`, so a
+/// negative would print the same - and the ten-unit list is the cap: a value above
+/// the last unit keeps that value with the last label.
+pub fn display_file_size(bytes: f64) -> String {
+    const UNITS: [&str; 10] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB", "BB"];
+    if !(bytes > 0.0) {
+        return format!("0.00 {}", UNITS[0]);
+    }
+    let mut length = bytes;
+    for (i, unit) in UNITS.iter().enumerate() {
+        if i > 0 {
+            length /= 1024.0;
+        }
+        if length < 1024.0 {
+            return format!("{length:.2} {unit}");
+        }
+    }
+    format!("{length:.2} {}", UNITS[UNITS.len() - 1])
+}
+
+/// One flow line: the original's label with its running total
+/// (`ProxyChartView.axaml`: `上行流量` above `textBlockRead`, `下行流量` above
+/// `textBlockWrite`), plus the five-second rate the original only puts in the
+/// chart's tooltip (`YToolTipLabelFormatter`) - there is no chart here, so the rate
+/// goes beside the number it belongs to.
+pub fn flow_line(label: &str, total_bytes: u64, rate: f64) -> String {
+    format!(
+        "{label}: {} ({}/s)",
+        display_file_size(total_bytes as f64),
+        display_file_size(rate)
+    )
+}
+
 pub fn parse_port(text: &str, fallback: u16) -> u16 {
     text.trim().parse::<u16>().unwrap_or(fallback)
 }
@@ -385,6 +420,24 @@ mod tests {
         assert_eq!(rows[0].0, "b");
         assert_eq!(rows[1].0, "c");
         assert_eq!(rows[2].0, "a");
+    }
+
+    /// `IOPath.GetDisplayFileSizeString`: 1024 is the divisor and the threshold at
+    /// the same time, two decimals always, and the unit list is the cap.
+    #[test]
+    fn file_sizes_are_displayed_with_the_originals_units() {
+        assert_eq!(display_file_size(0.0), "0.00 B");
+        assert_eq!(display_file_size(1023.0), "1023.00 B");
+        assert_eq!(display_file_size(1024.0), "1.00 KB");
+        assert_eq!(display_file_size(1536.0), "1.50 KB");
+        assert_eq!(display_file_size(1024.0 * 1024.0 * 1024.0), "1.00 GB");
+        assert!(display_file_size(1024f64.powi(11)).ends_with(" BB"));
+        assert_eq!(
+            flow_line("上行流量", 2048, 512.0),
+            "上行流量: 2.00 KB (512.00 B/s)"
+        );
+        // The original prints a zero rate as `0.00 B/s` too - no special case.
+        assert_eq!(flow_line("下行流量", 0, 0.0), "下行流量: 0.00 B (0.00 B/s)");
     }
 
     #[test]

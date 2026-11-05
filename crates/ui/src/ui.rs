@@ -35,6 +35,8 @@ pub struct Ui {
     pub logs_clear: HWND,
     pub logs_label: HWND,
     pub logs_edit: HWND,
+    pub traffic_up: HWND,
+    pub traffic_down: HWND,
     pub traffic_total: HWND,
     pub traffic_list: HWND,
     pub nettest_start: HWND,
@@ -269,17 +271,27 @@ impl Ui {
         win32::set_round_region(self.logs_edit, s(10));
         win32::set_edit_padding(self.logs_edit, s(12), s(10), s(12), s(10));
 
+        // The two flow lines the original stacks at the top of its chart, then the
+        // per-domain table this program adds underneath.
+        win32::place(
+            self.traffic_up,
+            Rect::new(r.x + s(8), r.y + s(10), (r.w - s(16)).max(0), s(22)),
+        );
+        win32::place(
+            self.traffic_down,
+            Rect::new(r.x + s(8), r.y + s(34), (r.w - s(16)).max(0), s(22)),
+        );
         win32::place(
             self.traffic_total,
-            Rect::new(r.x + s(8), r.y + s(10), (r.w - s(16)).max(0), s(22)),
+            Rect::new(r.x + s(8), r.y + s(58), (r.w - s(16)).max(0), s(22)),
         );
         win32::place(
             self.traffic_list,
             Rect::new(
                 r.x + s(8),
-                r.y + s(38),
+                r.y + s(86),
                 (r.w - s(16)).max(0),
-                (r.h - s(46)).max(0),
+                (r.h - s(94)).max(0),
             ),
         );
 
@@ -419,6 +431,8 @@ impl Ui {
         win32::set_visible(self.logs_label, logs);
         win32::set_visible(self.logs_edit, logs);
         let traffic = acc && acc_tab == AccTab::Traffic;
+        win32::set_visible(self.traffic_up, traffic);
+        win32::set_visible(self.traffic_down, traffic);
         win32::set_visible(self.traffic_total, traffic);
         win32::set_visible(self.traffic_list, traffic);
         let nettest = acc && acc_tab == AccTab::NetTest;
