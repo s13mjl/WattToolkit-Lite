@@ -2283,6 +2283,13 @@ mod tests {
             answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
             "unexpected answer: {answer}"
         );
+        // The body is the original's `{ForwarderError}:{exception message}`.
+        assert!(
+            answer.ends_with(
+                "RequestFailure:System.AggregateException: Could not find any IP that can be successfully connected."
+            ),
+            "unexpected answer: {answer}"
+        );
     }
 
     /// Proxy settings with the agent enabled and pointed at a loopback agent.
@@ -2941,11 +2948,12 @@ async fn handle_http(
     let upstream = match upstream {
         Some(s) => s,
         None => {
-            let _ = tcp
-                .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            send_forwarder_error(
+                tcp,
+                http1::ForwarderError::RequestFailure,
+                "System.AggregateException: Could not find any IP that can be successfully connected.",
+            )
+            .await;
             return Ok(());
         }
     };
@@ -2959,11 +2967,12 @@ async fn handle_http(
         let dns_name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
             Ok(name) => name,
             Err(_) => {
-                let _ = tcp
-                    .write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                send_forwarder_error(
+                    tcp,
+                    http1::ForwarderError::RequestFailure,
+                    "System.Net.Http.HttpRequestException: The requested URI host is not a valid DNS name.",
+                )
+                .await;
                 return Ok(());
             }
         };
@@ -2977,17 +2986,24 @@ async fn handle_http(
             Ok(Ok(tls)) => transmit_http(tls, tcp, rt, &req2, &host, port, &req.method).await,
             _ => {
                 rt.send_log(format!("[HTTP] {host}:{port} TLS handshake failed"));
-                let _ = tcp
-                    .write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                send_forwarder_error(
+                    tcp,
+                    http1::ForwarderError::RequestFailure,
+                    "System.Security.Authentication.AuthenticationException: The SSL connection could not be established, see inner exception.",
+                )
+                .await;
                 Ok(())
             }
         }
     } else {
         transmit_http(upstream, tcp, rt, &req2, &host, port, &req.method).await
     }
+}
+
+/// Answer a request the way a failed forward is answered upstream: the 502 YARP
+/// has already started, plus `HandleErrorAsync`'s `{error}:{message}` body.
+async fn send_forwarder_error(tcp: &mut TcpStream, error: http1::ForwarderError, message: &str) {
+    let _ = tcp.write_all(&http1::forwarder_error(error, message)).await;
 }
 
 /// Write the forwarded request and stream the answer back.
@@ -3019,11 +3035,12 @@ where
             // An upstream that accepts the request but stalls must not leave the
             // client hanging either: answer 502 and close.
             rt.send_log(format!("[HTTP] no response from {host}:{port}"));
-            let _ = tcp
-                .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            send_forwarder_error(
+                tcp,
+                http1::ForwarderError::RequestFailure,
+                "System.Net.Http.HttpRequestException: Response ended prematurely",
+            )
+            .await;
             return Ok(());
         }
     };

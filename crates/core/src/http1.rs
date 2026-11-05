@@ -605,6 +605,37 @@ async fn stream_exact_n<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
 /// like the original `ConnectCallback`.
 pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The error name the original writes into a failed forward, the subset of YARP's
+/// `ForwarderError` this program can reach. `ExceptionUtilities.GetForwarderError`
+/// classifies an exception thrown before any response started as
+/// `RequestFailure` - which is every dial, handshake and no-answer case here,
+/// because the original dials inside `ConnectCallback` and `HttpClient.SendAsync`
+/// is what surfaces those failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwarderError {
+    RequestFailure,
+    ResponseFailure,
+}
+
+impl std::fmt::Display for ForwarderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ForwarderError::RequestFailure => "RequestFailure",
+            ForwarderError::ResponseFailure => "ResponseFailure",
+        })
+    }
+}
+
+/// The answer the original gives when forwarding fails: YARP has already put 502
+/// on the response, and `HttpReverseProxyMiddleware.HandleErrorAsync` (L252-L255)
+/// writes `$"{ForwarderError}:{exception message}"` as the body - no content type,
+/// no `Content-Length`, and the connection then closes, so the client reads to the
+/// end. `message` is the exception text the original would have carried; this
+/// program supplies its own, so only the shape and the name match.
+pub fn forwarder_error(error: ForwarderError, message: &str) -> Vec<u8> {
+    format!("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n{error}:{message}").into_bytes()
+}
+
 /// How long an upstream may take to produce the first response bytes after the
 /// request was written. Generous on purpose - trans-Pacific RTT plus server
 /// think time has to fit - but bounded: an upstream that accepts the request
@@ -767,6 +798,22 @@ pub(crate) fn tune(stream: TcpStream) -> TcpStream {
 mod tests {
     use super::*;
     use std::net::{IpAddr, SocketAddr};
+
+    /// A failed forward carries YARP's 502 and `HandleErrorAsync`'s
+    /// `{ForwarderError}:{exception message}` body - no content type, no
+    /// `Content-Length`, terminated by the connection closing.
+    #[test]
+    fn a_failed_forward_carries_the_original_error_body() {
+        let answer = forwarder_error(
+            ForwarderError::RequestFailure,
+            "System.AggregateException: Could not find any IP that can be successfully connected.",
+        );
+        let text = String::from_utf8(answer).unwrap();
+        assert_eq!(
+            text,
+            "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nRequestFailure:System.AggregateException: Could not find any IP that can be successfully connected."
+        );
+    }
 
     fn ip(o: [u8; 4]) -> IpAddr {
         IpAddr::from(o)

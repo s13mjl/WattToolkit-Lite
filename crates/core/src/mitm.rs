@@ -1290,7 +1290,14 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 if !retry_response
                     && matches!(failure, AttemptFailure::Write | AttemptFailure::NoResponse)
                 {
-                    write_502(write_half).await;
+                    write_forwarder_error(
+                        write_half,
+                        http1::ForwarderError::RequestFailure,
+                        &format!(
+                            "System.Net.Http.HttpRequestException: {failure:?} on the reused connection"
+                        ),
+                    )
+                    .await;
                     return false;
                 }
             }
@@ -1768,7 +1775,12 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             if !agent_on {
                 forget_last_good(host);
             }
-            write_502(write_half).await;
+            write_forwarder_error(
+                write_half,
+                http1::ForwarderError::RequestFailure,
+                "System.AggregateException: Could not find any IP that can be successfully connected.",
+            )
+            .await;
             return false;
         }
     };
@@ -2250,10 +2262,15 @@ async fn write_400<W: tokio::io::AsyncWrite + Unpin>(w: &mut W) {
         .await;
 }
 
-async fn write_502<W: tokio::io::AsyncWrite + Unpin>(w: &mut W) {
-    let _ = w
-        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await;
+/// The decrypting path's answer to a forward that never produced a response: the
+/// same `{error}:{message}` body the original's `HandleErrorAsync` writes onto
+/// YARP's 502 (the message is this program's own, the shape is the original's).
+async fn write_forwarder_error<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    error: http1::ForwarderError,
+    message: &str,
+) {
+    let _ = w.write_all(&http1::forwarder_error(error, message)).await;
 }
 
 /// The upstream SNI candidates for one request, in the order they are offered.
