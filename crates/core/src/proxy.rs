@@ -155,6 +155,88 @@ async fn run_http_redirect_on(
     }
 }
 
+/// The manifest's enabled projects, in the order the original enumerates them.
+///
+/// `AddDomainConfigs` (`ReverseProxyConfig.cs` L46-L59) inserts **every** project
+/// into a `SortedDictionary<DomainPattern, IDomainConfig>` - a project that has
+/// children is inserted too, and `MatchDomainNames` is required - and the
+/// dictionary's order is `DomainPattern.CompareTo` (L54-L92): the project's
+/// `Order`, then fewer dot-separated segments first, then the segments compared
+/// from the rightmost towards the left with `*` above every other character.
+/// Lookups take the first matching pattern, so this order - not the order the
+/// entries happen to appear in the file - decides which project wins, and every
+/// collector has to enumerate in it.
+///
+/// Groups are walked from the top: `ProxyService.GetEnableProxyDomains` hands the
+/// proxy the project level with its children still attached, filtering on
+/// `ThreeStateEnable != false` (an indeterminate box passes), and the group's own
+/// state is cascaded into it. Lite's built-in list nests the real projects under
+/// unnamed container projects, so a container that carries no pattern of its own
+/// is descended into instead - which is where those projects live in the official
+/// data.
+///
+/// A project's own children are emitted **before** it. They are not dictionary
+/// keys in the original; they are reached by `RecursionMatchDomainConfig`
+/// (middleware L113-L114), which replaces the matched parent's config with a
+/// child whose pattern matches the URL. In a flat first-match table that only
+/// comes out right if the child enumerates ahead of the parent it belongs to.
+fn enabled_projects(groups: &[AccelerateProjectGroup]) -> Vec<&AccelerateProject> {
+    struct Top<'a> {
+        order: i32,
+        blob: &'a str,
+        project: &'a AccelerateProject,
+    }
+
+    fn collect_toplevel<'b>(proj: &'b AccelerateProject, out: &mut Vec<Top<'b>>) {
+        if proj.three_state_enable == Some(false) {
+            return;
+        }
+        if proj.match_domain_names.trim().is_empty() {
+            // A container, not an entry: the original would have thrown on it.
+            for child in &proj.items {
+                collect_toplevel(child, out);
+            }
+            return;
+        }
+        out.push(Top {
+            order: proj.order,
+            blob: &proj.match_domain_names,
+            project: proj,
+        });
+    }
+
+    // Post-order: every descendant ahead of the project it belongs to.
+    fn emit_subtree<'b>(proj: &'b AccelerateProject, out: &mut Vec<&'b AccelerateProject>) {
+        if proj.three_state_enable == Some(false) {
+            return;
+        }
+        for child in &proj.items {
+            emit_subtree(child, out);
+        }
+        out.push(proj);
+    }
+
+    let mut tops: Vec<Top> = Vec::new();
+    for grp in groups {
+        if grp.three_state_enable == Some(false) {
+            continue;
+        }
+        for proj in &grp.items {
+            collect_toplevel(proj, &mut tops);
+        }
+    }
+    tops.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| crate::fwd::compare_domain_patterns(a.blob, b.blob))
+    });
+    let mut projects: Vec<&AccelerateProject> = Vec::new();
+    for top in tops {
+        emit_subtree(top.project, &mut projects);
+    }
+    projects
+}
+
 /// The acceleration patterns whose manifest leaf asks to tolerate an upstream
 /// name mismatch (`ignore_ssl_cert_verification`, the original's
 /// `TlsIgnoreNameMismatch` consumed by `ValidateServerCertificate`).
@@ -165,20 +247,14 @@ async fn run_http_redirect_on(
 /// collected, so the relaxation applies exactly to that project's hosts.
 fn collect_cert_relaxed(groups: &[AccelerateProjectGroup]) -> Vec<String> {
     let mut patterns = Vec::new();
-    for grp in groups {
-        if grp.three_state_enable != Some(true) {
+    for proj in enabled_projects(groups) {
+        if !proj.ignore_ssl_cert_verification {
             continue;
         }
-        for proj in &grp.items {
-            for leaf in proj.all_leaves() {
-                if leaf.three_state_enable == Some(true) && leaf.ignore_ssl_cert_verification {
-                    for d in leaf.match_domain_names.split(';') {
-                        let d = d.trim().to_lowercase();
-                        if !d.is_empty() {
-                            patterns.push(d);
-                        }
-                    }
-                }
+        for d in proj.match_domain_names.split(';') {
+            let d = d.trim().to_lowercase();
+            if !d.is_empty() {
+                patterns.push(d);
             }
         }
     }
@@ -239,27 +315,17 @@ fn leaf_local_alias(leaf: &AccelerateProject) -> Option<String> {
 /// is case-insensitive).
 fn collect_fake_user_agents(groups: &[AccelerateProjectGroup]) -> Vec<(String, String)> {
     let mut user_agents: Vec<(String, String)> = Vec::new();
-    for grp in groups {
-        if grp.three_state_enable != Some(true) {
+    for leaf in enabled_projects(groups) {
+        let Some(ua) = leaf.fake_user_agent.as_deref().map(str::trim) else {
+            continue;
+        };
+        if ua.is_empty() {
             continue;
         }
-        for proj in &grp.items {
-            for leaf in proj.all_leaves() {
-                if leaf.three_state_enable != Some(true) {
-                    continue;
-                }
-                if let Some(ua) = &leaf.fake_user_agent {
-                    let ua = ua.trim();
-                    if ua.is_empty() {
-                        continue;
-                    }
-                    for d in leaf.match_domain_names.split(';') {
-                        let d = d.trim().to_lowercase();
-                        if !d.is_empty() {
-                            user_agents.push((d, ua.to_string()));
-                        }
-                    }
-                }
+        for d in leaf.match_domain_names.split(';') {
+            let d = d.trim().to_lowercase();
+            if !d.is_empty() {
+                user_agents.push((d, ua.to_string()));
             }
         }
     }
@@ -268,30 +334,21 @@ fn collect_fake_user_agents(groups: &[AccelerateProjectGroup]) -> Vec<(String, S
 
 fn collect_fake_names(groups: &[AccelerateProjectGroup]) -> Vec<(String, String)> {
     let mut fake_names: Vec<(String, String)> = Vec::new();
-    for grp in groups {
-        if grp.three_state_enable != Some(true) {
+    for leaf in enabled_projects(groups) {
+        // Every pattern of a project carries the same substitute name, mirroring
+        // `AddDomainConfigs` in the original, which keys each pattern to the same
+        // `FakeServerName`.
+        let Some(name) = leaf.fake_server_name.as_deref().map(str::trim) else {
+            continue;
+        };
+        let name = name.to_lowercase();
+        if name.is_empty() {
             continue;
         }
-        for proj in &grp.items {
-            for leaf in proj.all_leaves() {
-                if leaf.three_state_enable != Some(true) {
-                    continue;
-                }
-                for d in leaf.match_domain_names.split(';') {
-                    let d = d.trim().to_lowercase();
-                    if d.is_empty() {
-                        continue;
-                    }
-                    // Every pattern of a project carries the same substitute
-                    // name, mirroring `AddDomainConfigs` in the original, which
-                    // keys each pattern to the same `FakeServerName`.
-                    if let Some(name) = &leaf.fake_server_name {
-                        let name = name.trim().to_lowercase();
-                        if !name.is_empty() {
-                            fake_names.push((d.clone(), name));
-                        }
-                    }
-                }
+        for d in leaf.match_domain_names.split(';') {
+            let d = d.trim().to_lowercase();
+            if !d.is_empty() {
+                fake_names.push((d, name.clone()));
             }
         }
     }
@@ -310,39 +367,32 @@ fn collect_redirect_destinations(
     groups: &[AccelerateProjectGroup],
 ) -> Vec<(String, String, u16, bool)> {
     let mut redirects: Vec<(String, String, u16, bool)> = Vec::new();
-    for grp in groups {
-        if grp.three_state_enable != Some(true) {
+    for leaf in enabled_projects(groups) {
+        if leaf.proxy_type != ProxyType::Redirect {
             continue;
         }
-        for proj in &grp.items {
-            for leaf in proj.all_leaves() {
-                if leaf.three_state_enable != Some(true) || leaf.proxy_type != ProxyType::Redirect {
-                    continue;
-                }
-                let dest = leaf
-                    .forward_domain_names
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("");
-                if dest.is_empty() {
-                    continue;
-                }
-                if leaf.port == 0 {
-                    log::warn!(
-                        target: "wtlite_core::proxy",
-                        "加速项目 {} 声明 Redirect 但端口为 0，已忽略该目标",
-                        leaf.name
-                    );
-                    continue;
-                }
-                let dest = dest.to_lowercase();
-                let https = leaf.port == 443;
-                for d in leaf.match_domain_names.split(';') {
-                    let d = d.trim().to_lowercase();
-                    if !d.is_empty() {
-                        redirects.push((d, dest.clone(), leaf.port, https));
-                    }
-                }
+        let dest = leaf
+            .forward_domain_names
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if dest.is_empty() {
+            continue;
+        }
+        if leaf.port == 0 {
+            log::warn!(
+                target: "wtlite_core::proxy",
+                "加速项目 {} 声明 Redirect 但端口为 0，已忽略该目标",
+                leaf.name
+            );
+            continue;
+        }
+        let dest = dest.to_lowercase();
+        let https = leaf.port == 443;
+        for d in leaf.match_domain_names.split(';') {
+            let d = d.trim().to_lowercase();
+            if !d.is_empty() {
+                redirects.push((d, dest.clone(), leaf.port, https));
             }
         }
     }
@@ -456,7 +506,7 @@ struct Inner {
     pub domains: Arc<RwLock<HashSet<String>>>,
     /// Blocked host -> reachable substitute hostname to dial upstream
     /// (the original `ForwardDestination`/`TlsSni` mechanism).
-    pub forward: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    pub forward: Arc<RwLock<Vec<(String, String)>>>,
     /// Host pattern -> manifest-configured upstream addresses (original
     /// `ReverseProxyConfig.IPAddress`). A list, not a map, because the manifest
     /// order decides which entry wins when several patterns match one host.
@@ -478,7 +528,7 @@ impl ProxyManager {
         let stats = Arc::new(Mutex::new(FlowStats::default()));
         let config = Arc::new(RwLock::new(ProxySettings::default()));
         let domains = Arc::new(RwLock::new(HashSet::new()));
-        let forward = Arc::new(RwLock::new(std::collections::HashMap::new()));
+        let forward = Arc::new(RwLock::new(Vec::new()));
         let configured_ips = Arc::new(RwLock::new(Vec::new()));
         let fake_names = Arc::new(RwLock::new(Vec::new()));
         let fake_user_agents = Arc::new(RwLock::new(Vec::new()));
@@ -609,50 +659,40 @@ impl ProxyManager {
         // answers. Kept as a list so the manifest order survives: at lookup time
         // the first pattern matching the host wins.
         let mut configured_ips: Vec<(String, Vec<IpAddr>)> = Vec::new();
-        for grp in groups {
-            if grp.three_state_enable != Some(true) {
-                continue;
+        for leaf in enabled_projects(groups) {
+            if leaf.proxy_type == ProxyType::ServerAccelerate {
+                log::warn!(
+                    target: "wtlite_core::proxy",
+                    "加速项目 {} 使用服务器加速（ServerAccelerate），本程序未实现该后端，按本地直连处理",
+                    leaf.name
+                );
             }
-            for proj in &grp.items {
-                for leaf in proj.all_leaves() {
-                    if leaf.three_state_enable != Some(true) {
-                        continue;
-                    }
-                    if leaf.proxy_type == ProxyType::ServerAccelerate {
-                        log::warn!(
-                            target: "wtlite_core::proxy",
-                            "加速项目 {} 使用服务器加速（ServerAccelerate），本程序未实现该后端，按本地直连处理",
-                            leaf.name
-                        );
-                    }
-                    let leaf_ips = leaf_local_ips(leaf);
-                    for d in leaf.match_domain_names.split(';') {
-                        let d = d.trim().to_lowercase();
-                        if d.is_empty() {
-                            continue;
-                        }
-                        // Every pattern of a project carries the same configured
-                        // addresses, mirroring `AddDomainConfigs` in the original,
-                        // which keys each pattern to the same `IPAddress`.
-                        if !leaf_ips.is_empty() {
-                            configured_ips.push((d.clone(), leaf_ips.clone()));
-                        }
-                        domains.insert(d);
-                    }
-                    for h in leaf.listen_domain_names.split(';') {
-                        let h = h.trim().to_lowercase();
-                        if h.is_empty() {
-                            continue;
-                        }
-                        let (host, ip) = match h.split_once(' ') {
-                            Some((ip, host)) => (host.trim().to_string(), ip.trim().to_string()),
-                            None => (h, hosts_default_ip.clone()),
-                        };
-                        let host = host.strip_prefix("*.").unwrap_or(&host).to_string();
-                        if !host.is_empty() && hosts_hosts.insert(host.clone()) {
-                            hosts_entries.push((host, ip));
-                        }
-                    }
+            let leaf_ips = leaf_local_ips(leaf);
+            for d in leaf.match_domain_names.split(';') {
+                let d = d.trim().to_lowercase();
+                if d.is_empty() {
+                    continue;
+                }
+                // Every pattern of a project carries the same configured
+                // addresses, mirroring `AddDomainConfigs` in the original,
+                // which keys each pattern to the same `IPAddress`.
+                if !leaf_ips.is_empty() {
+                    configured_ips.push((d.clone(), leaf_ips.clone()));
+                }
+                domains.insert(d);
+            }
+            for h in leaf.listen_domain_names.split(';') {
+                let h = h.trim().to_lowercase();
+                if h.is_empty() {
+                    continue;
+                }
+                let (host, ip) = match h.split_once(' ') {
+                    Some((ip, host)) => (host.trim().to_string(), ip.trim().to_string()),
+                    None => (h, hosts_default_ip.clone()),
+                };
+                let host = host.strip_prefix("*.").unwrap_or(&host).to_string();
+                if !host.is_empty() && hosts_hosts.insert(host.clone()) {
+                    hosts_entries.push((host, ip));
                 }
             }
         }
@@ -662,24 +702,13 @@ impl ProxyManager {
         // Blocked host -> reachable substitute hostname (original
         // `ForwardDestination` + `TlsSni`). Mirrors the official data, where
         // sites are aliased onto their CDN hostnames.
-        let mut forward: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for grp in groups {
-            if grp.three_state_enable != Some(true) {
-                continue;
-            }
-            for proj in &grp.items {
-                for leaf in proj.all_leaves() {
-                    if leaf.three_state_enable != Some(true) {
-                        continue;
-                    }
-                    if let Some(fwd) = leaf_local_alias(leaf) {
-                        for host in leaf.match_domain_names.split(';') {
-                            let host = host.trim().to_lowercase();
-                            if !host.is_empty() {
-                                forward.insert(host, fwd.clone());
-                            }
-                        }
+        let mut forward: Vec<(String, String)> = Vec::new();
+        for leaf in enabled_projects(groups) {
+            if let Some(fwd) = leaf_local_alias(leaf) {
+                for host in leaf.match_domain_names.split(';') {
+                    let host = host.trim().to_lowercase();
+                    if !host.is_empty() {
+                        forward.push((host, fwd.clone()));
                     }
                 }
             }
@@ -688,7 +717,7 @@ impl ProxyManager {
         // must resolve to their real IPs for the MITM upstream, so keep them
         // out of the interception set (otherwise the hook would answer them
         // with 127.0.0.1 and the proxy would connect to itself).
-        for target in forward.values() {
+        for (_, target) in &forward {
             domains.remove(target);
             domains.remove(&format!("*.{target}"));
             let bare = target.strip_prefix("*.").unwrap_or(target);
@@ -733,8 +762,7 @@ impl ProxyManager {
         // the patterns that ask for it get a connector that tolerates only the
         // name mismatch (`ValidateServerCertificate`, L320-L334). Say so once at
         // startup so the relaxation is visible in the log.
-        let cert_relaxed: std::collections::HashSet<String> =
-            collect_cert_relaxed(groups).into_iter().collect();
+        let cert_relaxed: Vec<String> = collect_cert_relaxed(groups);
         if !cert_relaxed.is_empty() {
             let msg = format!(
                 "按清单放宽上游证书域名校验（ignore_ssl_cert_verification / 原项目 TlsIgnoreNameMismatch）：{} 等 {} 条模式仅容忍名称不匹配，证书链本身仍校验。",
@@ -1472,14 +1500,16 @@ mod tests {
         );
     }
 
-    /// `collect_fake_names` keeps the manifest loop's aggregation, verbatim - what
-    /// the assertion pins is the *existing* behavior, including the parts that are
-    /// incidental rather than designed:
+    /// `collect_fake_names` aggregates the manifest the way the original's
+    /// `AddDomainConfigs` + `SortedDictionary` + `RecursionMatchDomainConfig` do:
     ///
-    /// - one entry per `MatchDomainNames` pattern, in manifest order (a group's
-    ///   order, then its projects' `all_leaves()` order, then the pattern order);
-    /// - `all_leaves()` never yields a project that has children, so a parent's own
-    ///   pattern is not collected (only its leaves are);
+    /// - one entry per `MatchDomainNames` pattern;
+    /// - **a project that has children contributes its own patterns too** (they are
+    ///   dictionary keys there), and its children enumerate **before** it, which is
+    ///   how a child overrides the parent it matched in the original;
+    /// - the projects are walked in `DomainPattern.CompareTo` order (`Order`, then
+    ///   fewer segments, then the rightmost labels), not file order - here every
+    ///   project carries `order: 0`, so `e.com` precedes `parent.example.com`;
     /// - pattern and value are trimmed and lowercased, and an empty pattern or an
     ///   empty value is dropped;
     /// - **a repeated pattern yields a repeated entry** (no de-duplication), and
@@ -1491,7 +1521,7 @@ mod tests {
             group(
                 true,
                 vec![
-                    // A project with children contributes only through them.
+                    // A project with children contributes through both of them.
                     AccelerateProject {
                         three_state_enable: Some(true),
                         match_domain_names: "parent.example.com".to_string(),
@@ -1522,10 +1552,16 @@ mod tests {
         assert_eq!(
             collect_fake_names(&groups),
             vec![
+                ("e.com".to_string(), "dup.example.net".to_string()),
+                ("e.com".to_string(), "dup.example.net".to_string()),
+                // The parent's subtree: children first (they override the parent for
+                // the URLs they match), then the parent's own pattern.
                 ("a.com".to_string(), "cdn.example.net".to_string()),
                 ("*.b.com".to_string(), "cdn.example.net".to_string()),
-                ("e.com".to_string(), "dup.example.net".to_string()),
-                ("e.com".to_string(), "dup.example.net".to_string()),
+                (
+                    "parent.example.com".to_string(),
+                    "parent-cdn.example.net".to_string()
+                ),
             ]
         );
     }

@@ -53,7 +53,7 @@ pub struct FwdRuntime {
     /// being tunnelled, so the upstream SNI can differ from the requested host.
     pub mitm: Option<Arc<crate::mitm::MitmRuntime>>,
     /// Hosts dialled through a substitute hostname.
-    pub forward: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    pub forward: Arc<RwLock<Vec<(String, String)>>>,
     /// Manifest-configured upstream addresses (original
     /// `ReverseProxyConfig.IPAddress`), kept in manifest order: the first pattern
     /// matching the requested host wins (`domain_matches`, so `*.x.com` keys are
@@ -68,7 +68,7 @@ pub struct FwdRuntime {
     /// `ignore_ssl_cert_verification` (original `TlsIgnoreNameMismatch`). Only the
     /// TLS leg of `handle_http` reads it - the decrypting path carries the same
     /// set on `MitmRuntime`.
-    pub cert_relaxed: Arc<RwLock<std::collections::HashSet<String>>>,
+    pub cert_relaxed: Arc<RwLock<Vec<String>>>,
 }
 
 impl FwdRuntime {
@@ -251,8 +251,11 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
     // Manifest-configured addresses of the *requested* host (the original looks
     // `ReverseProxyConfig.IPAddress` up by the request host, not by the alias):
     // the first segment of `GetIPEndPointsAsync`, ahead of the alias answers.
+    // The tunnel decision has no path to match on, so the subject is the
+    // authority alone (`GetDisplayUrl` minus the scheme, path empty).
+    let subject = url_subject(&host, port, "");
     let preferred: Vec<IpAddr> =
-        manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &host).to_vec();
+        manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &subject).to_vec();
     // `ForwardDestination`: a host that must be dialled through a substitute
     // hostname keeps doing so on this path too. The alias is only a dial target -
     // the TLS session still runs between the browser and the alias (the browser's
@@ -261,7 +264,7 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
     // straight to the poisoned IP of the blocked name.
     let alias: Option<String> = {
         let table = rt.forward.read().unwrap();
-        manifest_forward_for(&cfg, &table, &host).map(str::to_string)
+        manifest_forward_for(&cfg, &table, &subject).map(str::to_string)
     };
     let dial_host = alias.clone().unwrap_or_else(|| host.clone());
     // Accelerated domains resolve through the configured DoH/plain DNS; the rest
@@ -556,6 +559,10 @@ async fn pump<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
 /// Domain match mirroring the original
 /// `ReverseProxyHttpClientHandler.IsMatch(dnsName, domain)`: exact match, or
 /// a leading `*` wildcard matching any sub-domain suffix.
+///
+/// This is the *certificate* rule (see `mitm::san_covers_domain`) and the rule
+/// the PAC gate uses; the manifest's own selection uses `pattern_matches`, which
+/// is deliberately stricter about `*` and looser about the end of the string.
 fn domain_matches(pattern: &str, host: &str) -> bool {
     let p = pattern.trim().to_lowercase();
     let h = host.trim().to_lowercase();
@@ -573,6 +580,87 @@ fn domain_matches(pattern: &str, host: &str) -> bool {
         return h.ends_with(suffix);
     }
     false
+}
+
+/// The subject the original matches its manifest patterns against.
+///
+/// `HttpReverseProxyMiddleware` L77 passes `url.Remove(0, Request.Scheme.Length +
+/// 3)` to `TryGetDomainConfig`, i.e. the request line's authority **with its port
+/// when non-default**, plus the path and query - and `GetDisplayUrl` omits the port
+/// only for the scheme's default. A pattern may therefore be path-scoped
+/// (`github.com/assets`), which a host-only comparison cannot express.
+pub(crate) fn url_subject(host: &str, port: u16, path: &str) -> String {
+    if port == 80 || port == 443 {
+        format!("{host}{path}")
+    } else {
+        format!("{host}:{port}{path}")
+    }
+}
+
+/// Manifest pattern match, transcribed from `DomainPattern`
+/// (`BD.Common/Net/DomainPattern.cs`, the FastGithub 2.1.4 original):
+/// the pattern blob is split on `;`, and each sub-pattern becomes a
+/// case-insensitive regex that is anchored at the **start only** -
+/// `Regex.Escape(s).Replace("\\*", "[^\\.]*")`. So `*` cannot cross a dot (unlike
+/// the PAC's `shExpMatch`, and unlike the certificate rule in `domain_matches`),
+/// while a plain pattern also matches any longer subject that merely starts with
+/// it (a path-scoped entry, or - as in the original - an unrelated longer host).
+/// A sub-pattern that starts with `/` is taken as a raw regular expression.
+pub(crate) fn pattern_matches(pattern: &str, subject: &str) -> bool {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, Vec<regex::Regex>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(cached) = cache.read().unwrap().get(pattern) {
+        return cached.iter().any(|re| re.is_match(subject));
+    }
+    let built = build_pattern_regex(pattern);
+    let accepted = built.iter().any(|re| re.is_match(subject));
+    // `DomainPattern` is built once per manifest, so an unparsable pattern fails at
+    // that point in the original; here it is remembered as "never matches" rather
+    // than retried on every request.
+    cache.write().unwrap().insert(pattern.to_string(), built);
+    accepted
+}
+
+fn build_pattern_regex(blob: &str) -> Vec<regex::Regex> {
+    blob.split(';')
+        .filter(|item| !item.is_empty())
+        .filter_map(|item| {
+            let source = if let Some(raw) = item.strip_prefix('/') {
+                raw.to_string()
+            } else {
+                format!("^{}", regex::escape(item).replace("\\*", "[^.]*"))
+            };
+            regex::RegexBuilder::new(&source)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
+        .collect()
+}
+
+/// `DomainPattern.CompareTo` (L54-L92): the `Order` set by the manifest first, then
+/// fewer dot-separated segments first, then the segments compared from the rightmost
+/// towards the left with `*` ordered above every other character. This is the order
+/// the original's `SortedDictionary` enumerates patterns in, and therefore decides
+/// which pattern wins when several match one subject.
+pub(crate) fn compare_domain_patterns(a: &str, b: &str) -> std::cmp::Ordering {
+    let sx: Vec<&str> = a.split('.').collect();
+    let sy: Vec<&str> = b.split('.').collect();
+    match sx.len().cmp(&sy.len()) {
+        std::cmp::Ordering::Equal => {}
+        other => return other,
+    }
+    for (x, y) in sx.iter().rev().zip(sy.iter().rev()) {
+        let xp = x.replace('*', "\u{10FFFF}");
+        let yp = y.replace('*', "\u{10FFFF}");
+        match xp.cmp(&yp) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 /// True when the host matches any enabled acceleration domain pattern.
@@ -603,17 +691,17 @@ pub(crate) fn is_accelerated(host: &str, domains: &HashSet<String>) -> bool {
 /// first matching entry wins. An empty slice means nothing is configured.
 pub(crate) fn configured_ips_for<'a>(
     table: &'a [(String, Vec<IpAddr>)],
-    host: &str,
+    subject: &str,
 ) -> &'a [IpAddr] {
     for (pattern, ips) in table {
-        if domain_matches(pattern, host) {
+        if pattern_matches(pattern, subject) {
             return ips.as_slice();
         }
     }
     &[]
 }
 
-/// The manifest addresses to offer for `host`, or none at all while the
+/// The manifest addresses to offer for `subject`, or none at all while the
 /// original's `OnlyEnableProxyScript` is on.
 ///
 /// That option makes `TryGetDomainConfig` skip the manifest lookup entirely, so
@@ -624,97 +712,91 @@ pub(crate) fn configured_ips_for<'a>(
 pub(crate) fn manifest_ips_for<'a>(
     cfg: &ProxySettings,
     table: &'a [(String, Vec<IpAddr>)],
-    host: &str,
+    subject: &str,
 ) -> &'a [IpAddr] {
     if cfg.only_enable_proxy_script {
         return &[];
     }
-    configured_ips_for(table, host)
+    configured_ips_for(table, subject)
 }
 
-/// The substitute hostname configured for `host` (original
+/// The substitute hostname configured for `subject` (original
 /// `ForwardDestination`), or `None` to dial the host itself.
 ///
-/// The lookup reuses `domain_matches`, so a `*.example.com` key covers the bare
-/// domain and every sub-domain. The table is a map and therefore carries no
-/// manifest order: when several keys match one host the most specific one wins
-/// (an exact key beats a wildcard, a longer wildcard beats a shorter one), which
-/// keeps the result reproducible instead of depending on the iteration order.
-pub(crate) fn forward_for<'a>(
-    table: &'a std::collections::HashMap<String, String>,
-    host: &str,
-) -> Option<&'a str> {
-    let mut best: Option<(&String, &String)> = None;
-    for (pattern, alias) in table {
-        if !domain_matches(pattern, host) {
-            continue;
-        }
-        let score = ((!pattern.starts_with('*')) as u8, pattern.len());
-        let better = match best {
-            None => true,
-            Some((p, _)) => score > ((!p.starts_with('*')) as u8, p.len()),
-        };
-        if better {
-            best = Some((pattern, alias));
-        }
-    }
-    best.map(|(_, alias)| alias.as_str())
+/// A list in manifest order like the other tables: the original's
+/// `SortedDictionary` enumerates patterns by `Order` and takes the first whose
+/// `DomainPattern` matches, so the first matching entry wins here too. (The map
+/// this replaces used a "most specific pattern" score, which is not the
+/// original's rule.)
+pub(crate) fn forward_for<'a>(table: &'a [(String, String)], subject: &str) -> Option<&'a str> {
+    table
+        .iter()
+        .find(|(pattern, _)| pattern_matches(pattern, subject))
+        .map(|(_, alias)| alias.as_str())
 }
 
-/// The substitute hostname to dial `host` through, or `None` while the original's
-/// `OnlyEnableProxyScript` is on: the same manifest lookup as
+/// The substitute hostname to dial `subject` through, or `None` while the
+/// original's `OnlyEnableProxyScript` is on: the same manifest lookup as
 /// `manifest_ips_for`, so `ForwardDestination` never applies either.
 pub(crate) fn manifest_forward_for<'a>(
     cfg: &ProxySettings,
-    table: &'a std::collections::HashMap<String, String>,
-    host: &str,
+    table: &'a [(String, String)],
+    subject: &str,
 ) -> Option<&'a str> {
     if cfg.only_enable_proxy_script {
         return None;
     }
-    forward_for(table, host)
+    forward_for(table, subject)
 }
 
-/// The substitute upstream name configured for `host` (original
+/// The substitute upstream name configured for `subject` (original
 /// `ReverseProxyConfig.FakeServerName`), or `None` to present the requested host.
 ///
 /// Kept as a list rather than a map so the manifest order survives: the first
-/// pattern matching the host wins, exactly like `configured_ips_for`. The lookup
-/// reuses `domain_matches`, so a `*.example.com` key covers the bare domain and
-/// every sub-domain.
-pub(crate) fn fake_name_for<'a>(table: &'a [(String, String)], host: &str) -> Option<&'a str> {
+/// pattern matching the subject wins, exactly like `configured_ips_for`.
+pub(crate) fn fake_name_for<'a>(table: &'a [(String, String)], subject: &str) -> Option<&'a str> {
     for (pattern, name) in table {
-        if domain_matches(pattern, host) {
+        if pattern_matches(pattern, subject) {
             return Some(name.as_str());
         }
     }
     None
 }
 
-/// The substitute upstream name to present for `host`, or `None` while the
+/// The substitute upstream name to present for `subject`, or `None` while the
 /// original's `OnlyEnableProxyScript` is on: the same manifest lookup as
 /// `manifest_ips_for`, so `FakeServerName` never applies either.
 pub(crate) fn manifest_fake_name_for<'a>(
     cfg: &ProxySettings,
     table: &'a [(String, String)],
-    host: &str,
+    subject: &str,
 ) -> Option<&'a str> {
     if cfg.only_enable_proxy_script {
         return None;
     }
-    fake_name_for(table, host)
+    fake_name_for(table, subject)
 }
 
-/// The redirect destination configured for `host`, or `None` while
+/// The redirect destination configured for `subject`, or `None` while
 /// `OnlyEnableProxyScript` is on (the original then never reaches a domain
 /// config at all). First matching pattern wins, like the other manifest lists.
 pub(crate) fn redirect_for<'a>(
     table: &'a [(String, String, u16, bool)],
-    host: &str,
+    subject: &str,
 ) -> Option<&'a (String, String, u16, bool)> {
     table
         .iter()
-        .find(|(pattern, ..)| domain_matches(pattern, host))
+        .find(|(pattern, ..)| pattern_matches(pattern, subject))
+}
+
+/// Whether the manifest asks to tolerate a name mismatch for `subject`
+/// (`IgnoreSSLCertVerification` / `TlsIgnoreNameMismatch`): the same pattern
+/// lookup as the other manifest tables, so a path-scoped entry only relaxes the
+/// requests whose URL matches it.
+pub(crate) fn is_cert_relaxed(subject: &str, patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| pattern_matches(pattern, subject))
 }
 
 /// Rewrite the outgoing request's `User-Agent` from the manifest template,
@@ -1176,15 +1258,17 @@ mod tests {
                 vec![IpAddr::from([2, 2, 2, 2])],
             ),
         ];
-        // A wildcard key covers the bare domain and every sub-domain, and the
-        // manifest order decides: the first matching entry wins even when a more
-        // specific pattern follows it.
+        // `*.example.com` needs the dot, so the bare domain carries no configured
+        // address - the coverage of `DomainPattern`'s `[^.]*\.example\.com`, which
+        // is narrower than the PAC's `shExpMatch` and than the certificate rule.
+        assert!(configured_ips_for(&table, "example.com").is_empty());
+        // `*` does not cross a dot either.
+        assert!(configured_ips_for(&table, "a.b.example.com").is_empty());
+        // Both keys match `sub.example.com`, and the first entry wins: the original
+        // enumerates its sorted dictionary and takes the first match. The subject is
+        // the whole URL, so the path and query do not change the answer.
         assert_eq!(
-            configured_ips_for(&table, "example.com").to_vec(),
-            vec![IpAddr::from([1, 1, 1, 1])]
-        );
-        assert_eq!(
-            configured_ips_for(&table, "sub.example.com").to_vec(),
+            configured_ips_for(&table, "sub.example.com/x?y=1").to_vec(),
             vec![IpAddr::from([1, 1, 1, 1])]
         );
         assert!(configured_ips_for(&table, "other.test").is_empty());
@@ -1192,25 +1276,96 @@ mod tests {
 
     #[test]
     fn forward_alias_lookup_uses_pattern_matching() {
-        let table: std::collections::HashMap<String, String> = [
-            ("*.example.com".to_string(), "cdn.example.net".to_string()),
+        // The table arrives in the original's enumeration order, where an exact
+        // key sorts before the wildcard that also matches it; the first matching
+        // entry wins, as `SortedDictionary` enumerates in that order.
+        let table = vec![
             ("api.example.com".to_string(), "api.example.net".to_string()),
-        ]
-        .into_iter()
-        .collect();
-        // A wildcard key covers the bare domain and every sub-domain ...
-        assert_eq!(forward_for(&table, "example.com"), Some("cdn.example.net"));
-        assert_eq!(
-            forward_for(&table, "www.example.com"),
-            Some("cdn.example.net")
-        );
-        // ... and an exact key wins over the wildcard that also matches it.
+            ("*.example.com".to_string(), "cdn.example.net".to_string()),
+        ];
         assert_eq!(
             forward_for(&table, "api.example.com"),
             Some("api.example.net")
         );
-        // Hosts without a configured alias are dialled directly.
+        assert_eq!(
+            forward_for(&table, "www.example.com"),
+            Some("cdn.example.net")
+        );
+        // `*.example.com` needs the dot, so the bare domain has no alias - the
+        // same coverage as the original's `[^.]*\.example\.com`.
+        assert_eq!(forward_for(&table, "example.com"), None);
         assert_eq!(forward_for(&table, "other.test"), None);
+    }
+
+    /// The manifest's own pattern rule (`DomainPattern`): `*` cannot cross a dot,
+    /// the match is anchored at the start only, it is case-insensitive, and a
+    /// pattern that begins with `/` is a raw regular expression.
+    #[test]
+    fn manifest_patterns_are_prefix_anchored_wildcards() {
+        assert!(pattern_matches("*.example.com", "www.example.com/keep"));
+        // `*` stands for one label only, so a deeper name is not covered - unlike
+        // the PAC's `shExpMatch` and the certificate rule in `domain_matches`.
+        assert!(!pattern_matches("*.example.com", "a.b.example.com"));
+        // The bare domain is not covered either: the pattern needs the dot.
+        assert!(!pattern_matches("*.example.com", "example.com"));
+        // No end anchor: a path-scoped pattern matches under its prefix, and so
+        // does a plain pattern match a longer subject (the original behaves the
+        // same way, however surprising that is).
+        assert!(pattern_matches(
+            "example.com/assets",
+            "example.com/assets/x.js"
+        ));
+        assert!(pattern_matches("example.com", "example.com.evil.test/x"));
+        assert!(pattern_matches("EXAMPLE.com", "example.com/x"));
+        // `/`-prefixed sub-patterns are regular expressions, `;` separates them.
+        assert!(pattern_matches("/^api\\.", "api.example.com"));
+        assert!(!pattern_matches("/^api\\.", "www.example.com"));
+        assert!(pattern_matches("a.com;b.com", "b.com/x"));
+        // An empty blob matches nothing, as an empty `DomainPattern` throws there.
+        assert!(!pattern_matches("", "example.com"));
+    }
+
+    /// `DomainPattern.CompareTo`: `Order` first, then fewer segments, then the
+    /// segments from the right with `*` above every other character - which is why
+    /// an exact key enumerates before the wildcard that also matches it.
+    #[test]
+    fn patterns_sort_by_order_then_by_shape() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_domain_patterns("api.example.com", "*.example.com"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_domain_patterns("example.com", "*.example.com"),
+            Ordering::Less,
+            "a literal label sorts below `*`"
+        );
+        assert_eq!(
+            compare_domain_patterns("com", "a.com"),
+            Ordering::Less,
+            "fewer segments sort first"
+        );
+        assert_eq!(
+            compare_domain_patterns("*.example.com", "*.example.com"),
+            Ordering::Equal
+        );
+    }
+
+    /// The subject is the URL minus the scheme (`GetDisplayUrl` semantics): the
+    /// authority with its port only when the port is not the scheme default, then
+    /// the path and query.
+    #[test]
+    fn the_match_subject_carries_the_authority_and_the_path() {
+        assert_eq!(
+            url_subject("example.com", 443, "/x?y=1"),
+            "example.com/x?y=1"
+        );
+        assert_eq!(url_subject("example.com", 80, "/"), "example.com/");
+        assert_eq!(
+            url_subject("example.com", 8443, ""),
+            "example.com:8443",
+            "a non-default port stays in the authority"
+        );
     }
 
     #[test]
@@ -1281,11 +1436,11 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            forward: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(configured)),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1704,11 +1859,11 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            forward: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(configured)),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             redirects: Arc::new(RwLock::new(redirects)),
-            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -1739,11 +1894,11 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            forward: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1835,11 +1990,11 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            forward: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -1886,11 +2041,11 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            forward: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2146,11 +2301,11 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            forward: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         // The browser end of a loopback pair; the accepted end stands in for the
         // socket `run_steered_tunnel_on` would have handed to the handler.
@@ -2191,10 +2346,7 @@ mod tests {
             "*.example.com".to_string(),
             vec![IpAddr::from([1, 1, 1, 1])],
         )];
-        let forward: std::collections::HashMap<String, String> =
-            [("*.example.com".to_string(), "cdn.example.net".to_string())]
-                .into_iter()
-                .collect();
+        let forward = vec![("*.example.com".to_string(), "cdn.example.net".to_string())];
         // Default: the manifest drives the upstream lookups.
         let manifest_on = ProxySettings::default();
         assert_eq!(
@@ -2764,6 +2916,9 @@ async fn handle_http(
     // and only rewrites the request URI afterwards (L124-L132), so a `Redirect`
     // destination must not feed the other lookups.
     let req_host = host.clone();
+    // The manifest patterns are matched against the request URL, not the host:
+    // `TryGetDomainConfig` receives `host[:port]/path?query` (L77).
+    let subject = url_subject(&req_host, port, &req2.path);
 
     // Plain-HTTP requests are answered with a redirect before any upstream work,
     // mirroring the original `HttpReverseProxyMiddleware` L118-L121: for an http
@@ -2952,7 +3107,7 @@ async fn handle_http(
     // of the (possibly agent-provided) TCP connection, with the same certificate
     // rules as the decrypting path.
     if upstream_tls {
-        let cert_relaxed = is_accelerated(&req_host, &rt.cert_relaxed.read().unwrap());
+        let cert_relaxed = is_cert_relaxed(&subject, &rt.cert_relaxed.read().unwrap());
         let connector = crate::mitm::upstream_connector(agent_config(&cfg).is_some(), cert_relaxed);
         let dns_name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
             Ok(name) => name,

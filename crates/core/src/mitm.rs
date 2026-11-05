@@ -96,11 +96,11 @@ pub struct MitmRuntime {
     /// Host -> alternate hostname to dial upstream (mirrors the original
     /// `ForwardDestination`: the request keeps its original Host header while
     /// the TCP/TLS connection targets a different, reachable name).
-    pub forward: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    pub forward: Arc<RwLock<Vec<(String, String)>>>,
     /// Acceleration patterns whose manifest entry sets
     /// `ignore_ssl_cert_verification` (the original's `TlsIgnoreNameMismatch`):
     /// a name mismatch on those hosts is tolerated, the chain is still checked.
-    pub cert_relaxed: Arc<RwLock<std::collections::HashSet<String>>>,
+    pub cert_relaxed: Arc<RwLock<Vec<String>>>,
     /// Manifest-configured upstream addresses (original
     /// `ReverseProxyConfig.IPAddress`), in manifest order: the first pattern
     /// matching the requested host wins (`domain_matches`, so `*.x.com` keys are
@@ -237,9 +237,13 @@ async fn handle_conn(
         let connect_host = {
             let cfg = rt.config.read().unwrap();
             let table = rt.forward.read().unwrap();
-            crate::fwd::manifest_forward_for(&cfg, &table, &host)
-                .map(str::to_string)
-                .unwrap_or_else(|| host.clone())
+            crate::fwd::manifest_forward_for(
+                &cfg,
+                &table,
+                &crate::fwd::url_subject(&host, port, &req.path),
+            )
+            .map(str::to_string)
+            .unwrap_or_else(|| host.clone())
         };
         rt.send_log(format!("[MITM] {} {host} -> {connect_host}", req.method));
         let keep_alive = forward_one(&mut tls, &req, &host, &connect_host, port, &rt, &pool).await;
@@ -404,9 +408,13 @@ async fn handle_h2_request(
     let connect_host = {
         let cfg = rt.config.read().unwrap();
         let table = rt.forward.read().unwrap();
-        crate::fwd::manifest_forward_for(&cfg, &table, &host)
-            .map(str::to_string)
-            .unwrap_or_else(|| host.clone())
+        crate::fwd::manifest_forward_for(
+            &cfg,
+            &table,
+            &crate::fwd::url_subject(&host, port, &req.path),
+        )
+        .map(str::to_string)
+        .unwrap_or_else(|| host.clone())
     };
     rt.send_log(format!("[MITM:h2] {} {host} -> {connect_host}", req.method));
 
@@ -1128,6 +1136,11 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     pool: &UpstreamPool,
 ) -> bool {
     let cfg = rt.config.read().unwrap().clone();
+    // The manifest's own patterns are matched against the request URL -
+    // `TryGetDomainConfig` receives `host[:port]/path?query`
+    // (`HttpReverseProxyMiddleware` L77) - so a path-scoped entry only applies to
+    // the requests under it.
+    let subject = crate::fwd::url_subject(host, port, &req.path);
     // `UserAgent` comes from the matched domain config
     // (`HttpReverseProxyMiddleware` L134-L137). The same
     // `OnlyEnableProxyScript` gate that hides the rest of the manifest hides
@@ -1137,7 +1150,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         None
     } else {
         let table = rt.fake_user_agents.read().unwrap();
-        crate::fwd::fake_name_for(&table, host).map(|template| {
+        crate::fwd::fake_name_for(&table, &subject).map(|template| {
             let mut owned = req.clone();
             crate::fwd::apply_fake_user_agent(&mut owned, template);
             owned
@@ -1157,12 +1170,12 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // With the second-level agent on, the original turns certificate validation
     // off entirely (`=> true`, L111); a manifest entry asking for
     // `TlsIgnoreNameMismatch` tolerates only the name mismatch (L320-L334).
-    let cert_relaxed = crate::fwd::is_accelerated(host, &rt.cert_relaxed.read().unwrap());
+    let cert_relaxed = crate::fwd::is_cert_relaxed(&subject, &rt.cert_relaxed.read().unwrap());
     let connector = upstream_connector(agent_on, cert_relaxed);
     // Computed before the budget so a pooled connection can be matched and used
     // without re-running DNS or the endpoint sequence.
     let fake_template =
-        crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), host)
+        crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), &subject)
             .map(str::to_string);
     // `ProxyType::Redirect` (original `IDomainConfig.Destination`, consumed by
     // `GetDestinationPrefix` L232-L243): the middleware rewrites the whole request
@@ -1179,7 +1192,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         None
     } else {
         let table = rt.redirects.read().unwrap();
-        crate::fwd::redirect_for(&table, host)
+        crate::fwd::redirect_for(&table, &subject)
             .and_then(|(_, dest, port, https)| (*https).then(|| (dest.clone(), *port)))
     };
     let (host, connect_host, port) = match &redirect_dest {
@@ -1336,7 +1349,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // `IPAddress`), offered ahead of the alias answers exactly like
         // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
         let preferred: Vec<IpAddr> =
-            crate::fwd::manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), host).to_vec();
+            crate::fwd::manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &subject).to_vec();
         let mut addrs = http1::candidate_endpoints(&preferred, port, &ips);
         if accelerated {
             // The edge that answered last time goes first, even if DNS has since
@@ -2495,7 +2508,7 @@ mod tests {
             fake_user_agents: Arc::new(RwLock::new(Vec::new())),
             redirects: Arc::new(RwLock::new(Vec::new())),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
             fake_names: Arc::new(RwLock::new(
                 fake_names
                     .iter()
