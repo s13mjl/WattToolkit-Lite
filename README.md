@@ -40,7 +40,7 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
 | 关于页 | 仅保留：版本号、软件名、图标（原图标更换色调）、许可证、两个链接 |
 | 平台 | 仅 Windows |
 | 根证书密钥 | ECDSA P-256（原为 RSA 2048；浏览器同样信任） |
-| HTTP 版本 | 客户端到本地 MITM 与上游均支持 HTTP/2（ALPN h2，HTTP/1.1 回退）；上游 h2 连接按 origin 复用并多路复用；HTTP/3 未复现（原版也不提供 h3 接入） |
+| HTTP 版本 | 客户端到本地 MITM 支持 HTTP/2（ALPN h2，HTTP/1.1 回退）；上游为 HTTP/1.1 —— 原版 `ConnectCallback` 的 `SslClientAuthenticationOptions` 不设置 `ApplicationProtocols`（不发 ALPN），`EnableMultipleHttp2Connections` 实际不生效，上游同为 h1；HTTP/3 未复现（原版也不提供 h3 接入） |
 | 加速项目数据 | 离线内置（原为服务器 API + 登录）；优先读取本地缓存 LOCAL_ACCELERATE.json，缺失时使用内置清单 |
 | DNS 拦截驱动 | 缺失 WinDivert 时该模式提示不可用，其余三种模式正常（优雅降级） |
 | 界面框架 | 原生 Win32 公共控件 + GDI（原为 Avalonia，上一版为 eframe/egui）；无 GPU / WebView / UI 框架运行时，release 实测工作集约 16 MB、私有内存约 3 MB |
