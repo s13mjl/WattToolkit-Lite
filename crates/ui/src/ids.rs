@@ -91,6 +91,7 @@ pub mod proxy {
     pub const TWO_USER: i32 = 1021;
     pub const TWO_PASS_LABEL: i32 = 1022;
     pub const TWO_PASS: i32 = 1023;
+    pub const BEFORE_DNS: i32 = 1024;
 }
 
 // Certificate info dialog

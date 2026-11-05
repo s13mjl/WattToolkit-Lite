@@ -81,6 +81,7 @@ struct ProxyState {
     port: HWND,
     dns: HWND,
     use_doh: HWND,
+    before_dns: HWND,
     doh: HWND,
     http_https: HWND,
     tls: HWND,
@@ -100,7 +101,7 @@ pub unsafe fn open_proxy(main: HWND, fonts: Fonts, dpi: u32, data: ProxyDialogDa
         wm::SetForegroundWindow(existing);
         return;
     }
-    let (cw, ch) = (win32::scale(dpi, 560), win32::scale(dpi, 560));
+    let (cw, ch) = (win32::scale(dpi, 560), win32::scale(dpi, 592));
     let (ow, oh) = dialog_outer_size(dpi, cw, ch);
     let (x, y) = centered(main, ow, oh);
     let title = wide("代理设置");
@@ -329,6 +330,14 @@ unsafe fn create_proxy_ui(hwnd: HWND, init: Box<ProxyInit>) -> ProxyState {
     win32::combo_fill(doh, &dohs);
     win32::combo_set_text(doh, &data.doh_address);
 
+    let before_dns = pages::checkbox(
+        hwnd,
+        "启动前先竞速 DNS（选出响应最快的服务器，与原项目一致）",
+        ids::proxy::BEFORE_DNS,
+        ui,
+    );
+    win32::set_check(before_dns, data.before_dns_check);
+
     let http_https = pages::checkbox(
         hwnd,
         "允许 HTTP 请求转发为 HTTPS",
@@ -408,27 +417,28 @@ unsafe fn create_proxy_ui(hwnd: HWND, init: Box<ProxyInit>) -> ProxyState {
     win32::place(use_doh, Rect::new(s(136), y(160), s(390), s(24)));
     win32::place(doh_label, Rect::new(s(16), y(192), s(112), s(24)));
     win32::place(doh, Rect::new(s(136), y(190), s(390), s(200)));
-    win32::place(http_https, Rect::new(s(16), y(228), s(510), s(24)));
-    win32::place(tls, Rect::new(s(16), y(256), s(510), s(24)));
-    win32::place(tls_hint, Rect::new(s(16), y(286), s(510), s(52)));
-    win32::place(two_level, Rect::new(s(16), y(348), s(510), s(24)));
-    win32::place(type_label, Rect::new(s(16), y(382), s(112), s(24)));
-    win32::place(type_combo, Rect::new(s(136), y(380), s(150), s(200)));
-    win32::place(ip_label, Rect::new(s(16), y(414), s(112), s(24)));
-    win32::place(ip, Rect::new(s(136), y(412), s(228), s(26)));
-    win32::place(port2_label, Rect::new(s(372), y(414), s(52), s(24)));
-    win32::place(port2, Rect::new(s(426), y(412), s(100), s(26)));
-    win32::place(user_label, Rect::new(s(16), y(446), s(112), s(24)));
-    win32::place(user, Rect::new(s(136), y(444), s(150), s(26)));
-    win32::place(pass_label, Rect::new(s(294), y(446), s(44), s(24)));
-    win32::place(pass, Rect::new(s(342), y(444), s(184), s(26)));
+    win32::place(before_dns, Rect::new(s(16), y(228), s(510), s(24)));
+    win32::place(http_https, Rect::new(s(16), y(260), s(510), s(24)));
+    win32::place(tls, Rect::new(s(16), y(288), s(510), s(24)));
+    win32::place(tls_hint, Rect::new(s(16), y(318), s(510), s(52)));
+    win32::place(two_level, Rect::new(s(16), y(380), s(510), s(24)));
+    win32::place(type_label, Rect::new(s(16), y(414), s(112), s(24)));
+    win32::place(type_combo, Rect::new(s(136), y(412), s(150), s(200)));
+    win32::place(ip_label, Rect::new(s(16), y(446), s(112), s(24)));
+    win32::place(ip, Rect::new(s(136), y(444), s(228), s(26)));
+    win32::place(port2_label, Rect::new(s(372), y(446), s(52), s(24)));
+    win32::place(port2, Rect::new(s(426), y(444), s(100), s(26)));
+    win32::place(user_label, Rect::new(s(16), y(478), s(112), s(24)));
+    win32::place(user, Rect::new(s(136), y(476), s(150), s(26)));
+    win32::place(pass_label, Rect::new(s(294), y(478), s(44), s(24)));
+    win32::place(pass, Rect::new(s(342), y(476), s(184), s(26)));
     win32::place(
         ok,
-        Rect::new(s(560) - s(16) - s(90) - s(10) - s(90), y(500), s(90), s(30)),
+        Rect::new(s(560) - s(16) - s(90) - s(10) - s(90), y(532), s(90), s(30)),
     );
     win32::place(
         cancel,
-        Rect::new(s(560) - s(16) - s(90), y(500), s(90), s(30)),
+        Rect::new(s(560) - s(16) - s(90), y(532), s(90), s(30)),
     );
 
     win32::show_all_children(hwnd);
@@ -438,6 +448,7 @@ unsafe fn create_proxy_ui(hwnd: HWND, init: Box<ProxyInit>) -> ProxyState {
         port,
         dns,
         use_doh,
+        before_dns,
         doh,
         http_https,
         tls,
@@ -509,6 +520,7 @@ unsafe fn read_proxy(state: &ProxyState) -> ProxyDialogData {
     data.port = state::parse_port(&win32::text(state.port), state.initial.port);
     data.dns = win32::combo_text(state.dns);
     data.use_doh = win32::get_check(state.use_doh);
+    data.before_dns_check = win32::get_check(state.before_dns);
     data.doh_address = win32::combo_text(state.doh);
     data.enable_http_to_https = win32::get_check(state.http_https);
     data.enable_tls_decryption = win32::get_check(state.tls);
