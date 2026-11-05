@@ -3026,6 +3026,13 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let wire = http1::write_request(req2, host, port, false);
+    {
+        let now = std::time::Instant::now();
+        let sent = http1::request_wire_len(req2);
+        let mut s = rt.stats.lock().unwrap();
+        s.on_flow(crate::proxy::FlowType::Read, sent, now);
+        s.note_domain(host, sent);
+    }
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
         return Ok(());
     }
@@ -3045,8 +3052,18 @@ where
         }
     };
     rt.send_log(format!("[HTTP] {method} {host}:{port} -> {}", head.status));
-    let _keep = http1::stream_response_body(&mut upstream, tcp, &head, method)
-        .await
-        .unwrap_or(false);
+    let _keep = match http1::stream_response_body(&mut upstream, tcp, &head, method).await {
+        Ok((keep, moved)) => {
+            // Both directions on the client connection, like the original's
+            // `FlowAnalyzeStream`: the request line plus headers we relayed
+            // upstream is the upload, everything written back is the download.
+            let now = std::time::Instant::now();
+            let mut s = rt.stats.lock().unwrap();
+            s.on_flow(crate::proxy::FlowType::Write, moved, now);
+            s.note_domain(host, moved);
+            keep
+        }
+        Err(()) => false,
+    };
     Ok(())
 }

@@ -363,12 +363,14 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
 /// `request_method` only decides whether a body can exist at all: a `HEAD`
 /// answer (and `1xx`/`204`/`304`) carries no body even though it may advertise a
 /// `Content-Length`, and reading one would block until the upstream closes.
+/// Relay the response body, returning whether the connection can be reused and
+/// how many bytes were handed to the client.
 pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
     head: &ResponseHead,
     request_method: &str,
-) -> Result<bool, ()> {
+) -> Result<(bool, u64), ()> {
     stream_response_body_inner(reader, writer, head, request_method, false).await
 }
 
@@ -384,17 +386,24 @@ pub async fn stream_response_body_decoded<R: AsyncReadExt + Unpin, W: AsyncWrite
     writer: &mut W,
     head: &ResponseHead,
     request_method: &str,
-) -> Result<bool, ()> {
+) -> Result<(bool, u64), ()> {
     stream_response_body_inner(reader, writer, head, request_method, true).await
 }
 
 async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     mut reader: &mut R,
-    mut writer: &mut W,
+    writer: &mut W,
     head: &ResponseHead,
     request_method: &str,
     decode_chunked: bool,
-) -> Result<bool, ()> {
+) -> Result<(bool, u64), ()> {
+    // Every byte this function hands to the client is traffic, exactly what the
+    // original's `FlowAnalyzeStream` counts on the connection; the counter is the
+    // wrapper, so nothing below has to remember to add up what it wrote.
+    let mut writer = CountedWrite {
+        inner: writer,
+        moved: 0,
+    };
     let connection = head
         .headers
         .iter()
@@ -442,7 +451,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
 
     if bodyless {
         writer.flush().await.map_err(|_| ())?;
-        return Ok(keep_alive);
+        return Ok((keep_alive, writer.moved));
     }
 
     if chunked {
@@ -465,10 +474,75 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             }
             writer.write_all(&buf[..n]).await.map_err(|_| ())?;
         }
-        return Ok(false);
+        return Ok((false, writer.moved));
     }
     writer.flush().await.map_err(|_| ())?;
-    Ok(keep_alive)
+    Ok((keep_alive, writer.moved))
+}
+
+/// A write sink that counts the bytes it accepts - the counterpart of the
+/// original's `FlowAnalyzeStream`, which reports every byte that crosses the
+/// client connection. `stream_response_body_inner` wraps the caller's writer in
+/// it so each relay branch adds up without repeating the arithmetic.
+struct CountedWrite<'a, W> {
+    inner: &'a mut W,
+    moved: u64,
+}
+
+impl<W: Unpin> Unpin for CountedWrite<'_, W> {}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedWrite<'_, W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = std::pin::Pin::into_inner(self);
+        match std::pin::Pin::new(&mut *this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                this.moved += n as u64;
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The size of a parsed request as the browser sent it: request line, every
+/// header line, the terminating empty line and the body. The original counts raw
+/// socket bytes; this is the same message re-measured from what parsing kept, so
+/// a header the parser folded or a transfer-encoding it decoded can differ.
+pub fn request_wire_len(req: &HttpRequest) -> u64 {
+    let mut len = req.method.len() as u64
+        + req.path.len() as u64
+        + " HTTP/1.1
+"
+        .len() as u64;
+    for (k, v) in &req.headers {
+        len += k.len() as u64
+            + v.len() as u64
+            + ": 
+"
+            .len() as u64;
+    }
+    len + "
+"
+    .len() as u64
+        + req.body.len() as u64
 }
 
 /// Relay one chunked body verbatim, including chunk extensions and trailers.
@@ -953,10 +1027,15 @@ mod tests {
         let mut reader = body;
         let mut writer: Vec<u8> = Vec::new();
         let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
-        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+        let (keep, moved) = stream_response_body(&mut reader, &mut writer, &head, "GET")
             .await
             .unwrap();
         assert!(keep);
+        assert_eq!(
+            moved,
+            writer.len() as u64,
+            "the count is exactly what the client was handed"
+        );
         let text = String::from_utf8_lossy(&writer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
         assert!(text.contains("Transfer-Encoding: chunked\r\n"), "{text}");
@@ -974,7 +1053,7 @@ mod tests {
         let keep = stream_response_body_decoded(&mut reader, &mut writer, &head, "GET")
             .await
             .unwrap();
-        assert!(keep);
+        assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
         assert!(text.ends_with("Wikipedia"), "{text}");
@@ -991,7 +1070,7 @@ mod tests {
         let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
             .await
             .unwrap();
-        assert!(keep);
+        assert!(keep.0);
         assert!(writer.ends_with(b"hello world"));
     }
 
@@ -1006,7 +1085,7 @@ mod tests {
             let keep = stream_response_body(&mut reader, &mut writer, &head, method)
                 .await
                 .unwrap();
-            assert!(keep, "{method} {status}");
+            assert!(keep.0, "{method} {status}");
             assert!(writer.ends_with(b"\r\n\r\n"), "{method} {status}");
         }
     }

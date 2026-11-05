@@ -469,7 +469,16 @@ async fn handle_h2_request(
         )
         .await
         {
-            Ok(_) => writer.finish(),
+            // The h2 leg relays a decoded body, so the download count is the bytes
+            // written to the client stream.
+            Ok((_, moved)) => {
+                let now = std::time::Instant::now();
+                let mut s = rt.stats.lock().unwrap();
+                s.on_flow(crate::proxy::FlowType::Write, moved, now);
+                s.note_domain(&host, moved);
+                drop(s);
+                writer.finish();
+            }
             Err(_) => {
                 rt.send_log(format!("[MITM:h2] body stream failed for {host}"));
                 writer.reset();
@@ -1784,11 +1793,15 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             return false;
         }
     };
-    let bytes = (head.headers.len() as u64) + req.body.len() as u64;
+    // The browser's request has arrived, and everything the upstream sends back
+    // will be counted as it is relayed below: the original's `FlowAnalyzeStream`
+    // numbers both directions on the client connection.
     {
+        let now = std::time::Instant::now();
+        let sent = http1::request_wire_len(req);
         let mut s = rt.stats.lock().unwrap();
-        s.total_bytes += bytes;
-        *s.by_domain.entry(host.to_string()).or_insert(0) += bytes;
+        s.on_flow(crate::proxy::FlowType::Read, sent, now);
+        s.note_domain(host, sent);
     }
     rt.send_log(format!("[MITM] {} {} -> {}", req.method, host, head.status));
     if head.status == 101 {
@@ -1801,7 +1814,15 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             "[MITM] {} {host} upgraded to {}",
             req.method, head.reason
         ));
-        let _ = tokio::io::copy_bidirectional(write_half, &mut stream).await;
+        // `(client -> upstream, upstream -> client)`, the same pair of directions
+        // the original counts per read and per write.
+        if let Ok((up, down)) = tokio::io::copy_bidirectional(write_half, &mut stream).await {
+            let now = std::time::Instant::now();
+            let mut s = rt.stats.lock().unwrap();
+            s.on_flow(crate::proxy::FlowType::Read, up, now);
+            s.on_flow(crate::proxy::FlowType::Write, down, now);
+            s.note_domain(host, up + down);
+        }
         return false;
     }
     let mut reader = PrefixedReader {
@@ -1810,7 +1831,12 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         inner: stream,
     };
     match http1::stream_response_body(&mut reader, write_half, &head, &req.method).await {
-        Ok(keep) => {
+        Ok((keep, moved)) => {
+            let now = std::time::Instant::now();
+            let mut s = rt.stats.lock().unwrap();
+            s.on_flow(crate::proxy::FlowType::Write, moved, now);
+            s.note_domain(host, moved);
+            drop(s);
             if !agent_on && !winner.ip().is_unspecified() {
                 // The whole response arrived: this edge is healthy, so the next
                 // request for the host can start with it.
