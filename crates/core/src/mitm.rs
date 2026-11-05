@@ -676,8 +676,13 @@ enum AttemptFailure {
     NoResponse,
 }
 
-/// Whether a request may be retried on another endpoint after the request was
-/// already written and the response head did not arrive.
+/// Whether the request could be handed to *another endpoint* without risk of a
+/// duplicate side effect - i.e. whether it is safe to keep dialing after a
+/// failure, and whether it is safe to reuse a pooled connection at all.
+///
+/// It no longer drives retrying on a bad status: an answer that arrived is
+/// relayed, as it is by the original, whose `ConnectCallback` only moves to the
+/// next endpoint when connecting fails.
 ///
 /// Idempotent methods are always safe. `POST`/`PATCH` are not in general, but
 /// Git's smart-HTTP endpoints are: a retried `git-upload-pack` is read-only and
@@ -693,13 +698,10 @@ fn retryable_response(method: &str, path: &str) -> bool {
         || path.contains("/info/refs")
 }
 
-/// Gateway-style failures returned by an edge: another edge may serve the same
-/// request. Only retried for `retryable_response` requests; the body has not
-/// been streamed yet, so the request can be abandoned safely.
+/// Gateway-style failures. The one thing this still decides is whether to look at
+/// the first bytes of the body before committing to the client (`probe_body`): a
+/// failure page worth buffering is not worth streaming out and rewriting later.
 fn retryable_status(status: u16) -> bool {
-    // 500 is included because an individual GitHub edge can return its generic
-    // error page while another edge serves the request; only idempotent
-    // requests are retried (the caller controls that).
     status == 500 || matches!(status, 502..=504)
 }
 
@@ -1086,13 +1088,6 @@ async fn hedged_attempts(
             }
             joined = set.join_next(), if !set.is_empty() => {
                 if let Some(Ok((addr, sni, no_sni, Ok((stream, head, prefix))))) = joined {
-                    if retryable_status(head.status) {
-                        rt.send_log(format!(
-                            "[MITM] hedge {host} via {addr} returned {}, continuing",
-                            head.status
-                        ));
-                        continue;
-                    }
                     set.abort_all();
                     rt.send_log(format!(
                         "[MITM] hedge won by {addr} sni={} for {host}",
@@ -1253,12 +1248,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             }
         ));
         match exchange(&mut stream, req, host, port, head_timeout).await {
-            Ok(head) if retry_response && retryable_status(head.status) => {
-                rt.send_log(format!(
-                    "[MITM] reused upstream for {host} returned {}, dialling another endpoint",
-                    head.status
-                ));
-            }
             Ok(head) => {
                 let prefix = match probe_body(&mut stream, &head, &req.method).await {
                     Ok(prefix) => prefix,
@@ -1340,11 +1329,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // Manifest-configured addresses of the requested host (original
         // `IPAddress`), offered ahead of the alias answers exactly like
         // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
-        let preferred: Vec<IpAddr> =
-            entry
-                .as_ref()
-                .map(|found| found.ips.clone())
-                .unwrap_or_default();
+        let preferred: Vec<IpAddr> = entry
+            .as_ref()
+            .map(|found| found.ips.clone())
+            .unwrap_or_default();
         let mut addrs = http1::candidate_endpoints(&preferred, port, &ips);
         if accelerated {
             // The edge that answered last time goes first, even if DNS has since
@@ -1387,69 +1375,65 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // Idempotent accelerated requests go straight to the hedged race below;
         // the sequential no-SNI/SNI stages are only for POST-like or
         // authenticated requests.
-        let hedge_path =
-            accelerated && !agent_on && !stateful && race_safe(&req.method, &req.path);
+        let hedge_path = accelerated && !agent_on && !stateful && race_safe(&req.method, &req.path);
         if !hedge_path {
-        if let Some(no_sni) = &no_sni_tls {
-            // Try the original's no-SNI mode first: for GitHub this is the
-            // normal certificate (CN=github.com) and it is not subject to
-            // SNI-based filtering. Certificate failures (for example
-            // api.github.com, whose default vhost is github.com) fall through
-            // to the SNI attempts rather than failing the request.
-            for addr in &addrs {
-                let head_timeout = if retry_response {
-                    FAST_HEAD_TIMEOUT
-                } else {
-                    http1::RESPONSE_HEAD_TIMEOUT
-                };
-                rt.send_log(format!(
-                    "[MITM] try {host}:{port} via {} no-sni",
-                    if agent_on { "agent".to_string() } else { addr.to_string() }
-                ));
-                let connect_timeout = if retry_response {
-                    FAST_CONNECT_TIMEOUT
-                } else {
-                    http1::CONNECT_TIMEOUT
-                };
-                match attempt_upstream_no_sni(
-                    &cfg,
-                    no_sni,
-                    *addr,
-                    host,
-                    connect_host,
-                    port,
-                    req,
-                    host,
-                    head_timeout,
-                    connect_timeout,
-                )
-                .await
-                {
-                    Ok((stream, head, prefix)) => {
-                        if retry_response && retryable_status(head.status) {
-                            rt.send_log(format!(
-                                "[MITM] try {host} via {addr} no-sni returned {}, trying another endpoint",
-                                head.status
-                            ));
-                            continue;
+            if let Some(no_sni) = &no_sni_tls {
+                // Try the original's no-SNI mode first: for GitHub this is the
+                // normal certificate (CN=github.com) and it is not subject to
+                // SNI-based filtering. Certificate failures (for example
+                // api.github.com, whose default vhost is github.com) fall through
+                // to the SNI attempts rather than failing the request.
+                for addr in &addrs {
+                    let head_timeout = if retry_response {
+                        FAST_HEAD_TIMEOUT
+                    } else {
+                        http1::RESPONSE_HEAD_TIMEOUT
+                    };
+                    rt.send_log(format!(
+                        "[MITM] try {host}:{port} via {} no-sni",
+                        if agent_on {
+                            "agent".to_string()
+                        } else {
+                            addr.to_string()
                         }
-                        return Ok((stream, head, prefix, *addr, String::new(), true));
-                    }
-                    Err(failure) => {
-                        rt.send_log(format!(
-                            "[MITM] try {host} via {addr} no-sni failed: {failure:?}"
-                        ));
-                        let response_phase = matches!(
-                            failure,
-                            AttemptFailure::Write | AttemptFailure::NoResponse
-                        );
-                        if response_phase && !retry_response {
-                            return Err(UpstreamFailure::NoResponse);
+                    ));
+                    let connect_timeout = if retry_response {
+                        FAST_CONNECT_TIMEOUT
+                    } else {
+                        http1::CONNECT_TIMEOUT
+                    };
+                    match attempt_upstream_no_sni(
+                        &cfg,
+                        no_sni,
+                        *addr,
+                        host,
+                        connect_host,
+                        port,
+                        req,
+                        host,
+                        head_timeout,
+                        connect_timeout,
+                    )
+                    .await
+                    {
+                        Ok((stream, head, prefix)) => {
+                            return Ok((stream, head, prefix, *addr, String::new(), true));
+                        }
+                        Err(failure) => {
+                            rt.send_log(format!(
+                                "[MITM] try {host} via {addr} no-sni failed: {failure:?}"
+                            ));
+                            let response_phase = matches!(
+                                failure,
+                                AttemptFailure::Write | AttemptFailure::NoResponse
+                            );
+                            if response_phase && !retry_response {
+                                return Err(UpstreamFailure::NoResponse);
+                            }
                         }
                     }
                 }
             }
-        }
         }
         if hedge_path {
             // Idempotent accelerated request: hedge the known endpoints and
@@ -1534,7 +1518,11 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 };
                 rt.send_log(format!(
                     "[MITM] try {host}:{port} via {} sni={sni}",
-                    if agent_on { "agent".to_string() } else { addr.to_string() }
+                    if agent_on {
+                        "agent".to_string()
+                    } else {
+                        addr.to_string()
+                    }
                 ));
                 match attempt_upstream(
                     &cfg,
@@ -1550,13 +1538,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 {
                     Ok(answer) => {
-                        if retry_response && retryable_status(answer.1.status) {
-                            rt.send_log(format!(
-                                "[MITM] try {host} via {addr} sni={sni} returned {}, trying another endpoint",
-                                answer.1.status
-                            ));
-                            continue;
-                        }
                         // Remembered only after the body completes, not here:
                         // an edge that sends headers/first bytes and then stalls
                         // must not become the preferred edge for the next request.
@@ -1566,10 +1547,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         rt.send_log(format!(
                             "[MITM] try {host} via {addr} sni={sni} failed: {failure:?}"
                         ));
-                        let response_phase = matches!(
-                            failure,
-                            AttemptFailure::Write | AttemptFailure::NoResponse
-                        );
+                        let response_phase =
+                            matches!(failure, AttemptFailure::Write | AttemptFailure::NoResponse);
                         if response_phase && !retry_response {
                             return Err(UpstreamFailure::NoResponse);
                         }
@@ -1672,13 +1651,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     }
                     while let Some(joined) = set.join_next().await {
                         if let Ok((addr, sni, no_sni, Ok(answer))) = joined {
-                            if retry_response && retryable_status(answer.1.status) {
-                                rt.send_log(format!(
-                                    "[MITM] fallback edge {addr} returned {}, trying others",
-                                    answer.1.status
-                                ));
-                                continue;
-                            }
                             set.abort_all();
                             rt.send_log(format!(
                                 "[MITM] fallback edge {addr} answered {host}{}",
@@ -1734,7 +1706,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             }
             break;
         }
-        rt.send_log(format!("[MITM] connect upstream {host} failed: no endpoint answered"));
+        rt.send_log(format!(
+            "[MITM] connect upstream {host} failed: no endpoint answered"
+        ));
         Err(UpstreamFailure::Connect)
     })
     .await;
