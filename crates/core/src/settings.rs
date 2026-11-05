@@ -35,6 +35,12 @@ pub struct ProxySettings {
     pub proxy_master_dns: String,
     pub use_doh: bool,
     pub custom_doh_address: String,
+    /// `ProxySettings.ProxyBeforeDNSCheck`: before the proxy starts, race the DNS
+    /// candidates and use the fastest one as this run's server (`use_doh` picks the
+    /// DoH list and the transport, otherwise the plain UDP list). The original
+    /// defaults it to `true` (`IProxySettings.DefaultProxyBeforeDNSCheck`), and the
+    /// winner is only handed to the proxy - it is never written back to settings.
+    pub proxy_before_dns_check: bool,
     pub enable_http_proxy_to_https: bool,
     /// Whether the proxy may terminate TLS locally (decrypt) instead of passing
     /// the connection through as a bare tunnel. Read once at startup, so a change
@@ -68,6 +74,7 @@ impl Default for ProxySettings {
             proxy_master_dns: "223.5.5.5".to_string(),
             use_doh: true,
             custom_doh_address: String::new(),
+            proxy_before_dns_check: true,
             enable_http_proxy_to_https: true,
             enable_tls_decryption: true,
             only_enable_proxy_script: false,

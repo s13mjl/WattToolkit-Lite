@@ -244,6 +244,8 @@ pub struct ProxyDialogData {
     pub dns: String,
     pub use_doh: bool,
     pub doh_address: String,
+    /// `ProxyBeforeDNSCheck`: race the DNS candidates when the proxy starts.
+    pub before_dns_check: bool,
     pub enable_http_to_https: bool,
     pub enable_tls_decryption: bool,
     pub two_level_enable: bool,
@@ -262,6 +264,7 @@ impl ProxyDialogData {
             dns: s.proxy_master_dns.clone(),
             use_doh: s.use_doh,
             doh_address: s.custom_doh_address.clone(),
+            before_dns_check: s.proxy_before_dns_check,
             enable_http_to_https: s.enable_http_proxy_to_https,
             enable_tls_decryption: s.enable_tls_decryption,
             two_level_enable: s.two_level_agent_enable,
@@ -279,6 +282,7 @@ impl ProxyDialogData {
         s.proxy_master_dns = self.dns.clone();
         s.use_doh = self.use_doh;
         s.custom_doh_address = self.doh_address.clone();
+        s.proxy_before_dns_check = self.before_dns_check;
         s.enable_http_proxy_to_https = self.enable_http_to_https;
         s.enable_tls_decryption = self.enable_tls_decryption;
         s.two_level_agent_enable = self.two_level_enable;
@@ -398,6 +402,7 @@ mod tests {
         d.port = 12345;
         d.dns = "1.1.1.1".into();
         d.use_doh = false;
+        d.before_dns_check = false;
         d.doh_address = "https://example.test/resolve".into();
         d.enable_http_to_https = false;
         d.enable_tls_decryption = false;
@@ -413,6 +418,7 @@ mod tests {
         assert_eq!(back.port, d.port);
         assert_eq!(back.dns, d.dns);
         assert_eq!(back.use_doh, d.use_doh);
+        assert_eq!(back.before_dns_check, d.before_dns_check);
         assert_eq!(back.doh_address, d.doh_address);
         assert_eq!(back.enable_http_to_https, d.enable_http_to_https);
         assert_eq!(back.enable_tls_decryption, d.enable_tls_decryption);

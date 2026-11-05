@@ -95,6 +95,59 @@ pub fn doh_addresses() -> Vec<&'static str> {
     ]
 }
 
+/// The record the original resolves when it races the DNS candidates before
+/// starting the proxy (`ProxyService.Operate.GetValidDNSAsync` L487). Only a
+/// server that answers it with at least one address counts as usable; the answer
+/// itself is thrown away.
+pub const DNSCHECK_DOMAIN: &str = "dnscheck-test.steampp.net";
+
+/// `GetFastestDNSAsync` (L512-L548): probe every candidate at the same time and
+/// keep the one that finishes first.
+///
+/// The original awaits `Task.WhenAny` and then tests `delayMs > 0` on **that one
+/// task**, so an invalid answer that happens to finish first - a server that
+/// answers nothing, or one whose probe threw - makes the whole check return
+/// nothing and the configured server stays in use. Reproduced here, quirk
+/// included: dropping the set cancels the rest, which is its
+/// `cts.CancelAsync()`.
+///
+/// `use_doh` picks the list and the transport, exactly like the original's two
+/// branches: `DohAddress` over DNS-over-HTTPS, or `ProxyDNSs.Skip(1)` over
+/// UDP/53 - the "System Default" entry is a setting, not a server to probe.
+pub async fn fastest_dns(use_doh: bool) -> Option<String> {
+    let candidates: Vec<&'static str> = if use_doh {
+        doh_addresses()
+    } else {
+        dns_servers()[1..].to_vec()
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for candidate in candidates {
+        set.spawn(async move { probe_candidate(candidate, use_doh).await });
+    }
+    let first_done = set.join_next().await?;
+    drop(set);
+    first_done.ok()?
+}
+
+/// One probe: `Some(candidate)` only when that server answered with an address.
+/// Every failure - unparsable server, socket error, empty answer, the 3 s the
+/// original puts on both the send and the receive - is an invalid result rather
+/// than an error, matching `GetValidDNSAsync`'s `catch` that returns `0`.
+async fn probe_candidate(candidate: &str, use_doh: bool) -> Option<String> {
+    let ips = if use_doh {
+        resolve_doh(DNSCHECK_DOMAIN, candidate).await
+    } else {
+        let server = candidate.parse::<IpAddr>().ok()?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            resolve_udp(DNSCHECK_DOMAIN, Some(server)),
+        )
+        .await
+        .ok()?
+    };
+    (!ips.is_empty()).then(|| candidate.to_string())
+}
+
 /// Plain DNS server choices (mirrors ProxySettingsWindowViewModel.ProxyDNSs).
 pub fn dns_servers() -> Vec<&'static str> {
     vec![
@@ -912,6 +965,53 @@ pub async fn doh_latency(host: &str, doh_address: &str) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probe lists are the original's, in its order: `ProxyDNSs.Skip(1)` for
+    /// the plain branch (the "System Default" entry is a setting, not a server to
+    /// probe) and the ten `DohAddress` entries for the DoH branch.
+    #[test]
+    fn the_fastest_dns_probe_lists_match_the_original() {
+        let servers = dns_servers();
+        assert_eq!(servers[0], "System Default");
+        assert_eq!(
+            &servers[1..],
+            &[
+                "114.114.114.114",
+                "223.5.5.5",
+                "119.29.29.29",
+                "180.76.76.76",
+                "8.8.8.8",
+                "1.1.1.1",
+            ][..]
+        );
+        let doh = doh_addresses();
+        assert_eq!(doh.len(), 10);
+        assert_eq!(doh[0], "https://1.12.12.12/resolve");
+        assert_eq!(doh[9], "https://101.6.6.6:8443/resolve");
+    }
+
+    /// A candidate that cannot be probed is an invalid result rather than an error:
+    /// `GetValidDNSAsync` catches everything and reports a delay of `0`.
+    #[tokio::test]
+    async fn an_unprobeable_candidate_is_simply_invalid() {
+        assert_eq!(probe_candidate("System Default", false).await, None);
+    }
+
+    /// Whatever the network does, the check answers: either the first candidate that
+    /// produced an address, or nothing at all - and then the caller keeps the
+    /// configured server, exactly like the original's `return null`.
+    #[tokio::test]
+    async fn the_fastest_dns_check_always_answers() {
+        let winner = tokio::time::timeout(std::time::Duration::from_secs(20), fastest_dns(false))
+            .await
+            .expect("the probe set must answer within its own bounds");
+        if let Some(winner) = winner {
+            assert!(
+                dns_servers()[1..].contains(&winner.as_str()),
+                "unexpected winner {winner}"
+            );
+        }
+    }
 
     /// 手工拼一个 DNS 响应：问题区 + 指针压缩的回答（NAME 用 `0xC0 0x0C` 指回问题区）。
     /// 每条记录给出 (`TTL`, `TYPE`, `RDATA`)，RDLENGTH 取 RDATA 长度，因此 A/AAAA

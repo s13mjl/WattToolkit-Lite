@@ -381,6 +381,37 @@ impl ProxyManager {
         settings: &ProxySettings,
         groups: &[AccelerateProjectGroup],
     ) -> Result<(), String> {
+        // `ProxyBeforeDNSCheck`, which the original defaults to on: race the DNS
+        // candidates and use the fastest one for this run. It happens before the
+        // manager lock is taken and before anything is bound, because the check is
+        // a network probe - holding the lock across it would freeze the UI for the
+        // duration. The winner is only handed to the proxy; the original keeps it in
+        // a local and never writes it back to the settings.
+        let mut settings = settings.clone();
+        if settings.proxy_before_dns_check {
+            let use_doh = settings.use_doh;
+            let outcome = crate::dns::fastest_dns(use_doh).await;
+            let msg = match outcome {
+                Some(winner) => {
+                    let (label, slot) = if use_doh {
+                        ("DoH", &mut settings.custom_doh_address)
+                    } else {
+                        ("DNS", &mut settings.proxy_master_dns)
+                    };
+                    *slot = winner.clone();
+                    format!(
+                        "启动前 {label} 竞速：{winner} 最先给出结果，本次运行使用它（不写回设置）"
+                    )
+                }
+                // The original returns `null` here and the configured value stays in
+                // use, including when the first probe to finish was the invalid one.
+                None => "启动前 DNS 竞速未取得有效结果，继续使用设置值".to_string(),
+            };
+            log::info!(target: "wtlite_core::proxy", "{msg}");
+            let _ = self.log_tx.send(msg);
+        }
+        let settings = &settings;
+
         let mut g = self.inner.lock().unwrap();
         if g.running {
             return Err("proxy already running".into());
