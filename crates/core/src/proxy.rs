@@ -21,6 +21,105 @@ use tokio::task::JoinHandle;
 pub struct FlowStats {
     pub total_bytes: u64,
     pub by_domain: std::collections::HashMap<String, u64>,
+    read: FlowWindow,
+    write: FlowWindow,
+}
+
+/// Which way the bytes moved, relative to the browser - the original's
+/// `FlowType`. `Read` is data taken off the client connection (the user's
+/// upload), `Write` data handed to it (the download). `FlowAnalyzeStream`
+/// reports every byte of both, so the totals are wire bytes rather than the
+/// size of some parsed message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlowType {
+    Read,
+    Write,
+}
+
+/// `FlowAnalyzer`'s window, `INTERVAL_SECONDS = 5`.
+const FLOW_WINDOW_SECS: u64 = 5;
+
+/// One direction's `FlowQueues`: a running total, and the entries still inside
+/// the window. `GetRate` is the window's byte sum divided by the window length,
+/// i.e. an average over the last five seconds rather than an instantaneous value.
+#[derive(Default)]
+pub struct FlowWindow {
+    total_bytes: u64,
+    items: std::collections::VecDeque<(std::time::Instant, u64)>,
+}
+
+impl FlowWindow {
+    /// `CleanInvalidRecords`: drop from the head while the oldest entry has left
+    /// the window. Its `cleaning` flag keeps a concurrent caller out of the queue,
+    /// which the mutex around `FlowStats` already does here.
+    fn prune(&mut self, now: std::time::Instant) {
+        let window = std::time::Duration::from_secs(FLOW_WINDOW_SECS);
+        while let Some(&(at, _)) = self.items.front() {
+            if now.duration_since(at) < window {
+                break;
+            }
+            self.items.pop_front();
+        }
+    }
+
+    fn on_flow(&mut self, length: u64, now: std::time::Instant) {
+        self.total_bytes += length;
+        self.prune(now);
+        self.items.push_back((now, length));
+    }
+
+    fn rate(&mut self, now: std::time::Instant) -> f64 {
+        self.prune(now);
+        self.items
+            .iter()
+            .map(|(_, length)| *length as f64)
+            .sum::<f64>()
+            / FLOW_WINDOW_SECS as f64
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
+/// What the original reports to the client process: `FlowStatistics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlowStatistics {
+    /// `TotalRead`: the upload the browser has sent through the proxy.
+    pub total_read: u64,
+    /// `TotalWrite`: the download handed back to it.
+    pub total_write: u64,
+    pub read_rate: f64,
+    pub write_rate: f64,
+}
+
+impl FlowStats {
+    /// `IFlowAnalyzer.OnFlow`, plus the per-domain totals this program's traffic
+    /// list shows (the original has no per-domain breakdown).
+    pub fn on_flow(&mut self, kind: FlowType, length: u64, now: std::time::Instant) {
+        self.total_bytes += length;
+        match kind {
+            FlowType::Read => self.read.on_flow(length, now),
+            FlowType::Write => self.write.on_flow(length, now),
+        }
+    }
+
+    pub fn note_domain(&mut self, host: &str, length: u64) {
+        if length == 0 {
+            return;
+        }
+        *self.by_domain.entry(host.to_string()).or_insert(0) += length;
+    }
+
+    /// `IFlowAnalyzer.GetFlowStatistics`.
+    pub fn statistics(&mut self, now: std::time::Instant) -> FlowStatistics {
+        FlowStatistics {
+            total_read: self.read.total_bytes,
+            total_write: self.write.total_bytes,
+            read_rate: self.read.rate(now),
+            write_rate: self.write.rate(now),
+        }
+    }
 }
 
 /// The address the forward proxy listens on, mirroring `ProxyService.Operate`
@@ -965,13 +1064,68 @@ impl Default for ProxyManager {
 mod tests {
     use super::{
         is_decrypting_mode, local_decryption_fallback_warning, proxy_bind_ip,
-        should_decrypt_locally, DecryptionSite,
+        should_decrypt_locally, DecryptionSite, FlowStats, FlowType,
     };
     use crate::model::ProxyMode;
     use std::net::IpAddr;
 
     fn loopback() -> IpAddr {
         IpAddr::from([127, 0, 0, 1])
+    }
+
+    /// `FlowAnalyzer`'s arithmetic: the rate is the five-second window's byte sum
+    /// divided by the window, while the total keeps counting after the window has
+    /// moved on.
+    #[test]
+    fn the_flow_rate_averages_the_last_five_seconds() {
+        let now = std::time::Instant::now();
+        let mut stats = FlowStats::default();
+        stats.on_flow(FlowType::Read, 100, now);
+        stats.on_flow(FlowType::Write, 500, now);
+        let first = stats.statistics(now);
+        assert_eq!(first.total_read, 100);
+        assert_eq!(first.total_write, 500);
+        assert_eq!(first.read_rate, 20.0, "100 bytes over the 5 s window");
+        assert_eq!(first.write_rate, 100.0);
+
+        // Six seconds later the window is empty but the totals are not.
+        let later = now + std::time::Duration::from_secs(6);
+        let after = stats.statistics(later);
+        assert_eq!(after.total_read, 100);
+        assert_eq!((after.read_rate, after.write_rate), (0.0, 0.0));
+    }
+
+    /// The two directions never mix: each keeps its own total and its own window.
+    #[test]
+    fn the_two_directions_keep_separate_windows() {
+        let now = std::time::Instant::now();
+        let mut stats = FlowStats::default();
+        stats.on_flow(FlowType::Read, 30, now);
+        stats.on_flow(FlowType::Read, 30, now + std::time::Duration::from_secs(4));
+        let mid = stats.statistics(now + std::time::Duration::from_secs(4));
+        assert_eq!(mid.total_read, 60);
+        assert_eq!(mid.read_rate, 12.0, "both entries are still in the window");
+        // At the six-second mark only the second entry is still inside the window.
+        let end = stats.statistics(now + std::time::Duration::from_secs(6));
+        assert_eq!(end.read_rate, 6.0);
+        assert_eq!(end.total_read, 60, "the total never forgets");
+        assert_eq!(end.total_write, 0);
+        assert_eq!(stats.total_bytes, 60, "the list total counts both ways");
+    }
+
+    /// The per-domain list is this program's own addition, so it is fed separately
+    /// and ignores an empty chunk rather than creating a zero row.
+    #[test]
+    fn domain_totals_ignore_zero_length() {
+        let now = std::time::Instant::now();
+        let mut stats = FlowStats::default();
+        stats.note_domain("github.com", 0);
+        assert!(stats.by_domain.is_empty());
+        stats.note_domain("github.com", 7);
+        stats.note_domain("github.com", 3);
+        stats.on_flow(FlowType::Write, 10, now);
+        assert_eq!(stats.by_domain["github.com"], 10);
+        assert_eq!(stats.statistics(now).write_rate, 2.0);
     }
 
     /// Mirrors `ProxyService.Operate`: the default `0.0.0.0` must not leave the
