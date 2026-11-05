@@ -4,7 +4,6 @@
 //! back. The DNS cache is flushed on start/stop so the OS actually re-queries.
 
 use libloading::{Library, Symbol};
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -54,14 +53,14 @@ extern "system" {
 }
 
 pub struct DnsInterceptRuntime {
-    pub domains: Arc<RwLock<HashSet<String>>>,
+    pub domains: Arc<RwLock<Vec<String>>>,
     pub log_tx: tokio::sync::mpsc::UnboundedSender<String>,
     stop: Arc<AtomicBool>,
 }
 
 impl DnsInterceptRuntime {
     pub fn new(
-        domains: Arc<RwLock<HashSet<String>>>,
+        domains: Arc<RwLock<Vec<String>>>,
         log_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Self {
         Self {
@@ -238,7 +237,7 @@ pub fn windivert_modify_dns_packet(
     packet: &mut [u8],
     len: &mut u32,
     addr: &mut [u8],
-    domains: &HashSet<String>,
+    domains: &[String],
 ) -> Option<String> {
     modify_dns_packet(packet, len, addr, domains)
 }
@@ -247,7 +246,7 @@ fn modify_dns_packet(
     packet: &mut [u8],
     len: &mut u32,
     addr: &mut [u8],
-    domains: &HashSet<String>,
+    domains: &[String],
 ) -> Option<String> {
     let n = *len as usize;
     if n < 1 {
@@ -311,11 +310,13 @@ fn modify_dns_packet(
     let qend = i + 4;
     let domain = labels.join(".");
     let dl = domain.to_lowercase();
-    // `*.x.com` patterns must cover sub-domains too, mirroring the proxy
-    // matcher (`domain_matches`); bare hostnames keep the suffix rule.
-    let matched = domains.iter().any(|d| {
-        let d = d.trim().to_lowercase();
-        let base = d.strip_prefix("*.").unwrap_or(&d);
+    // Every sub-pattern of a `;` blob is tested (`DomainPattern`'s own split);
+    // both a `*.x.com` and a bare `x.com` cover sub-domains here, because a
+    // query that belongs to an accelerated name must be answered from loopback
+    // whatever shape the manifest wrote it in.
+    let matched = domains.iter().flat_map(|blob| blob.split(';')).any(|p| {
+        let p = p.trim().to_lowercase();
+        let base = p.strip_prefix("*.").unwrap_or(&p);
         !base.is_empty() && (dl == base || dl.ends_with(&format!(".{base}")))
     });
     if !matched {
@@ -533,8 +534,8 @@ mod tests {
         (packet, total as u32, vec![0u8; 64])
     }
 
-    fn intercept_set() -> HashSet<String> {
-        ["*.steamcommunity.com".to_string()].into_iter().collect()
+    fn intercept_set() -> Vec<String> {
+        vec!["*.steamcommunity.com".to_string()]
     }
 
     #[test]

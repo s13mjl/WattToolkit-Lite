@@ -6,7 +6,6 @@ use crate::dns;
 use crate::http1;
 use crate::model::ExternalProxyType;
 use crate::settings::ProxySettings;
-use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,7 +17,7 @@ pub struct FwdRuntime {
     pub config: Arc<RwLock<ProxySettings>>,
     /// Acceleration domains (lowercase). If a CONNECT target is in this set,
     /// the upstream is resolved via the configured DNS strategy.
-    pub domains: Arc<RwLock<HashSet<String>>>,
+    pub domains: Arc<RwLock<Vec<String>>>,
     pub stats: Arc<Mutex<crate::proxy::FlowStats>>,
     pub log_tx: tokio::sync::mpsc::UnboundedSender<String>,
     /// Present when TLS termination is available (certificate ready). CONNECT
@@ -624,17 +623,16 @@ pub(crate) fn compare_domain_patterns(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-/// True when the host matches any enabled acceleration domain pattern.
+/// True when the host was routed here as an accelerated one.
 ///
-/// Bare patterns cover their sub-domains too, exactly like the PAC expands them
-/// (`shExpMatch(host, 'github.com') || shExpMatch(host, '*.github.com')`).
-/// Without that expansion a PAC-routed host such as
-/// `avatars.githubusercontent.com` (bare manifest pattern
-/// `githubusercontent.com`) would be treated as unmatched here and dialled
-/// through the system resolver instead of the DoH chain.
-pub(crate) fn is_accelerated(host: &str, domains: &HashSet<String>) -> bool {
+/// A manifest pattern is a `;`-separated blob (`DomainPattern.GeneralSeparator`),
+/// so every sub-pattern of every entry is tested. Like the original's matcher, a
+/// `*` never crosses a dot; unlike `DomainPattern`, a bare pattern is also taken to
+/// cover its own sub-domains, because a host that a browser already sent to this
+/// proxy must not be dialled through the system resolver instead of the DoH chain.
+pub(crate) fn is_accelerated(host: &str, domains: &[String]) -> bool {
     let host = host.trim().to_lowercase();
-    domains.iter().any(|d| {
+    domains.iter().flat_map(|blob| blob.split(';')).any(|d| {
         let d = d.trim();
         if d.starts_with('*') {
             domain_matches(d, &host)
@@ -976,7 +974,6 @@ pub(crate) async fn dial_upstream_tls_no_sni(
 mod tests {
     use super::*;
     use crate::manifest::{select_config, test_tree};
-    use std::collections::HashSet;
 
     /// `TlsSniPattern` substitutes `@domain` (case-insensitively) with the request
     /// host and `@random` with a varying tick; `@ipaddress` is per connect attempt
@@ -1030,9 +1027,10 @@ mod tests {
 
     #[test]
     fn wildcard_matching() {
-        let mut domains = HashSet::new();
-        domains.insert("*.pdx01.abs.hls.ttvnw.net".to_string());
-        domains.insert("store.steampowered.com".to_string());
+        let domains = vec![
+            "*.pdx01.abs.hls.ttvnw.net".to_string(),
+            "store.steampowered.com".to_string(),
+        ];
         assert!(is_accelerated(
             "video-edge-1.pdx01.abs.hls.ttvnw.net",
             &domains
@@ -1040,16 +1038,28 @@ mod tests {
         assert!(is_accelerated("store.steampowered.com", &domains));
         assert!(!is_accelerated("store.steamstatic.com", &domains));
         assert!(!is_accelerated("example.com", &domains));
+        // A manifest key is a `;`-separated blob (`DomainPattern.GeneralSeparator`),
+        // and every sub-pattern of it is tested - which is also what the PAC script
+        // writes out, one `shExpMatch` per sub-pattern.
+        let blob = vec!["github.com;*.github.com".to_string()];
+        assert!(is_accelerated("github.com", &blob));
+        assert!(is_accelerated("codeload.github.com", &blob));
+        // The rule is deliberately looser than the original's `DomainPattern` (a
+        // `*` here may cross dots, so `notgithub.com` counts as accelerated). This
+        // function only answers "was this host routed to me as an accelerated one":
+        // a false positive costs a DoH lookup, a false negative would dial a blocked
+        // host through the poisoned system resolver.
+        assert!(is_accelerated("notgithub.com", &blob));
         assert!(domain_matches("*.st.dl.eccdnx.com", "a.b.st.dl.eccdnx.com"));
         assert!(domain_matches("*.st.dl.eccdnx.com", "st.dl.eccdnx.com"));
         assert!(!domain_matches("*.st.dl.eccdnx.com", "st.dl.eccdnx.org"));
-        // A bare manifest pattern covers its sub-domains, matching the PAC's
-        // `github.com || *.github.com` expansion (GitHub's asset hosts hang off
-        // the bare `githubusercontent.com` entry).
-        let mut bare = HashSet::new();
-        bare.insert("githubusercontent.com".to_string());
+        // A bare manifest pattern covers its sub-domains here too, so a host the
+        // PAC routed to this proxy is never dialled through the system resolver
+        // (GitHub's asset hosts hang off the bare `githubusercontent.com` entry).
+        let bare = vec!["githubusercontent.com".to_string()];
         assert!(is_accelerated("avatars.githubusercontent.com", &bare));
         assert!(is_accelerated("githubusercontent.com", &bare));
+        // The bare branch stays label-anchored, unlike the `*` branch above.
         assert!(!is_accelerated("notgithubusercontent.com", &bare));
         assert!(!is_accelerated("githubusercontent.com.evil.test", &bare));
     }
@@ -1294,9 +1304,9 @@ mod tests {
             only_enable_proxy_script,
             ..Default::default()
         };
-        let mut domains = HashSet::new();
+        let mut domains = Vec::new();
         if accelerated {
-            domains.insert("store.steampowered.com".to_string());
+            domains.push("store.steampowered.com".to_string());
         }
         let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt = FwdRuntime {
@@ -1460,7 +1470,7 @@ mod tests {
         });
         let answer = handle_http_with(
             ProxySettings::default(),
-            HashSet::new(),
+            Vec::new(),
             Vec::new(),
             &format!("http://{name}.:{port}/foo"),
             std::time::Duration::from_secs(20),
@@ -1497,8 +1507,7 @@ mod tests {
             enable_http_proxy_to_https: false,
             ..Default::default()
         };
-        let mut domains = HashSet::new();
-        domains.insert("localhost.".to_string());
+        let domains = vec!["localhost.".to_string()];
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = upstream.local_addr().unwrap().port();
         let fake = tokio::spawn(async move {
@@ -1558,7 +1567,7 @@ mod tests {
         let configured = ip_tree("localhost.", IpAddr::from([127, 0, 0, 1]));
         let answer = handle_http_with(
             ProxySettings::default(),
-            HashSet::new(),
+            Vec::new(),
             configured,
             &format!("http://localhost.:{port}/foo"),
             std::time::Duration::from_secs(5),
@@ -1632,7 +1641,7 @@ mod tests {
     async fn handle_http_answer(cfg: ProxySettings, target: &str) -> String {
         handle_http_with(
             cfg,
-            HashSet::new(),
+            Vec::new(),
             Vec::new(),
             target,
             std::time::Duration::from_secs(5),
@@ -1680,7 +1689,7 @@ mod tests {
         }]);
         let answer = handle_http_full(
             ProxySettings::default(),
-            HashSet::new(),
+            Vec::new(),
             tree,
             "http://src.test/foo",
             std::time::Duration::from_secs(5),
@@ -1703,7 +1712,7 @@ mod tests {
 
     async fn handle_http_with(
         cfg: ProxySettings,
-        domains: HashSet<String>,
+        domains: Vec<String>,
         tree: Vec<crate::manifest::Node>,
         target: &str,
         limit: std::time::Duration,
@@ -1725,7 +1734,7 @@ mod tests {
         let stats = Arc::new(Mutex::new(crate::proxy::FlowStats::default()));
         let rt = FwdRuntime {
             config: Arc::new(RwLock::new(cfg)),
-            domains: Arc::new(RwLock::new(HashSet::new())),
+            domains: Arc::new(RwLock::new(Vec::new())),
             stats: stats.clone(),
             log_tx,
             mitm: None,
@@ -1796,7 +1805,7 @@ mod tests {
     /// `handle_http_with` with a manifest tree in hand.
     async fn handle_http_full(
         cfg: ProxySettings,
-        domains: HashSet<String>,
+        domains: Vec<String>,
         tree: Vec<crate::manifest::Node>,
         target: &str,
         limit: std::time::Duration,
@@ -1840,7 +1849,7 @@ mod tests {
         let rt = FwdRuntime {
             manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
-            domains: Arc::new(RwLock::new(HashSet::new())),
+            domains: Arc::new(RwLock::new(Vec::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
@@ -1932,7 +1941,7 @@ mod tests {
         let rt = FwdRuntime {
             manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
-            domains: Arc::new(RwLock::new(HashSet::new())),
+            domains: Arc::new(RwLock::new(Vec::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
@@ -1979,7 +1988,7 @@ mod tests {
         let rt = FwdRuntime {
             manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
-            domains: Arc::new(RwLock::new(HashSet::new())),
+            domains: Arc::new(RwLock::new(Vec::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
@@ -2235,7 +2244,7 @@ mod tests {
         let rt = FwdRuntime {
             manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
-            domains: Arc::new(RwLock::new(HashSet::new())),
+            domains: Arc::new(RwLock::new(Vec::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
@@ -2779,8 +2788,7 @@ async fn serve_pac(
     } else {
         host_hdr
     };
-    let pac =
-        crate::sysproxy::create_pac(&proxy_host, &domains.iter().cloned().collect::<Vec<_>>());
+    let pac = crate::sysproxy::create_pac(&proxy_host, &domains);
     let body = pac.as_bytes();
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

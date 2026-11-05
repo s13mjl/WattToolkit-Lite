@@ -1,4 +1,8 @@
 //! Built-in acceleration project data.
+//! Patterns are written the way the original's manifest writes them: an entry that
+//! means a host *and* its sub-domains carries both forms as one `;`-separated blob
+//! (`github.com;*.github.com`), because the PAC script and the domain matcher both
+//! take the pattern text as it is spelled and a `*` never crosses a dot.
 //!
 //! The original project loads acceleration projects from the official
 //! microservice API and caches them in LOCAL_ACCELERATE.json. This secondary
@@ -87,7 +91,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                     "steam-community",
                     "Steam 社区",
                     4,
-                    "steamcommunity.com",
+                    "steamcommunity.com;*.steamcommunity.com",
                     "steamcommunity-a.akamaihd.net",
                 ),
                 leaf("steam-image", "Steam 图片", 1, "steamcdn-a.akamaihd.net"),
@@ -125,8 +129,13 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
             "Github",
             2,
             vec![
-                leaf("gh-huggingface", "huggingface.co Beta", 1, "huggingface.co"),
-                leaf("gh-dev", "Github Dev", 2, "github.dev"),
+                leaf(
+                    "gh-huggingface",
+                    "huggingface.co Beta",
+                    1,
+                    "huggingface.co;*.huggingface.co",
+                ),
+                leaf("gh-dev", "Github Dev", 2, "github.dev;*.github.dev"),
                 leaf("gh-api", "Github Api", 3, "api.github.com"),
                 leaf("gh-assets", "Github Assets", 4, "github.githubassets.com"),
                 leaf(
@@ -152,17 +161,27 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                     "gh-usercontent",
                     "Github UserContent",
                     9,
-                    "githubusercontent.com",
+                    "githubusercontent.com;*.githubusercontent.com",
                 ),
                 // No `IPAddress` here, exactly like the official built-in data:
                 // the endpoint comes from the DoH answer. Hard-coding a US edge
                 // made every request that edge could not serve wait out the 10 s
                 // per-endpoint timeout before falling back.
-                leaf("gh-website", "Github 网站 (Git Push)", 10, "github.com"),
-                leaf("gh-app", "Github App", 11, "githubapp.com"),
+                leaf(
+                    "gh-website",
+                    "Github 网站 (Git Push)",
+                    10,
+                    "github.com;*.github.com",
+                ),
+                leaf("gh-app", "Github App", 11, "githubapp.com;*.githubapp.com"),
                 leaf("gh-docker", "Docker Hub", 12, "hub.docker.com"),
-                leaf("gh-greasyfork", "greasyfork Beta", 13, "greasyfork.org"),
-                leaf("gh-io", "Github.io", 14, "github.io"),
+                leaf(
+                    "gh-greasyfork",
+                    "greasyfork Beta",
+                    13,
+                    "greasyfork.org;*.greasyfork.org",
+                ),
+                leaf("gh-io", "Github.io", 14, "github.io;*.github.io"),
             ],
         ),
     ]

@@ -91,7 +91,7 @@ pub struct MitmRuntime {
     /// Intercept set (listen domains). Upstream hosts NOT in this set may be
     /// resolved via the system resolver when DoH fails (they are not answered
     /// with 127.0.0.1, so no self-connect loop).
-    pub domains: Arc<RwLock<std::collections::HashSet<String>>>,
+    pub domains: Arc<RwLock<Vec<String>>>,
     /// The manifest as the original's domain-config tree. The single source of
     /// every per-request upstream choice: the configured addresses, the connect
     /// alias, the substitute SNI name, the User-Agent, the Redirect destination and
@@ -1901,7 +1901,7 @@ mod tests {
             config: Arc::new(RwLock::new(cfg)),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
-            domains: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            domains: Arc::new(RwLock::new(Vec::new())),
             // One entry per pattern, carrying the connect alias and/or the substitute
             // name the test asked for, built through the production `build` path.
             manifest: Arc::new(RwLock::new(crate::manifest::test_tree(test_projects(

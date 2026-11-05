@@ -369,52 +369,34 @@ pub fn is_system_proxy_enabled() -> bool {
     false
 }
 
-/// Generate a PAC file content (mirrors original HttpProxyPacMiddleware.CreateProxyPac).
-pub fn create_pac(proxy_host: &str, domains: &[String]) -> String {
+/// The PAC script the original serves at its own proxy endpoint
+/// (`HttpProxyPacMiddleware.CreateProxyPac` L44-L58), the same text down to its
+/// shape: one `shExpMatch` line per sub-pattern of the manifest's `DomainPattern`
+/// keys, in the order the `SortedDictionary` enumerates them (`GetDomainPatterns()`
+/// is `domainConfigs.Keys.ToArray()`), and everything else `DIRECT`.
+///
+/// A pattern goes into the script **as the manifest spells it**: the original splits
+/// a key on `;` (`DomainPattern.GeneralSeparator`) and otherwise leaves the text
+/// alone, so `*.x.com` covers sub-domains while a bare `x.com` covers only that
+/// host. Coverage therefore belongs to the manifest data rather than to an
+/// expansion here, which is also how the original's own entries are written.
+pub fn create_pac(proxy_host: &str, patterns: &[String]) -> String {
+    // `StringBuilder.AppendLine` emits `Environment.NewLine`, and this program
+    // listens only on Windows.
     let mut sb = String::new();
-    sb.push_str(
-        "function FindProxyForURL(url, host){
-",
-    );
-    sb.push_str(&format!(
-        "    var pac = 'PROXY {}';
-",
-        proxy_host
-    ));
-    for d in domains {
-        let d = d.trim();
-        if d.is_empty() {
-            continue;
+    sb.push_str("function FindProxyForURL(url, host){\r\n");
+    sb.push_str(&format!("    var pac = 'PROXY {proxy_host}';\r\n"));
+    for blob in patterns {
+        for domain in blob.split(';') {
+            if !domain.trim().is_empty() {
+                sb.push_str(&format!(
+                    "    if (shExpMatch(host, '{domain}')) return pac;\r\n"
+                ));
+            }
         }
-        // `shExpMatch(host, 'x.com')` matches ONLY the bare domain, and
-        // `shExpMatch(host, '*.x.com')` does not match `x.com` either. The
-        // original wrote each pattern through as-is, but its patterns came
-        // from `ReverseProxyConfig.GetDomainPatterns()` in `*.x.com` shape,
-        // so every entry covered its sub-domains. Our built-in list carries
-        // bare shapes ("githubusercontent.com", "github.com"), which here
-        // would have sent avatars/raw/objects.githubusercontent.com,
-        // gist.github.com and codeload.github.com DIRECT - into a poisoned
-        // resolver (real-machine symptom: the page skeleton loads, every
-        // sub-domain resource fails). So every pattern is expanded to both
-        // forms, matching the original's effective coverage.
-        let base = d.strip_prefix("*.").filter(|b| !b.is_empty()).unwrap_or(d);
-        let star = if base.len() == d.len() {
-            format!("*.{d}")
-        } else {
-            d.to_string()
-        };
-        sb.push_str(&format!(
-            "    if (shExpMatch(host,'{base}') || shExpMatch(host,'{star}')) return pac;\n"
-        ));
     }
-    sb.push_str(
-        "    return 'DIRECT';
-",
-    );
-    sb.push_str(
-        "}
-",
-    );
+    sb.push_str("    return 'DIRECT';\r\n");
+    sb.push_str("}\r\n");
     sb
 }
 
@@ -442,39 +424,42 @@ mod tests {
         assert_eq!(entries[19], "shop.api.steampp.net");
     }
 
+    /// The whole script, exactly as the original writes it: a `;` blob becomes one
+    /// line per sub-pattern with the text untouched, the pattern order is kept
+    /// (the script returns on its first match) and the line endings are CRLF.
     #[test]
-    fn pac_keeps_wildcard_patterns() {
-        let domains = vec![
+    fn the_pac_script_is_the_originals_text() {
+        let patterns = vec![
+            "github.com;*.github.com".to_string(),
+            "api.github.com".to_string(),
+            "   ".to_string(),
+        ];
+        let expected = concat!(
+            "function FindProxyForURL(url, host){\r\n",
+            "    var pac = 'PROXY 127.0.0.1:26561';\r\n",
+            "    if (shExpMatch(host, 'github.com')) return pac;\r\n",
+            "    if (shExpMatch(host, '*.github.com')) return pac;\r\n",
+            "    if (shExpMatch(host, 'api.github.com')) return pac;\r\n",
+            "    return 'DIRECT';\r\n",
+            "}\r\n",
+        );
+        assert_eq!(create_pac("127.0.0.1:26561", &patterns), expected);
+    }
+
+    /// A pattern is written once, as spelled, in the order it came in. Sub-domain
+    /// coverage is not added here: `store.steampowered.com` gets exactly one line,
+    /// because the original's script only ever has what the manifest says.
+    #[test]
+    fn patterns_are_written_verbatim_in_order() {
+        let patterns = vec![
             "*.st.dl.eccdnx.com".to_string(),
             "store.steampowered.com".to_string(),
         ];
-        assert_eq!(
-            create_pac("127.0.0.1:26561", &domains),
-            "function FindProxyForURL(url, host){\n    var pac = 'PROXY 127.0.0.1:26561';\n    if (shExpMatch(host,'st.dl.eccdnx.com') || shExpMatch(host,'*.st.dl.eccdnx.com')) return pac;\n    if (shExpMatch(host,'store.steampowered.com') || shExpMatch(host,'*.store.steampowered.com')) return pac;\n    return 'DIRECT';\n}\n"
-        );
-    }
-
-    #[test]
-    fn bare_domain_patterns_cover_subdomains() {
-        // The built-in GitHub list carries bare shapes ("githubusercontent.com").
-        // The PAC must route avatars/raw/objects.githubusercontent.com through
-        // the proxy all the same: they carry every avatar and image on a GitHub
-        // page, and a DIRECT answer sends them into a poisoned resolver - the
-        // real-machine symptom "page skeleton loads, everything else fails".
-        let domains = vec![
-            "githubusercontent.com".to_string(),
-            "github.com".to_string(),
-        ];
-        let pac = create_pac("127.0.0.1:26561", &domains);
+        let pac = create_pac("127.0.0.1:26561", &patterns);
         assert!(
-            pac.contains("shExpMatch(host,'githubusercontent.com')"),
+            pac.find("eccdnx").unwrap() < pac.find("store.steampowered.com").unwrap(),
             "{pac}"
         );
-        assert!(
-            pac.contains("shExpMatch(host,'*.githubusercontent.com')"),
-            "{pac}"
-        );
-        assert!(pac.contains("shExpMatch(host,'github.com')"), "{pac}");
-        assert!(pac.contains("shExpMatch(host,'*.github.com')"), "{pac}");
+        assert_eq!(pac.matches("shExpMatch").count(), 2, "{pac}");
     }
 }

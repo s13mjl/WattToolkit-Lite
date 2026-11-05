@@ -172,7 +172,7 @@ fn proxy_bind_ip(configured: &str) -> IpAddr {
 /// connection refused instead of the original's 302.
 async fn run_http_redirect_on(
     listener: tokio::net::TcpListener,
-    domains: Arc<RwLock<HashSet<String>>>,
+    domains: Arc<RwLock<Vec<String>>>,
 ) {
     loop {
         let (mut tcp, _) = match listener.accept().await {
@@ -386,7 +386,9 @@ struct Inner {
     log_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub stats: Arc<Mutex<FlowStats>>,
     pub config: Arc<RwLock<ProxySettings>>,
-    pub domains: Arc<RwLock<HashSet<String>>>,
+    /// The top-level manifest patterns, in the original's dictionary order: the PAC
+    /// script returns on its first match, so the order is behaviour.
+    pub domains: Arc<RwLock<Vec<String>>>,
     /// The manifest as the original's domain-config tree: the single source the
     /// upstream lookups read, so one request cannot mix two entries' fields.
     pub manifest: Arc<RwLock<Vec<crate::manifest::Node>>>,
@@ -397,7 +399,7 @@ impl ProxyManager {
     pub fn new() -> Self {
         let stats = Arc::new(Mutex::new(FlowStats::default()));
         let config = Arc::new(RwLock::new(ProxySettings::default()));
-        let domains = Arc::new(RwLock::new(HashSet::new()));
+        let domains = Arc::new(RwLock::new(Vec::new()));
         let manifest = Arc::new(RwLock::new(Vec::new()));
         let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         Self {
@@ -542,13 +544,19 @@ impl ProxyManager {
         // for the request URL, exactly as `TryGetDomainConfig` hands the middleware
         // a single `IDomainConfig`.
         let manifest = crate::manifest::build(groups, &hosts_default_ip);
-        // The interception and PAC set is the dictionary's keys, i.e. the
-        // **top-level** patterns (`GetDomainPatterns()` feeds `CreateProxyPac`): a
-        // child is reached through its parent's entry there, not as a PAC line of
-        // its own. Patterns keep their leading `*`.
-        let mut domains: HashSet<String> = HashSet::new();
+        // The interception and PAC set is the dictionary's keys
+        // (`GetDomainPatterns() => domainConfigs.Keys.ToArray()`), i.e. the
+        // **top-level** patterns only: a child is reached through its parent's entry,
+        // not as a PAC line of its own. The order is kept because the PAC script
+        // returns on its first `shExpMatch`, and a hash set would reshuffle the
+        // script between two runs of the same manifest.
+        let mut domains: Vec<String> = Vec::new();
         for node in &manifest {
-            domains.extend(node.patterns().iter().cloned());
+            for pattern in node.patterns() {
+                if !domains.iter().any(|seen| seen == pattern) {
+                    domains.push(pattern.clone());
+                }
+            }
         }
         // `ListenDomainNames` feeds the hosts file, and the first entry per host
         // wins (`ToDictionaryIgnoreRepeat` in `ProxyService.Operate`).
@@ -570,8 +578,8 @@ impl ProxyManager {
         let mut dial_targets: Vec<String> = Vec::new();
         collect_dial_targets(&manifest, &mut dial_targets);
         for target in &dial_targets {
-            domains.remove(target.as_str());
-            domains.remove(&format!("*.{target}"));
+            let star = format!("*.{target}");
+            domains.retain(|p| p != target && p != &star);
             let bare = target.strip_prefix("*.").unwrap_or(target.as_str());
             hosts_entries.retain(|(h, _)| h.as_str() != target.as_str() && h.as_str() != bare);
         }
@@ -1266,13 +1274,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_plain_http_listener_redirects_accelerated_hosts() {
-        use std::collections::HashSet;
         use std::sync::{Arc, RwLock};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let domains = Arc::new(RwLock::new(HashSet::from(["github.com".to_string()])));
+        let domains = Arc::new(RwLock::new(vec!["github.com".to_string()]));
         let task = tokio::spawn(super::run_http_redirect_on(listener, domains));
 
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
