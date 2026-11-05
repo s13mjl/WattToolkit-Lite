@@ -13,13 +13,12 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
@@ -417,12 +416,7 @@ async fn handle_h2_request(
         .await
     });
 
-    let head = match http1::read_response_head(
-        &mut response_reader,
-        UPSTREAM_BUDGET + std::time::Duration::from_secs(5),
-    )
-    .await
-    {
+    let head = match http1::read_response_head(&mut response_reader, H2_HEAD_WAIT).await {
         Some(head) => head,
         None => {
             task.abort();
@@ -548,118 +542,13 @@ async fn send_h2_response_head(
     Ok(if bodyless { None } else { Some(send) })
 }
 
-/// Overall budget for one request's upstream phase (resolve + dial + send +
-/// response head). Every stage has its own timeout, but their sum was
-/// unbounded before: on a blackholed path "[MITM] GET …" was followed by tens
-/// of seconds of silence while the browser had long timed out. The budget
-/// gives up and answers 502 instead. Streaming the response body after the
-/// head is deliberately outside this budget - a long transfer is legitimate.
-const UPSTREAM_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
-
-/// How long one accelerated-host attempt may wait for the response head while
-/// another endpoint is still available.
-///
-/// A censored GitHub edge often accepts TCP and completes TLS, then forwards no
-/// data at all. Waiting the full 15 s `RESPONSE_HEAD_TIMEOUT` on such an edge
-/// makes the browser give up before the working edge is ever tried; 6 s covers
-/// a normal trans-Pacific TTFB and leaves room for two more candidates inside
-/// the overall budget (the previous 3 s aborted healthy-but-slow GitHub edges).
-const FAST_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
-
-/// Connect+TLS budget for a non-final accelerated attempt. A censored edge can
-/// also blackhole the TCP/TLS phase, and the original 10 s per-endpoint budget
-/// would then consume the whole upstream budget before the fallback edges are
-/// reached. Healthy GitHub edges handshake in 0.2-0.8 s here.
-const FAST_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-
-/// Response-head budget for the parallel fallback race (below). Longer than the
-/// sequential budget because several edges are dialled at once and the winner
-/// is the first to answer, not the first to connect.
-const FALLBACK_RACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// GitHub's published `meta.web` edge addresses.
-///
-/// `github.com`'s DNS answer is one anycast edge, and from a censored network
-/// that single edge is frequently blackholed after the TLS handshake. The other
-/// edges in the same published range are often reachable at the same time
-/// (measured on this machine: `20.27.177.113` and `20.200.245.247` answered a
-/// full page while `20.205.243.166` and every `140.82.*` edge forwarded
-/// nothing). Racing a handful of them finds a working edge in about a second.
-/// Source: `https://api.github.com/meta` (`web`), IPv4 entries; update this list
-/// when GitHub publishes new edges.
-const GITHUB_WEB_FALLBACK_IPS: &[&str] = &[
-    "20.27.177.113",
-    "20.200.245.247",
-    "20.233.83.145",
-    "20.205.243.166",
-    "20.201.28.151",
-    "20.207.73.82",
-    "20.248.137.48",
-    "20.26.156.215",
-    "140.82.113.4",
-    "140.82.121.4",
-    "140.82.112.4",
-    "140.82.114.4",
-];
-
-/// Fallback edges for a host served by GitHub's web frontend. Asset hosts use
-/// different certificates/frontends (Fastly) and are not included.
-fn github_fallback_ips(host: &str) -> Vec<IpAddr> {
-    if host == "github.com" || host.ends_with(".github.com") {
-        GITHUB_WEB_FALLBACK_IPS
-            .iter()
-            .filter_map(|ip| ip.parse().ok())
-            .collect()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Whether racing the same request to several edges is safe.
-///
-/// Only bodyless, read-only methods are raced. A Git clone's initial
-/// `GET /info/refs` is raced and the winning edge is then reused through the
-/// last-good cache for the follow-up `POST /git-upload-pack`, so the body is
-/// never duplicated across edges; pushes (`git-receive-pack`) keep the
-/// sequential path.
-fn race_safe(method: &str, _path: &str) -> bool {
-    matches!(
-        method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD" | "OPTIONS" | "TRACE"
-    )
-}
-
-/// The last endpoint that returned a response head for a host.
-///
-/// `github.com` rotates among many edge addresses, and only some of them are
-/// reachable from a censored network at any moment. Remembering the edge that
-/// answered makes the rest of a page's requests (and the next page load) go
-/// straight to it instead of re-running the whole stall/fallback sequence.
-static LAST_GOOD: OnceLock<Mutex<HashMap<String, IpAddr>>> = OnceLock::new();
-
-fn last_good_table() -> &'static Mutex<HashMap<String, IpAddr>> {
-    LAST_GOOD.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn last_good_for(host: &str) -> Option<IpAddr> {
-    last_good_table().lock().ok()?.get(host).copied()
-}
-
-fn remember_last_good(host: &str, ip: IpAddr) {
-    if let Ok(mut table) = last_good_table().lock() {
-        table.insert(host.to_string(), ip);
-    }
-}
-
-/// Drop a cached edge after a request for the host failed end to end. Keeping it
-/// would make every later request pay its connect/head timeout before falling
-/// back to a healthy edge.
-fn forget_last_good(host: &str) {
-    if let Ok(mut table) = last_good_table().lock() {
-        table.remove(host);
-    }
-}
-
+/// How long the HTTP/2 leg waits for the response head the forwarding task
+/// puts into its internal pipe. The upstream phase is no longer wrapped in an
+/// overall budget - the original has none - so it is bounded per endpoint: 10 s
+/// for the handshake plus `RESPONSE_HEAD_TIMEOUT` for the head. This client-side
+/// guard covers one full attempt and one endpoint switch with slack, and only
+/// exists so a task that never answers cannot hold the h2 connection forever.
+const H2_HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(130);
 /// Why the upstream phase gave up. The specific cause is logged where it is
 /// detected; the caller answers 502 for every variant.
 enum UpstreamFailure {
@@ -667,22 +556,23 @@ enum UpstreamFailure {
     NoResponse,
 }
 
-/// Why one endpoint attempt failed. Only the phase matters: the caller decides
-/// whether another endpoint is worth trying.
+/// Why the exchange on an established connection failed. Both variants end the
+/// request: the endpoint loop lives before this point, inside the handshake
+/// (`run_attempts`), and the original has no endpoint left to try once a stream
+/// has been handed to the handler.
 #[derive(Debug, Clone, Copy)]
 enum AttemptFailure {
-    Connect,
     Write,
     NoResponse,
 }
 
-/// Whether the request could be handed to *another endpoint* without risk of a
-/// duplicate side effect - i.e. whether it is safe to keep dialing after a
-/// failure, and whether it is safe to reuse a pooled connection at all.
+/// Whether the request is safe to put on a *reused* pooled connection.
 ///
-/// It no longer drives retrying on a bad status: an answer that arrived is
-/// relayed, as it is by the original, whose `ConnectCallback` only moves to the
-/// next endpoint when connecting fails.
+/// `SocketsHttpHandler` hands an idempotent request to a second connection when
+/// the pooled one turns out to be dead, but never replays one that already had a
+/// body: after the first write it cannot know whether the origin acted. So a
+/// request here may only be re-dialled on a fresh-looking pooled connection, and
+/// a freshly dialled one is never re-dialled at all (see `run_attempts`).
 ///
 /// Idempotent methods are always safe. `POST`/`PATCH` are not in general, but
 /// Git's smart-HTTP endpoints are: a retried `git-upload-pack` is read-only and
@@ -696,13 +586,6 @@ fn retryable_response(method: &str, path: &str) -> bool {
     path.starts_with("/git-upload-pack")
         || path.starts_with("/git-receive-pack")
         || path.contains("/info/refs")
-}
-
-/// Gateway-style failures. The one thing this still decides is whether to look at
-/// the first bytes of the body before committing to the client (`probe_body`): a
-/// failure page worth buffering is not worth streaming out and rewriting later.
-fn retryable_status(status: u16) -> bool {
-    status == 500 || matches!(status, 502..=504)
 }
 
 /// One upstream connection plus the identity it was established with, kept
@@ -773,102 +656,26 @@ fn upstream_pool() -> UpstreamPool {
     POOL.get_or_init(UpstreamPool::new).clone()
 }
 
-/// Upstream stream, response head and the body byte(s) already read by the
-/// body-start probe (`stream_response_body` serves them before the stream).
+/// A completed upstream leg: the stream, its response head, the endpoint
+/// that answered, the SNI the handshake used and whether SNI was omitted.
 type UpstreamAnswer = (
     tokio_rustls::client::TlsStream<TcpStream>,
     http1::ResponseHead,
-    Vec<u8>,
-);
-
-/// A winning hedged answer: stream, head, probed body prefix, endpoint, SNI
-/// label and whether SNI was omitted.
-type HedgeAnswer = (
-    tokio_rustls::client::TlsStream<TcpStream>,
-    http1::ResponseHead,
-    Vec<u8>,
     SocketAddr,
     String,
     bool,
 );
 
-/// Reader that serves the probed body prefix before the upstream stream.
-struct PrefixedReader<R> {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: R,
-}
-
-impl<R> PrefixedReader<R> {
-    fn into_inner(self) -> R {
-        self.inner
-    }
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.as_mut().get_mut();
-        if this.pos < this.prefix.len() {
-            let n = (this.prefix.len() - this.pos).min(buf.remaining());
-            buf.put_slice(&this.prefix[this.pos..this.pos + n]);
-            this.pos += n;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
-/// Whether this response carries a body (a gateway error is retried before any
-/// body is read).
-fn response_has_body(head: &http1::ResponseHead, method: &str) -> bool {
-    if method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&head.status)
-        || head.status == 204
-        || head.status == 304
-    {
-        return false;
-    }
-    let content_length = head
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok());
-    !matches!(content_length, Some(0))
-}
-
-/// Wait for the first body byte before adopting an endpoint.
-///
-/// A censored GitHub edge can answer the request head (`200 OK`) and then send
-/// no body at all. Without this probe that edge wins the race, the browser gets
-/// a head with zero bytes and waits out the body idle timeout. One byte is
-/// enough to tell a live body from a blackholed one; it is handed to
-/// `stream_response_body` through `PrefixedReader`.
-async fn probe_body<R: AsyncRead + Unpin>(
-    stream: &mut R,
-    head: &http1::ResponseHead,
-    method: &str,
-) -> Result<Vec<u8>, AttemptFailure> {
-    if retryable_status(head.status) || !response_has_body(head, method) {
-        return Ok(Vec::new());
-    }
-    let mut byte = [0u8; 1];
-    match tokio::time::timeout(FAST_HEAD_TIMEOUT, stream.read(&mut byte)).await {
-        Ok(Ok(1)) => Ok(vec![byte[0]]),
-        _ => Err(AttemptFailure::NoResponse),
-    }
-}
-
 /// Send the request on an established TLS stream and read the response head.
+///
+/// The head budget is the one the original's `SocketsHttpHandler` applies
+/// (`ResponseHeadersTimeout`, left at its 100 s default): this function is the
+/// handler's side of the connection, and it has no next endpoint to move on to.
 async fn exchange(
     stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
     req: &http1::HttpRequest,
     host: &str,
     port: u16,
-    head_timeout: std::time::Duration,
 ) -> Result<http1::ResponseHead, AttemptFailure> {
     let wire = http1::write_request(req, host, port, false);
     let write = async {
@@ -884,231 +691,168 @@ async fn exchange(
     {
         return Err(AttemptFailure::Write);
     }
-    match http1::read_response_head(stream, head_timeout).await {
+    match http1::read_response_head(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
         Some(head) => Ok(head),
         None => Err(AttemptFailure::NoResponse),
     }
 }
 
-/// Connect (directly or through the second-level agent), complete the TLS
-/// handshake with certificate verification, send the request and read the
-/// response head. Every endpoint is verified end to end, so a blackholed edge
-/// cannot be adopted just because it answered TCP.
-#[allow(clippy::too_many_arguments)]
-async fn attempt_upstream(
-    cfg: &ProxySettings,
-    connector: &tokio_rustls::TlsConnector,
-    sni: &str,
-    addr: SocketAddr,
-    port: u16,
-    req: &http1::HttpRequest,
-    host: &str,
-    head_timeout: std::time::Duration,
-    connect_timeout: std::time::Duration,
-) -> Result<UpstreamAnswer, AttemptFailure> {
-    ensure_crypto_provider();
-    let mut stream = match tokio::time::timeout(
-        connect_timeout,
-        crate::fwd::dial_upstream_tls(cfg, &[addr], sni, port, connector),
-    )
-    .await
-    {
-        Ok(Some(stream)) => stream,
-        Ok(None) | Err(_) => return Err(AttemptFailure::Connect),
-    };
-    let head = exchange(&mut stream, req, host, port, head_timeout).await?;
-    let prefix = probe_body(&mut stream, &head, &req.method).await?;
-    Ok((stream, head, prefix))
-}
-
-/// `attempt_upstream` with the SNI extension suppressed. The connector must be
-/// a `no_sni_connector` built for `verify_host`.
-#[allow(clippy::too_many_arguments)]
-async fn attempt_upstream_no_sni(
-    cfg: &ProxySettings,
-    connector: &tokio_rustls::TlsConnector,
-    addr: SocketAddr,
-    verify_host: &str,
-    target_host: &str,
-    port: u16,
-    req: &http1::HttpRequest,
-    host: &str,
-    head_timeout: std::time::Duration,
-    connect_timeout: std::time::Duration,
-) -> Result<UpstreamAnswer, AttemptFailure> {
-    ensure_crypto_provider();
-    let mut stream = match tokio::time::timeout(
-        connect_timeout,
-        crate::fwd::dial_upstream_tls_no_sni(
-            cfg,
-            &[addr],
-            verify_host,
-            target_host,
-            port,
-            connector,
-        ),
-    )
-    .await
-    {
-        Ok(Some(stream)) => stream,
-        Ok(None) | Err(_) => return Err(AttemptFailure::Connect),
-    };
-    let head = exchange(&mut stream, req, host, port, head_timeout).await?;
-    let prefix = probe_body(&mut stream, &head, &req.method).await?;
-    Ok((stream, head, prefix))
-}
-
-/// One hedged candidate: a TLS mode against one endpoint.
-#[derive(Clone)]
-enum HedgeMode {
-    /// No SNI (the original default when `FakeServerName` is absent).
-    NoSni(tokio_rustls::TlsConnector),
-    /// SNI with the given name.
-    Sni {
-        sni: String,
-        connector: tokio_rustls::TlsConnector,
-    },
-}
-
-#[derive(Clone)]
-struct HedgeCandidate {
-    mode: HedgeMode,
-    addr: SocketAddr,
-}
-
-const HEDGE_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
-const HEDGE_FALLBACK_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
-const HEDGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(32);
-
-fn spawn_hedge(
-    set: &mut tokio::task::JoinSet<(
-        SocketAddr,
-        String,
-        bool,
-        Result<UpstreamAnswer, AttemptFailure>,
-    )>,
-    candidate: HedgeCandidate,
-    cfg: &ProxySettings,
-    req: &Arc<http1::HttpRequest>,
-    host: &str,
-    target: &str,
-    port: u16,
-) {
-    let cfg = cfg.clone();
-    let req = req.clone();
-    let host = host.to_string();
-    let target = target.to_string();
-    set.spawn(async move {
-        let (sni, no_sni, outcome) = match candidate.mode {
-            HedgeMode::NoSni(connector) => {
-                let outcome = attempt_upstream_no_sni(
-                    &cfg,
-                    &connector,
-                    candidate.addr,
-                    &host,
-                    &target,
-                    port,
-                    &req,
-                    &host,
-                    FAST_HEAD_TIMEOUT,
-                    FAST_CONNECT_TIMEOUT,
-                )
-                .await;
-                (String::new(), true, outcome)
-            }
-            HedgeMode::Sni { sni, connector } => {
-                let outcome = attempt_upstream(
-                    &cfg,
-                    &connector,
-                    &sni,
-                    candidate.addr,
-                    port,
-                    &req,
-                    &host,
-                    FAST_HEAD_TIMEOUT,
-                    FAST_CONNECT_TIMEOUT,
-                )
-                .await;
-                (sni, false, outcome)
-            }
-        };
-        (candidate.addr, sni, no_sni, outcome)
-    });
-}
-
-/// Happy-eyeballs-style race for one request.
+/// How one upstream TLS handshake names itself.
 ///
-/// The first `initial` candidate starts immediately and the next starts every
-/// `HEDGE_DELAY`; if none has answered after `HEDGE_FALLBACK_AFTER`, every
-/// `fallback` candidate (the published GitHub edges, already both no-SNI and
-/// SNI) is started at once. The first non-gateway response wins and the rest are
-/// aborted. A healthy primary therefore causes one request; a blocked one is
-/// bypassed in ~2 s instead of waiting out every sequential timeout.
-#[allow(clippy::too_many_arguments)]
-async fn hedged_attempts(
+/// The original resolves a single `TlsSniPattern` for the whole request
+/// (`ConnectAsync` L309-L315), so a manifest entry without `FakeServerName` always
+/// dials without SNI. Lite retries *with* SNI afterwards because its no-SNI handshake
+/// still checks the certificate against the requested host, which .NET cannot do
+/// without a target name; a host whose default virtual host answers with another
+/// name (api.github.com) therefore needs the second pass.
+#[derive(Clone)]
+enum TlsMode {
+    NoSni,
+    Sni(String),
+}
+
+/// One dial candidate: a handshake mode against one endpoint.
+#[derive(Clone)]
+struct DialTarget {
+    mode: TlsMode,
+    addr: SocketAddr,
+}
+
+impl DialTarget {
+    /// How the log line names the handshake.
+    fn label(&self) -> String {
+        match &self.mode {
+            TlsMode::NoSni => "no-sni".to_string(),
+            TlsMode::Sni(sni) => format!("sni={sni}"),
+        }
+    }
+}
+
+/// The candidate sequence for a set of endpoints: every endpoint without SNI first
+/// - the original's own choice when no `FakeServerName` is configured - then every
+/// endpoint with each SNI candidate.
+fn dial_targets(addrs: &[SocketAddr], sni_list: &[String], no_sni: bool) -> Vec<DialTarget> {
+    let mut out = Vec::new();
+    if no_sni {
+        out.extend(addrs.iter().map(|addr| DialTarget {
+            mode: TlsMode::NoSni,
+            addr: *addr,
+        }));
+    }
+    for sni in sni_list {
+        for addr in addrs {
+            out.push(DialTarget {
+                mode: TlsMode::Sni(sni.clone()),
+                addr: *addr,
+            });
+        }
+    }
+    out
+}
+
+/// Complete one candidate's handshake: TCP connect plus TLS under the single
+/// `connectTimeout` (10 s) `ConnectCallback` gives every endpoint, verified end to end
+/// so an edge that only answers TCP cannot be adopted. `None` means "try the next
+/// endpoint", which is exactly what the original's `catch` does.
+async fn dial_endpoint(
     cfg: &ProxySettings,
+    connector: &tokio_rustls::TlsConnector,
+    no_sni_tls: Option<&tokio_rustls::TlsConnector>,
+    target: &DialTarget,
+    host: &str,
+    connect_host: &str,
+    port: u16,
+) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+    ensure_crypto_provider();
+    match (&target.mode, no_sni_tls) {
+        (TlsMode::NoSni, Some(conn)) => tokio::time::timeout(
+            http1::CONNECT_TIMEOUT,
+            crate::fwd::dial_upstream_tls_no_sni(
+                cfg,
+                &[target.addr],
+                host,
+                connect_host,
+                port,
+                conn,
+            ),
+        )
+        .await
+        .ok()
+        .flatten(),
+        (TlsMode::Sni(sni), _) => tokio::time::timeout(
+            http1::CONNECT_TIMEOUT,
+            crate::fwd::dial_upstream_tls(cfg, &[target.addr], sni, port, connector),
+        )
+        .await
+        .ok()
+        .flatten(),
+        // No-SNI asked for, but its verifier could not be built.
+        (TlsMode::NoSni, None) => None,
+    }
+}
+
+/// Hand the request to the first endpoint whose handshake completes, then read the
+/// response head on that connection.
+///
+/// Only a *connect* failure moves to the next endpoint (`ConnectCallback`
+/// L268-L286). Once a stream exists the request belongs to that connection: a write
+/// or head-read failure ends it. Dialling the same request to a second edge is what
+/// duplicated authenticated requests, and it replaced the origin's own answer with a
+/// re-tried request somewhere else.
+#[allow(clippy::too_many_arguments)]
+async fn run_attempts(
+    cfg: &ProxySettings,
+    connector: &tokio_rustls::TlsConnector,
+    no_sni_tls: Option<&tokio_rustls::TlsConnector>,
+    targets: &[DialTarget],
     req: &http1::HttpRequest,
     host: &str,
     connect_host: &str,
     port: u16,
-    initial: Vec<HedgeCandidate>,
-    fallback: Vec<HedgeCandidate>,
+    agent_on: bool,
     rt: &MitmRuntime,
-) -> Option<HedgeAnswer> {
-    let shared_req = Arc::new(req.clone());
-    let deadline = tokio::time::Instant::now() + HEDGE_BUDGET;
-    let mut set = tokio::task::JoinSet::new();
-    let mut next = 0usize;
-    let mut fallback_started = fallback.is_empty();
-    let mut hedge_timer = tokio::time::interval(HEDGE_DELAY);
-    hedge_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let fallback_timer = tokio::time::sleep(HEDGE_FALLBACK_AFTER);
-    tokio::pin!(fallback_timer);
-
-    while next < initial.len() || !set.is_empty() || !fallback_started {
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
-                set.abort_all();
-                return None;
-            }
-            _ = hedge_timer.tick(), if next < initial.len() => {
-                let candidate = initial[next].clone();
-                next += 1;
-                spawn_hedge(&mut set, candidate, cfg, &shared_req, host, connect_host, port);
-            }
-            _ = &mut fallback_timer, if !fallback_started => {
-                fallback_started = true;
+) -> Result<UpstreamAnswer, UpstreamFailure> {
+    for target in targets {
+        let via = if agent_on {
+            "agent".to_string()
+        } else {
+            target.addr.to_string()
+        };
+        rt.send_log(format!(
+            "[MITM] try {host}:{port} via {via} {}",
+            target.label()
+        ));
+        let Some(mut stream) =
+            dial_endpoint(cfg, connector, no_sni_tls, target, host, connect_host, port).await
+        else {
+            continue;
+        };
+        let (sni, no_sni) = match &target.mode {
+            TlsMode::NoSni => (String::new(), true),
+            TlsMode::Sni(sni) => (sni.clone(), false),
+        };
+        match exchange(&mut stream, req, host, port).await {
+            Ok(head) => return Ok((stream, head, target.addr, sni, no_sni)),
+            Err(failure) => {
                 rt.send_log(format!(
-                    "[MITM] hedge fallback: {} published candidates for {host}",
-                    fallback.len()
+                    "[MITM] {host} via {via} {} failed after the handshake: {failure:?}",
+                    target.label()
                 ));
-                for candidate in fallback.iter().cloned() {
-                    spawn_hedge(&mut set, candidate, cfg, &shared_req, host, connect_host, port);
-                }
-            }
-            joined = set.join_next(), if !set.is_empty() => {
-                if let Some(Ok((addr, sni, no_sni, Ok((stream, head, prefix))))) = joined {
-                    set.abort_all();
-                    rt.send_log(format!(
-                        "[MITM] hedge won by {addr} sni={} for {host}",
-                        if no_sni { "<none>" } else { &sni }
-                    ));
-                    return Some((stream, head, prefix, addr, sni, no_sni));
-                }
+                return Err(UpstreamFailure::NoResponse);
             }
         }
     }
-    None
+    Err(UpstreamFailure::Connect)
 }
-
 /// Forward one request to the upstream and stream the response back.
 ///
-/// For an accelerated host the fallback is request-level, not connect-level: an
-/// edge that completes TCP/TLS and then never answers is abandoned and the next
-/// endpoint (including addresses from the other DoH resolvers, fetched only
-/// after a failure) is tried with the same request. This is what makes a
-/// partially blackholed GitHub reachable; a connect-only fallback keeps the
-/// first blackholed edge forever.
+/// The endpoint fallback is connect-level, exactly like the original
+/// `ConnectCallback`: an endpoint whose TCP+TLS handshake fails is replaced by the
+/// next one, and everything after a completed handshake belongs to that single
+/// connection. A response head that never arrives therefore ends the request with
+/// a 502 instead of re-sending it to another edge, and a handshake that succeeds
+/// against a certificate Lite rejects is the only reason a second endpoint is
+/// dialled for one request.
 async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
@@ -1229,11 +973,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     };
     if let Some(previous) = pool.take(connect_host, port, reusable) {
         let mut stream = previous.stream;
-        let head_timeout = if retry_response {
-            FAST_HEAD_TIMEOUT
-        } else {
-            http1::RESPONSE_HEAD_TIMEOUT
-        };
         let peer = stream
             .get_ref()
             .0
@@ -1247,47 +986,25 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 &previous.sni
             }
         ));
-        match exchange(&mut stream, req, host, port, head_timeout).await {
+        match exchange(&mut stream, req, host, port).await {
             Ok(head) => {
-                let prefix = match probe_body(&mut stream, &head, &req.method).await {
-                    Ok(prefix) => prefix,
-                    Err(_) => {
-                        rt.send_log(format!(
-                                "[MITM] reused upstream for {host} sent headers but no body; dialling again"
-                            ));
-                        Vec::new()
-                    }
-                };
-                if !prefix.is_empty() || !response_has_body(&head, &req.method) {
-                    let outcome = Ok((
-                        stream,
-                        head,
-                        prefix,
-                        peer,
-                        previous.sni.clone(),
-                        previous.no_sni,
-                    ));
-                    return finish_response(
-                        write_half,
-                        req,
-                        host,
-                        connect_host,
-                        port,
-                        rt,
-                        pool,
-                        agent_on,
-                        outcome,
-                    )
-                    .await;
-                }
+                return finish_response(
+                    write_half,
+                    req,
+                    host,
+                    connect_host,
+                    port,
+                    rt,
+                    pool,
+                    Ok((stream, head, peer, previous.sni.clone(), previous.no_sni)),
+                )
+                .await;
             }
             Err(failure) => {
                 rt.send_log(format!(
                     "[MITM] reused upstream for {host} failed: {failure:?}; dialling again"
                 ));
-                if !retry_response
-                    && matches!(failure, AttemptFailure::Write | AttemptFailure::NoResponse)
-                {
+                if !retry_response {
                     write_forwarder_error(
                         write_half,
                         http1::ForwarderError::RequestFailure,
@@ -1302,438 +1019,103 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    // Everything up to and including the response head runs under one budget:
-    // DNS, the endpoint sequence, the alternate answers and the head reads. The
-    // body streaming below is outside it on purpose.
-    let outcome = tokio::time::timeout(UPSTREAM_BUDGET, async {
-        // Resolve and dial `connect_host`, but keep `host` for the Host header.
-        // A blocked domain resolves to poisoned IPs, while its CDN alias resolves
-        // correctly and accepts the handshake only when SNI matches the alias.
-        let mut ips = dns::resolve_a(
-            connect_host,
+    // Resolve and dial `connect_host`, but keep `host` for the Host header. A
+    // blocked domain resolves to poisoned IPs, while its CDN alias resolves
+    // correctly and accepts the handshake only when SNI matches the alias.
+    //
+    // There is no overall budget around this phase, because the original has none:
+    // the wait is `CONNECT_TIMEOUT` per handshake plus `RESPONSE_HEAD_TIMEOUT` for
+    // the head, and only as many handshakes as there are endpoints.
+    let mut ips = dns::resolve_a(
+        connect_host,
+        &cfg.proxy_master_dns,
+        cfg.use_doh,
+        &cfg.custom_doh_address,
+    )
+    .await;
+    // Last resort: DNS-over-TCP (TCP:53 is not matched by the UDP interceptor).
+    if ips.is_empty() {
+        for srv in dns::tcp_dns_servers(&cfg.proxy_master_dns) {
+            ips = dns::resolve_tcp(connect_host, srv).await;
+            if !ips.is_empty() {
+                rt.send_log(format!("[MITM] TCP DNS {srv} -> {connect_host}: {ips:?}"));
+                break;
+            }
+        }
+    }
+    // Manifest-configured addresses of the requested host (original
+    // `IPAddress`), offered ahead of the alias answers exactly like
+    // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
+    let preferred: Vec<IpAddr> = entry
+        .as_ref()
+        .map(|found| found.ips.clone())
+        .unwrap_or_default();
+    let mut addrs = http1::candidate_endpoints(&preferred, port, &ips);
+    if agent_on {
+        // The agent chooses the actual endpoint; one attempt per mode is all that
+        // is meaningful.
+        addrs = vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)];
+    }
+    let mut tried_ips: Vec<IpAddr> = ips.clone();
+    for addr in &addrs {
+        if !tried_ips.contains(&addr.ip()) {
+            tried_ips.push(addr.ip());
+        }
+    }
+    let outcome = run_attempts(
+        &cfg,
+        &connector,
+        no_sni_tls.as_ref(),
+        &dial_targets(&addrs, &sni_list, no_sni_tls.is_some()),
+        req,
+        host,
+        connect_host,
+        port,
+        agent_on,
+        rt,
+    )
+    .await;
+    if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on && connect_host != host {
+        // `GetIPEndPointsAsync` yields `resolve(dnsEndPoint)` only after
+        // `resolve(ForwardDestination)` is exhausted, and it is a lazy sequence: the
+        // request host is looked up only once every alias endpoint has failed.
+        let host_ips = dns::resolve_a(
+            host,
             &cfg.proxy_master_dns,
             cfg.use_doh,
             &cfg.custom_doh_address,
         )
         .await;
-        // Last resort: DNS-over-TCP (TCP:53 is not matched by the UDP interceptor).
-        if ips.is_empty() {
-            for srv in dns::tcp_dns_servers(&cfg.proxy_master_dns) {
-                ips = dns::resolve_tcp(connect_host, srv).await;
-                if !ips.is_empty() {
-                    rt.send_log(format!("[MITM] TCP DNS {srv} -> {connect_host}: {ips:?}"));
-                    break;
-                }
+        let mut fresh: Vec<SocketAddr> = Vec::new();
+        for ip in host_ips {
+            if !tried_ips.contains(&ip) {
+                tried_ips.push(ip);
+                fresh.push(SocketAddr::new(ip, port));
             }
-        }
-        // Manifest-configured addresses of the requested host (original
-        // `IPAddress`), offered ahead of the alias answers exactly like
-        // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
-        let preferred: Vec<IpAddr> = entry
-            .as_ref()
-            .map(|found| found.ips.clone())
-            .unwrap_or_default();
-        let mut addrs = http1::candidate_endpoints(&preferred, port, &ips);
-        if accelerated {
-            // The edge that answered last time goes first, even if DNS has since
-            // rotated to a different (possibly blackholed) address.
-            if let Some(good) = last_good_for(host) {
-                addrs.retain(|addr| addr.ip() != good);
-                addrs.insert(0, SocketAddr::new(good, port));
-            }
-        }
-        if agent_on {
-            // The agent chooses the actual endpoint; one attempt per SNI is all
-            // that is meaningful.
-            addrs = vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)];
-        }
-        // An authenticated request must not be sent twice to different edges:
-        // duplicate requests can rotate session cookies and cause an
-        // intermittent logged-out page. Such requests skip the hedged race and
-        // instead try the published edges sequentially below.
-        let stateful = req
-            .headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-            .any(|(_, cookie)| {
-                let cookie = cookie.to_ascii_lowercase();
-                cookie.contains("logged_in=yes") || cookie.contains("user_session=")
-            });
-        if stateful && accelerated && !agent_on {
-            for ip in github_fallback_ips(host) {
-                if !addrs.iter().any(|addr| addr.ip() == ip) {
-                    addrs.push(SocketAddr::new(ip, port));
-                }
-            }
-        }
-        let mut tried_ips: Vec<IpAddr> = ips.clone();
-        for addr in &addrs {
-            if !tried_ips.contains(&addr.ip()) {
-                tried_ips.push(addr.ip());
-            }
-        }
-        // Idempotent accelerated requests go straight to the hedged race below;
-        // the sequential no-SNI/SNI stages are only for POST-like or
-        // authenticated requests.
-        let hedge_path = accelerated && !agent_on && !stateful && race_safe(&req.method, &req.path);
-        if !hedge_path {
-            if let Some(no_sni) = &no_sni_tls {
-                // Try the original's no-SNI mode first: for GitHub this is the
-                // normal certificate (CN=github.com) and it is not subject to
-                // SNI-based filtering. Certificate failures (for example
-                // api.github.com, whose default vhost is github.com) fall through
-                // to the SNI attempts rather than failing the request.
-                for addr in &addrs {
-                    let head_timeout = if retry_response {
-                        FAST_HEAD_TIMEOUT
-                    } else {
-                        http1::RESPONSE_HEAD_TIMEOUT
-                    };
-                    rt.send_log(format!(
-                        "[MITM] try {host}:{port} via {} no-sni",
-                        if agent_on {
-                            "agent".to_string()
-                        } else {
-                            addr.to_string()
-                        }
-                    ));
-                    let connect_timeout = if retry_response {
-                        FAST_CONNECT_TIMEOUT
-                    } else {
-                        http1::CONNECT_TIMEOUT
-                    };
-                    match attempt_upstream_no_sni(
-                        &cfg,
-                        no_sni,
-                        *addr,
-                        host,
-                        connect_host,
-                        port,
-                        req,
-                        host,
-                        head_timeout,
-                        connect_timeout,
-                    )
-                    .await
-                    {
-                        Ok((stream, head, prefix)) => {
-                            return Ok((stream, head, prefix, *addr, String::new(), true));
-                        }
-                        Err(failure) => {
-                            rt.send_log(format!(
-                                "[MITM] try {host} via {addr} no-sni failed: {failure:?}"
-                            ));
-                            let response_phase = matches!(
-                                failure,
-                                AttemptFailure::Write | AttemptFailure::NoResponse
-                            );
-                            if response_phase && !retry_response {
-                                return Err(UpstreamFailure::NoResponse);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if hedge_path {
-            // Idempotent accelerated request: hedge the known endpoints and
-            // publish-edge fallback instead of waiting out each sequential
-            // timeout. This is the path real page loads take.
-            let mut initial: Vec<HedgeCandidate> = Vec::new();
-            for addr in &addrs {
-                if let Some(conn) = no_sni_tls.as_ref() {
-                    initial.push(HedgeCandidate {
-                        mode: HedgeMode::NoSni(conn.clone()),
-                        addr: *addr,
-                    });
-                }
-                for sni in &sni_list {
-                    initial.push(HedgeCandidate {
-                        mode: HedgeMode::Sni {
-                            sni: sni.clone(),
-                            connector: connector.clone(),
-                        },
-                        addr: *addr,
-                    });
-                }
-            }
-            let mut fallback: Vec<HedgeCandidate> = Vec::new();
-            for ip in github_fallback_ips(host) {
-                if tried_ips.contains(&ip) {
-                    continue;
-                }
-                let addr = SocketAddr::new(ip, port);
-                if let Some(conn) = no_sni_tls.as_ref() {
-                    fallback.push(HedgeCandidate {
-                        mode: HedgeMode::NoSni(conn.clone()),
-                        addr,
-                    });
-                }
-                for sni in &sni_list {
-                    fallback.push(HedgeCandidate {
-                        mode: HedgeMode::Sni {
-                            sni: sni.clone(),
-                            connector: connector.clone(),
-                        },
-                        addr,
-                    });
-                }
-            }
-            if let Some(answer) =
-                hedged_attempts(&cfg, req, host, connect_host, port, initial, fallback, rt).await
-            {
-                return Ok(answer);
-            }
-            return Err(UpstreamFailure::Connect);
-        }
-        let mut attempts: Vec<(String, SocketAddr)> = Vec::new();
-        for sni in &sni_list {
-            for addr in &addrs {
-                attempts.push((sni.clone(), *addr));
-            }
-        }
-        let mut host_fallback_done = agent_on || connect_host == host;
-        let mut fallback_race_done =
-            agent_on || !accelerated || stateful || !race_safe(&req.method, &req.path);
-        let mut alias_alts_done = agent_on || !accelerated;
-        let mut host_alts_done = agent_on || !accelerated || connect_host == host;
-        let mut index = 0usize;
-
-        loop {
-            if index < attempts.len() {
-                let (sni, addr) = attempts[index].clone();
-                index += 1;
-                let no_more_fallbacks =
-                    host_fallback_done && fallback_race_done && alias_alts_done && host_alts_done;
-                let is_last = index == attempts.len() && no_more_fallbacks;
-                let head_timeout = if !retry_response || is_last {
-                    http1::RESPONSE_HEAD_TIMEOUT
-                } else {
-                    FAST_HEAD_TIMEOUT
-                };
-                let connect_timeout = if retry_response && !is_last {
-                    FAST_CONNECT_TIMEOUT
-                } else {
-                    http1::CONNECT_TIMEOUT
-                };
-                rt.send_log(format!(
-                    "[MITM] try {host}:{port} via {} sni={sni}",
-                    if agent_on {
-                        "agent".to_string()
-                    } else {
-                        addr.to_string()
-                    }
-                ));
-                match attempt_upstream(
-                    &cfg,
-                    &connector,
-                    &sni,
-                    addr,
-                    port,
-                    req,
-                    host,
-                    head_timeout,
-                    connect_timeout,
-                )
-                .await
-                {
-                    Ok(answer) => {
-                        // Remembered only after the body completes, not here:
-                        // an edge that sends headers/first bytes and then stalls
-                        // must not become the preferred edge for the next request.
-                        return Ok((answer.0, answer.1, answer.2, addr, sni, false));
-                    }
-                    Err(failure) => {
-                        rt.send_log(format!(
-                            "[MITM] try {host} via {addr} sni={sni} failed: {failure:?}"
-                        ));
-                        let response_phase =
-                            matches!(failure, AttemptFailure::Write | AttemptFailure::NoResponse);
-                        if response_phase && !retry_response {
-                            return Err(UpstreamFailure::NoResponse);
-                        }
-                    }
-                }
-                continue;
-            }
-            if !host_fallback_done {
-                // Fall back to the original host's own endpoints, mirroring
-                // `GetIPEndPointsAsync`, which yields `resolve(dnsEndPoint)` only
-                // after `resolve(ForwardDestination)` is exhausted.
-                host_fallback_done = true;
-                let host_ips = dns::resolve_a(
-                    host,
-                    &cfg.proxy_master_dns,
-                    cfg.use_doh,
-                    &cfg.custom_doh_address,
-                )
-                .await;
-                let mut added = 0;
-                for ip in host_ips {
-                    if !tried_ips.contains(&ip) {
-                        tried_ips.push(ip);
-                        attempts.push((sni_primary.clone(), SocketAddr::new(ip, port)));
-                        added += 1;
-                    }
-                }
-                rt.send_log(format!(
-                    "[MITM] alias {connect_host} failed, retrying {host} ({added} new endpoints)"
-                ));
-                if added > 0 {
-                    continue;
-                }
-            }
-            if !fallback_race_done {
-                // Every sequential endpoint failed. GitHub's DNS answer is a
-                // single edge that a censored network often blackholes; race the
-                // other published edges at once and take the first that answers.
-                fallback_race_done = true;
-                let mut fallback: Vec<SocketAddr> = Vec::new();
-                for ip in github_fallback_ips(host) {
-                    if !tried_ips.contains(&ip) {
-                        tried_ips.push(ip);
-                        fallback.push(SocketAddr::new(ip, port));
-                    }
-                }
-                if !fallback.is_empty() {
-                    let per_edge = sni_list.len() + usize::from(no_sni_tls.is_some());
-                    rt.send_log(format!(
-                        "[MITM] racing {} published GitHub edges for {host}",
-                        fallback.len() * per_edge
-                    ));
-                    let shared_req = Arc::new(req.clone());
-                    let mut set = tokio::task::JoinSet::new();
-                    for addr in fallback {
-                        if let Some(no_sni) = no_sni_tls.clone() {
-                            let cfg = cfg.clone();
-                            let req = shared_req.clone();
-                            let host = host.to_string();
-                            let target = connect_host.to_string();
-                            set.spawn(async move {
-                                let outcome = attempt_upstream_no_sni(
-                                    &cfg,
-                                    &no_sni,
-                                    addr,
-                                    &host,
-                                    &target,
-                                    port,
-                                    &req,
-                                    &host,
-                                    FALLBACK_RACE_TIMEOUT,
-                                    FAST_CONNECT_TIMEOUT,
-                                )
-                                .await;
-                                (addr, String::new(), true, outcome)
-                            });
-                        }
-                        for sni in &sni_list {
-                            let cfg = cfg.clone();
-                            let connector = connector.clone();
-                            let req = shared_req.clone();
-                            let host = host.to_string();
-                            let sni = sni.clone();
-                            set.spawn(async move {
-                                let outcome = attempt_upstream(
-                                    &cfg,
-                                    &connector,
-                                    &sni,
-                                    addr,
-                                    port,
-                                    &req,
-                                    &host,
-                                    FALLBACK_RACE_TIMEOUT,
-                                    FAST_CONNECT_TIMEOUT,
-                                )
-                                .await;
-                                (addr, sni, false, outcome)
-                            });
-                        }
-                    }
-                    while let Some(joined) = set.join_next().await {
-                        if let Ok((addr, sni, no_sni, Ok(answer))) = joined {
-                            set.abort_all();
-                            rt.send_log(format!(
-                                "[MITM] fallback edge {addr} answered {host}{}",
-                                if no_sni { " (no-sni)" } else { "" }
-                            ));
-                            return Ok((answer.0, answer.1, answer.2, addr, sni, no_sni));
-                        }
-                    }
-                    set.abort_all();
-                }
-            }
-            if !alias_alts_done {
-                // The configured DoH resolver gave one edge; ask the other
-                // resolvers for different ones only after a real failure.
-                alias_alts_done = true;
-                let alts = dns::resolve_alternatives(
-                    connect_host,
-                    &cfg.proxy_master_dns,
-                    cfg.use_doh,
-                    &cfg.custom_doh_address,
-                    &tried_ips,
-                )
-                .await;
-                let mut added = 0;
-                for ip in alts {
-                    tried_ips.push(ip);
-                    for sni in &sni_list {
-                        attempts.push((sni.clone(), SocketAddr::new(ip, port)));
-                        added += 1;
-                    }
-                }
-                if added > 0 {
-                    continue;
-                }
-            }
-            if !host_alts_done {
-                host_alts_done = true;
-                let alts = dns::resolve_alternatives(
-                    host,
-                    &cfg.proxy_master_dns,
-                    cfg.use_doh,
-                    &cfg.custom_doh_address,
-                    &tried_ips,
-                )
-                .await;
-                for ip in alts {
-                    tried_ips.push(ip);
-                    attempts.push((sni_primary.clone(), SocketAddr::new(ip, port)));
-                }
-                if index < attempts.len() {
-                    continue;
-                }
-            }
-            break;
         }
         rt.send_log(format!(
-            "[MITM] connect upstream {host} failed: no endpoint answered"
+            "[MITM] alias {connect_host} failed, retrying {host} ({} new endpoints)",
+            fresh.len()
         ));
-        Err(UpstreamFailure::Connect)
-    })
-    .await;
-
-    let outcome = match outcome {
-        Ok(inner) => inner,
-        Err(_) => {
-            rt.send_log(format!(
-                "[MITM] upstream for {host} exceeded {UPSTREAM_BUDGET:?}, giving up"
-            ));
-            Err(UpstreamFailure::Connect)
+        if !fresh.is_empty() {
+            let outcome = run_attempts(
+                &cfg,
+                &connector,
+                no_sni_tls.as_ref(),
+                &dial_targets(&fresh, &sni_list, no_sni_tls.is_some()),
+                req,
+                host,
+                connect_host,
+                port,
+                agent_on,
+                rt,
+            )
+            .await;
+            return finish_response(write_half, req, host, connect_host, port, rt, pool, outcome)
+                .await;
         }
-    };
-    finish_response(
-        write_half,
-        req,
-        host,
-        connect_host,
-        port,
-        rt,
-        pool,
-        agent_on,
-        outcome,
-    )
-    .await
+    }
+    finish_response(write_half, req, host, connect_host, port, rt, pool, outcome).await
 }
 
 /// Stream the response to the client and decide whether the upstream connection
@@ -1747,17 +1129,13 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     port: u16,
     rt: &MitmRuntime,
     pool: &UpstreamPool,
-    agent_on: bool,
-    outcome: Result<HedgeAnswer, UpstreamFailure>,
+    outcome: Result<UpstreamAnswer, UpstreamFailure>,
 ) -> bool {
-    let (mut stream, head, prefix, winner, sni, no_sni) = match outcome {
+    let (mut stream, head, _, sni, no_sni) = match outcome {
         Ok(answer) => answer,
         Err(_) => {
             // The specific cause was logged where it was detected; what matters
             // for the client is an explicit 502 instead of a hung connection.
-            if !agent_on {
-                forget_last_good(host);
-            }
             write_forwarder_error(
                 write_half,
                 http1::ForwarderError::RequestFailure,
@@ -1799,23 +1177,13 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         }
         return false;
     }
-    let mut reader = PrefixedReader {
-        prefix,
-        pos: 0,
-        inner: stream,
-    };
-    match http1::stream_response_body(&mut reader, write_half, &head, &req.method).await {
+    match http1::stream_response_body(&mut stream, write_half, &head, &req.method).await {
         Ok((keep, moved)) => {
             let now = std::time::Instant::now();
             let mut s = rt.stats.lock().unwrap();
             s.on_flow(crate::proxy::FlowType::Write, moved, now);
             s.note_domain(host, moved);
             drop(s);
-            if !agent_on && !winner.ip().is_unspecified() {
-                // The whole response arrived: this edge is healthy, so the next
-                // request for the host can start with it.
-                remember_last_good(host, winner.ip());
-            }
             if keep {
                 pool.put(PooledUpstream {
                     host: connect_host.to_string(),
@@ -1823,7 +1191,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     sni,
                     no_sni,
                     returned_at: std::time::Instant::now(),
-                    stream: reader.into_inner(),
+                    stream,
                 });
             }
             keep
@@ -2293,6 +1661,45 @@ fn sni_candidates<'a>(primary: &'a str, fallback: &'a str) -> Vec<&'a str> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    /// The dial order is the original's: the no-SNI handshake (what a manifest
+    /// entry without `FakeServerName` always uses) is tried against every
+    /// endpoint before any SNI candidate, and one SNI candidate is tried against
+    /// every endpoint before the next candidate. Nothing is raced, so a request
+    /// reaches at most one edge.
+    #[test]
+    fn dial_candidates_run_sequentially_and_no_sni_first() {
+        let addrs = vec![
+            SocketAddr::new(IpAddr::from([1, 1, 1, 1]), 443),
+            SocketAddr::new(IpAddr::from([2, 2, 2, 2]), 443),
+        ];
+        let sni = vec!["github.com".to_string(), "www.github.com".to_string()];
+        let labels: Vec<String> = dial_targets(&addrs, &sni, true)
+            .iter()
+            .map(DialTarget::label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "no-sni",
+                "no-sni",
+                "sni=github.com",
+                "sni=github.com",
+                "sni=www.github.com",
+                "sni=www.github.com",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<String>>()
+        );
+        // A host that needs SNI (no no-SNI verifier available) has no no-SNI leg.
+        let without: Vec<String> = dial_targets(&addrs, &sni, false)
+            .iter()
+            .map(DialTarget::label)
+            .collect();
+        assert_eq!(without.len(), 4);
+        assert!(without.iter().all(|label| label.starts_with("sni=")));
+    }
 
     /// `TlsIgnoreNameMismatch`, verbatim: a certificate the chain accepts but
     /// that names another host is tolerated; a chain failure is not.

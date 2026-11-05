@@ -711,13 +711,11 @@ pub fn forwarder_error(error: ForwarderError, message: &str) -> Vec<u8> {
 }
 
 /// How long an upstream may take to produce the first response bytes after the
-/// request was written. Generous on purpose - trans-Pacific RTT plus server
-/// think time has to fit - but bounded: an upstream that accepts the request
-/// and then stalls used to hold the connection open forever, which showed up
-/// on real machines as "[MITM] GET …" followed by silence while the browser
-/// had already timed out.
-pub(crate) const RESPONSE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
+/// request was written. The original never sets `ResponseHeadersTimeout` on its
+/// `SocketsHttpHandler` (`CreateSocketsHttpHandler` L54-L67), so the platform's
+/// own default of 100 s bounds it; an earlier 15 s value here abandoned a
+/// slow-but-healthy edge long before the original would have.
+pub(crate) const RESPONSE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
 /// Build the ordered upstream endpoint sequence.
 ///
 /// Mirrors the original `GetIPEndPointsAsync`: the manifest-configured addresses
