@@ -114,12 +114,6 @@ pub fn dns_servers() -> Vec<&'static str> {
 /// compromised resolver cannot pin a poisoned address for an unbounded time.
 const CACHE_TTL_CAP: Duration = Duration::from_secs(594);
 
-/// The original pins every DoH answer for 9.9 minutes regardless of its TTL.
-/// GitHub's A records carry very short TTLs, so honouring them literally made
-/// the proxy query DoH again on almost every page load. Keep a floor (still
-/// refreshing sooner than the original) while capping poisoned long TTLs.
-const CACHE_TTL_FLOOR: Duration = Duration::from_secs(300);
-
 /// Hard bound on live entries. Nothing evicts on its own (there is no
 /// background task), so a long-running proxy would otherwise grow this map
 /// until the process exits; once the bound is hit, expired entries are dropped.
@@ -171,18 +165,15 @@ fn cache_table() -> &'static Mutex<HashMap<CacheKey, CacheEntry>> {
     DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `min_ttl_secs` is the smallest TTL the response carried; `0` means the
-/// resolver did not report one (the system resolver never does), which falls
-/// back to the cap - the same effective lifetime the original gives every DoH
-/// answer.
-fn cache_ttl(min_ttl_secs: u32) -> Duration {
-    if min_ttl_secs == 0 {
-        CACHE_TTL_CAP
-    } else {
-        Duration::from_secs(u64::from(min_ttl_secs))
-            .max(CACHE_TTL_FLOOR)
-            .min(CACHE_TTL_CAP)
-    }
+/// The original pins every DoH answer for exactly 9.9 minutes
+/// (`DnsDohAnalysisService.TTL`, cache hit check at L175-L189) regardless of
+/// the response TTL - GitHub's A records carry TTLs of tens of seconds, and
+/// honouring them would re-query DoH on almost every page load. The reported
+/// TTL is kept in the signature for the plain-DNS side of the cache (which the
+/// original has no equivalent of), but it does not shorten the DoH pin below
+/// or above the original's fixed window.
+fn cache_ttl(_min_ttl_secs: u32) -> Duration {
+    CACHE_TTL_CAP
 }
 
 /// The cached answer while it is still fresh; expired entries are dropped on
@@ -994,12 +985,10 @@ mod tests {
     }
 
     #[test]
-    fn cache_ttl_applies_the_floor_and_the_original_nine_minute_cap() {
-        // GitHub's A records carry TTLs far below 5 minutes; pinning them for a
-        // short while mirrors the original's fixed 9.9-minute DoH cache without
-        // re-querying on every page load.
-        assert_eq!(cache_ttl(60), CACHE_TTL_FLOOR);
-        assert_eq!(cache_ttl(301), Duration::from_secs(301));
+    fn cache_ttl_pins_every_answer_to_the_original_9_9_minutes() {
+        // `DnsDohAnalysisService.TTL` is a fixed window; the response TTL is
+        // not consulted for the cache lifetime at all.
+        assert_eq!(cache_ttl(60), CACHE_TTL_CAP);
         assert_eq!(cache_ttl(3600), CACHE_TTL_CAP);
         assert_eq!(cache_ttl(0), CACHE_TTL_CAP);
     }
