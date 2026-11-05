@@ -230,6 +230,256 @@ impl DnsInterceptRuntime {
     }
 }
 
+/// A loopback port rewrite - the original's `TcpInterceptor`
+/// (`PacketIntercept/TcpInterceptor.cs`, registered for 22/9418/80/443 in
+/// `ServiceCollectionExtensions.AddPacketIntercept`, of which this program only
+/// serves the last two because the SSH and git listeners are commented out in
+/// `KestrelServerOptionsExtensions`).
+///
+/// Both the hosts file and the DNS interceptor tell clients that an accelerated
+/// name is `127.0.0.1`, and clients then dial the *standard* port. The original
+/// does not insist on that port: Kestrel binds the first free TCP port from it
+/// upwards (`GetAvailableTcpPort(443)`), and this hook moves the destination port
+/// of every outgoing loopback segment to the port that was actually bound and the
+/// source port of the answer back, so neither end of the connection notices. It
+/// is the difference between "443 is taken, so hosts acceleration does not work"
+/// and the original keeping working on exactly that machine.
+pub struct TcpRedirectRuntime {
+    /// The port clients dial: 443 or 80.
+    pub standard_port: u16,
+    /// The port the listener actually got.
+    pub bound_port: u16,
+    pub log_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    stop: Arc<AtomicBool>,
+}
+
+impl TcpRedirectRuntime {
+    pub fn new(
+        standard_port: u16,
+        bound_port: u16,
+        log_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Self {
+        Self {
+            standard_port,
+            bound_port,
+            log_tx,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    fn send_log(&self, msg: String) {
+        log::info!(target: "wtlite_core::proxy", "{msg}");
+        let _ = self.log_tx.send(msg);
+    }
+
+    /// `TcpInterceptor.InterceptAsync`. The two loops in this file (DNS here, TCP
+    /// below) are deliberately parallel rather than shared: the DNS hook is the
+    /// load-bearing one and its body is not touched by this feature.
+    ///
+    /// Returns as soon as the standard port was bound after all - the original's
+    /// `if (oldServerPort == newServerPort) return;`.
+    pub fn run(self: &Arc<Self>) {
+        if self.standard_port == self.bound_port {
+            return;
+        }
+        let lib = match unsafe { Library::new("WinDivert.dll") } {
+            Ok(l) => l,
+            Err(e) => {
+                self.send_log(format!(
+                    "[WinDivert] WinDivert.dll 不可用，回环端口改写放弃（{e}）"
+                ));
+                return;
+            }
+        };
+        let open: Symbol<WinDivertOpenFn> = match unsafe { lib.get(b"WinDivertOpen") } {
+            Ok(s) => s,
+            Err(e) => {
+                self.send_log(format!("[WinDivert] WinDivertOpen 符号缺失: {e}"));
+                return;
+            }
+        };
+        let recv: Symbol<WinDivertRecvFn> = match unsafe { lib.get(b"WinDivertRecv") } {
+            Ok(s) => s,
+            Err(e) => {
+                self.send_log(format!("[WinDivert] WinDivertRecv 符号缺失: {e}"));
+                return;
+            }
+        };
+        let send: Symbol<WinDivertSendFn> = match unsafe { lib.get(b"WinDivertSend") } {
+            Ok(s) => s,
+            Err(e) => {
+                self.send_log(format!("[WinDivert] WinDivertSend 符号缺失: {e}"));
+                return;
+            }
+        };
+        let close: Symbol<WinDivertCloseFn> = match unsafe { lib.get(b"WinDivertClose") } {
+            Ok(s) => s,
+            Err(e) => {
+                self.send_log(format!("[WinDivert] WinDivertClose 符号缺失: {e}"));
+                return;
+            }
+        };
+        let calc_checksums: Symbol<WinDivertCalcChecksumsFn> =
+            match unsafe { lib.get(b"WinDivertHelperCalcChecksums") } {
+                Ok(s) => s,
+                Err(e) => {
+                    self.send_log(format!(
+                        "[WinDivert] WinDivertHelperCalcChecksums 符号缺失: {e}"
+                    ));
+                    return;
+                }
+            };
+
+        // The original's filter, character for character, with the two directions
+        // in one hook: the outbound segment carries the standard destination port
+        // and the answer carries the bound source port.
+        let filter_text = format!(
+            "loopback and (tcp.DstPort == {} or tcp.SrcPort == {})",
+            self.standard_port, self.bound_port
+        );
+        let filter = match std::ffi::CString::new(filter_text) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let handle = unsafe { open(filter.as_ptr(), LAYER_NETWORK, 0, 0) };
+        if handle.is_null() || (handle as isize) == -1 {
+            let err = unsafe { GetLastError() };
+            self.send_log(format!(
+                "[WinDivert] WinDivertOpen 失败 GetLastError={err:#x}（回环端口改写不可用：需要管理员权限或 WinDivert 驱动）"
+            ));
+            return;
+        }
+        // The original logs one line per address family at start-up and nothing per
+        // packet - a per-packet log would drown the panel.
+        self.send_log(format!(
+            "[WinDivert] 127.0.0.1:{} <=> 127.0.0.1:{}",
+            self.standard_port, self.bound_port
+        ));
+        self.send_log(format!(
+            "[WinDivert] [::1]:{} <=> [::1]:{}",
+            self.standard_port, self.bound_port
+        ));
+
+        let mut buf = vec![0u8; 65535];
+        let mut addr = vec![0u8; 64];
+        let mut len: u32 = 0;
+        while !self.stop.load(Ordering::Relaxed) {
+            let ok = unsafe {
+                recv(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    addr.as_mut_ptr(),
+                    &mut len,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                self.send_log(format!(
+                    "[WinDivert] WinDivertRecv 失败 GetLastError={err:#x}"
+                ));
+                break;
+            }
+            if len == 0 || (len as usize) > buf.len() {
+                continue;
+            }
+            if modify_tcp_ports(
+                &mut buf,
+                len,
+                &mut addr,
+                self.standard_port,
+                self.bound_port,
+            ) {
+                // `WinDivertHelperCalcChecksums(..., ChecksumHelperParam.All)`.
+                unsafe { calc_checksums(buf.as_mut_ptr(), len, addr.as_ptr(), 0) };
+            }
+            // The hook holds the packet until it is reinjected, modified or not.
+            unsafe {
+                let mut sent: u32 = 0;
+                if send(handle, buf.as_ptr(), len, addr.as_ptr(), &mut sent) == 0 {
+                    let err = GetLastError();
+                    self.send_log(format!(
+                        "[WinDivert] WinDivertSend 失败 GetLastError={err:#x}"
+                    ));
+                }
+            }
+        }
+        unsafe { close(handle) };
+        self.send_log(format!(
+            "[WinDivert] 回环端口改写已停止（{} => {}）",
+            self.standard_port, self.bound_port
+        ));
+    }
+}
+
+/// The original's `ModifyTcpPacket`.
+///
+/// Only a segment whose **source** is the loopback address is touched
+/// (`SrcAddr.Equals(IPAddress.Loopback) == false -> return`), which is what keeps
+/// the hook from rewriting traffic that merely passes through this machine. The
+/// filter guarantees one of the two ports matches, so the port that is not the
+/// destination is answered as the source - the same unconditional `else` the
+/// original writes.
+fn modify_tcp_ports(packet: &mut [u8], len: u32, addr: &mut [u8], old: u16, new: u16) -> bool {
+    let n = len as usize;
+    if n < 4 || old == new {
+        return false;
+    }
+    let version = packet[0] >> 4;
+    let tcp = match version {
+        4 => {
+            let ihl = ((packet[0] & 0x0f) as usize) * 4;
+            // 6 == TCP; the source address is at 12..16. Only the four port bytes
+            // of the TCP header are read, so that is all that must be present.
+            if ihl < 20 || n < ihl + 4 || packet[9] != 6 {
+                return false;
+            }
+            if packet[12..16] != [127, 0, 0, 1] {
+                return false;
+            }
+            ihl
+        }
+        6 => {
+            // Extension headers are not walked, exactly as in the DNS hook: loopback
+            // segments on Windows never carry any.
+            if n < 44 || packet[6] != 6 {
+                return false;
+            }
+            let src = &packet[8..24];
+            if src[..15].iter().any(|&b| b != 0) || src[15] != 1 {
+                return false;
+            }
+            40
+        }
+        _ => return false,
+    };
+    let dst = u16::from_be_bytes([packet[tcp + 2], packet[tcp + 3]]);
+    if dst == old {
+        packet[tcp + 2..tcp + 4].copy_from_slice(&new.to_be_bytes());
+    } else {
+        packet[tcp..tcp + 2].copy_from_slice(&old.to_be_bytes());
+    }
+    // `winDivertAddress.Impostor = true`: the packet was changed by us, so the
+    // checksum helper must rebuild them.
+    addr[ADDR_FLAGS_OFF] |= FLAG_IMPOSTOR;
+    true
+}
+
+/// Test-only entry point so the rewrite can be checked without a driver.
+pub fn windivert_modify_tcp_ports(
+    packet: &mut [u8],
+    len: u32,
+    addr: &mut [u8],
+    old: u16,
+    new: u16,
+) -> bool {
+    modify_tcp_ports(packet, len, addr, old, new)
+}
+
 /// Rewrite a DNS query packet in place so it becomes a response pointing at the
 /// loopback address. Returns the intercepted domain when rewritten.
 /// Test-only entry point so the rewrite logic can be checked without a driver.
@@ -632,5 +882,145 @@ mod tests {
         );
         assert_eq!(packet, before);
         assert_eq!(len, before_len);
+    }
+    /// A loopback TCP segment with `src`/`dst` ports, IPv4 or IPv6.
+    fn tcp_segment(v6: bool, src_port: u16, dst_port: u16, src_addr: [u8; 16]) -> Vec<u8> {
+        let mut packet = vec![0u8; 128];
+        let tcp = if v6 {
+            packet[0] = 0x60;
+            packet[6] = 6; // next header: TCP
+            packet[8..24].copy_from_slice(&src_addr);
+            packet[24..40].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            40
+        } else {
+            packet[0] = 0x45;
+            packet[9] = 6; // protocol: TCP
+            packet[12..16].copy_from_slice(&src_addr[..4]);
+            packet[16..20].copy_from_slice(&[127, 0, 0, 1]);
+            20
+        };
+        packet[tcp..tcp + 2].copy_from_slice(&src_port.to_be_bytes());
+        packet[tcp + 2..tcp + 4].copy_from_slice(&dst_port.to_be_bytes());
+        packet[tcp + 12] = 0x50; // data offset: 5 words
+        packet
+    }
+
+    /// `TcpInterceptor.ModifyTcpPacket`: the outbound segment moves to the bound
+    /// port, the answer comes back with the standard port as its source, and
+    /// nothing else is touched.
+    #[test]
+    fn a_loopback_segment_moves_to_the_bound_port_and_back() {
+        let loopback4 = [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let loopback6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+        let mut packet = tcp_segment(false, 51234, 443, loopback4);
+        let mut addr = vec![0u8; 64];
+        assert!(windivert_modify_tcp_ports(
+            &mut packet,
+            60,
+            &mut addr,
+            443,
+            444
+        ));
+        assert_eq!(&packet[22..24], &444u16.to_be_bytes(), "dst port moved");
+        assert_eq!(&packet[20..22], &51234u16.to_be_bytes());
+        assert_eq!(addr[9] & FLAG_IMPOSTOR, FLAG_IMPOSTOR);
+
+        // The reply: the listener answers from the port it holds, and the client
+        // must see the standard port as the source.
+        let mut reply = tcp_segment(false, 444, 51234, loopback4);
+        let mut addr = vec![0u8; 64];
+        assert!(windivert_modify_tcp_ports(
+            &mut reply, 60, &mut addr, 443, 444
+        ));
+        assert_eq!(&reply[20..22], &443u16.to_be_bytes(), "src port restored");
+
+        // IPv6 loopback (:1 address, 40-byte header).
+        let mut six = tcp_segment(true, 51234, 443, loopback6);
+        let mut addr = vec![0u8; 64];
+        assert!(windivert_modify_tcp_ports(
+            &mut six, 60, &mut addr, 443, 444
+        ));
+        assert_eq!(&six[42..44], &444u16.to_be_bytes());
+
+        // A v6 source that is not ::1 is somebody else's traffic.
+        let mut foreign6 = tcp_segment(
+            true,
+            51234,
+            443,
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
+        let mut addr = vec![0u8; 64];
+        let before = foreign6.clone();
+        assert!(!windivert_modify_tcp_ports(
+            &mut foreign6,
+            60,
+            &mut addr,
+            443,
+            444
+        ));
+        assert_eq!(foreign6, before);
+    }
+
+    /// Segments the hook must leave alone: another source address, another
+    /// protocol, and the case where the standard port was bound after all.
+    #[test]
+    fn only_loopback_tcp_on_the_watched_ports_is_rewritten() {
+        let lan = [192, 168, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut packet = tcp_segment(false, 51234, 443, lan);
+        let mut addr = vec![0u8; 64];
+        let before = packet.clone();
+        assert!(!windivert_modify_tcp_ports(
+            &mut packet,
+            60,
+            &mut addr,
+            443,
+            444
+        ));
+        assert_eq!(packet, before, "a non-loopback source is not ours to move");
+
+        let mut udp = tcp_segment(
+            false,
+            51234,
+            443,
+            [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        udp[9] = 17; // UDP
+        let mut addr = vec![0u8; 64];
+        assert!(!windivert_modify_tcp_ports(
+            &mut udp, 60, &mut addr, 443, 444
+        ));
+
+        // old == new: `InterceptAsync` returns before this point, and a rewrite
+        // here would be a no-op anyway.
+        let mut same = tcp_segment(
+            false,
+            51234,
+            443,
+            [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let mut addr = vec![0u8; 64];
+        assert!(!windivert_modify_tcp_ports(
+            &mut same, 60, &mut addr, 443, 443
+        ));
+
+        // A segment whose captured length stops before the two port bytes is
+        // refused rather than reading past the end - and the same capture with its
+        // ports intact is rewritten.
+        let mut short = tcp_segment(
+            false,
+            51234,
+            443,
+            [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        short.truncate(30);
+        let mut addr = vec![0u8; 64];
+        assert!(!windivert_modify_tcp_ports(
+            &mut short, 22, &mut addr, 443, 444
+        ));
+        assert!(windivert_modify_tcp_ports(
+            &mut short, 30, &mut addr, 443, 444
+        ));
+        assert_eq!(&short[22..24], &444u16.to_be_bytes());
     }
 }

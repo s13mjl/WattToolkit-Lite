@@ -383,6 +383,9 @@ struct Inner {
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     tasks: Vec<JoinHandle<()>>,
     windivert_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// One stop flag per running loopback port rewrite (`TcpInterceptHostedService`
+    /// runs one interceptor per port pair, and they stop with the proxy).
+    tcp_redirect_stop: Vec<Arc<std::sync::atomic::AtomicBool>>,
     log_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub stats: Arc<Mutex<FlowStats>>,
     pub config: Arc<RwLock<ProxySettings>>,
@@ -395,7 +398,52 @@ struct Inner {
     pub started_at: Option<SystemTime>,
 }
 
+/// `IReverseProxyConfig.GetAvailableTcpPort`: the original takes the first TCP
+/// port from `min` upwards that its listener snapshot does not know about, so a
+/// busy 443 never stops the service - `TcpInterceptor` then redirects the loopback
+/// traffic that still dials the standard port. Asking the OS by binding is the same
+/// question with a stricter answer (it also sees ports held by sockets that are not
+/// listening), and there is no listener table here to read.
+/// The upper bound matches the original's `port < IPEndPoint.MaxPort`.
+async fn bind_available(ip: IpAddr, min: u16) -> Result<(tokio::net::TcpListener, u16), String> {
+    let mut last: Option<std::io::Error> = None;
+    for port in min..u16::MAX {
+        match tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await {
+            Ok(listener) => return Ok((listener, port)),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(match last {
+        Some(e) => format!("{min}..{} 全部无法绑定: {e}", u16::MAX - 1),
+        None => format!("端口 {min} 起无法绑定"),
+    })
+}
 impl ProxyManager {
+    /// `TcpInterceptor.InterceptAsync` for one listener whose standard port was
+    /// taken: a loopback rewrite so a client dialling `127.0.0.1:{standard_port}`
+    /// arrives at `bound_port` and gets its answers with the standard port as the
+    /// source. Returns without starting anything when the listener kept the standard
+    /// port, for the same reason the original returns at the top of that method.
+    fn start_tcp_redirect(&self, standard_port: u16, bound_port: u16) {
+        if standard_port == bound_port {
+            return;
+        }
+        let redirect = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(log_tx) = g.log_tx.clone() else {
+                return;
+            };
+            let rt = std::sync::Arc::new(crate::windivert::TcpRedirectRuntime::new(
+                standard_port,
+                bound_port,
+                log_tx,
+            ));
+            g.tcp_redirect_stop.push(rt.stop_flag());
+            rt
+        };
+        tokio::task::spawn_blocking(move || redirect.run());
+    }
+
     pub fn new() -> Self {
         let stats = Arc::new(Mutex::new(FlowStats::default()));
         let config = Arc::new(RwLock::new(ProxySettings::default()));
@@ -409,6 +457,7 @@ impl ProxyManager {
                 runtime: None,
                 tasks: Vec::new(),
                 windivert_stop: None,
+                tcp_redirect_stop: Vec::new(),
                 log_tx: None,
                 stats,
                 config,
@@ -698,18 +747,20 @@ impl ProxyManager {
                         return Err(format!("update hosts failed: {e}"));
                     }
                 }
-                // 3. Start MITM listener on 443 (bind first so failures surface).
-                let mitm_bind: SocketAddr = (hosts_bind_ip, 443u16).into();
-                let mitm_listener = match tokio::net::TcpListener::bind(mitm_bind).await {
-                    Ok(l) => l,
+                // 3. Start the MITM listener on 443 - or, exactly like the original,
+                // on the first free TCP port from there, with the loopback rewrite
+                // bringing the clients that were told `127.0.0.1:443` to it. So a
+                // machine with something already on 443 still accelerates, which is
+                // the behaviour that was missing here.
+                let (mitm_listener, mitm_port) = match bind_available(hosts_bind_ip, 443u16).await {
+                    Ok(pair) => pair,
                     Err(e) => {
                         self.stop_inner();
                         let _ = hosts::remove_by_tag();
-                        return Err(format!(
-                            "端口 443 被占用或无法绑定（可能需要管理员权限）: {e}"
-                        ));
+                        return Err(format!("443 起无可用端口（可能需要管理员权限）: {e}"));
                     }
                 };
+                self.start_tcp_redirect(443u16, mitm_port);
                 let rt = MitmRuntime {
                     cm: cert.clone(),
                     cache: Arc::new(crate::cert::LeafCache::default()),
@@ -728,9 +779,9 @@ impl ProxyManager {
                 // refused.
                 let mut redirect_task = None;
                 if settings.enable_http_proxy_to_https {
-                    match tokio::net::TcpListener::bind(SocketAddr::new(hosts_bind_ip, 80u16)).await
-                    {
-                        Ok(listener) => {
+                    match bind_available(hosts_bind_ip, 80u16).await {
+                        Ok((listener, port)) => {
+                            self.start_tcp_redirect(80u16, port);
                             let domains = domains_arc.clone();
                             redirect_task = Some(tokio::spawn(async move {
                                 run_http_redirect_on(listener, domains).await
@@ -869,16 +920,17 @@ impl ProxyManager {
                 // tunnel. It stays bound either way: an OS cache can still hold
                 // the `127.0.0.1` answer from a previous run and keep steering
                 // clients here.
-                let mitm_bind: SocketAddr = (IpAddr::from([127, 0, 0, 1]), 443u16).into();
-                let mitm_listener = match tokio::net::TcpListener::bind(mitm_bind).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        self.stop_inner();
-                        return Err(format!(
-                            "端口 443 被占用或无法绑定（可能需要管理员权限）: {e}"
-                        ));
-                    }
-                };
+                // Same rule as the hosts mode: bind the first free port from 443
+                // upwards and let the loopback rewrite cover the standard port.
+                let (mitm_listener, mitm_port) =
+                    match bind_available(IpAddr::from([127, 0, 0, 1]), 443u16).await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            self.stop_inner();
+                            return Err(format!("443 起无可用端口（可能需要管理员权限）: {e}"));
+                        }
+                    };
+                self.start_tcp_redirect(443u16, mitm_port);
                 // Forward proxy on the configured port for non-accelerated HTTP
                 // (same address rule as System / PAC: a wildcard is narrowed to
                 // loopback on Windows, so this listener - which is not
@@ -905,12 +957,16 @@ impl ProxyManager {
                 // both loopback families (the original Kestrel socket is
                 // dual-stack). Failure to bind IPv6 is logged and does not abort
                 // IPv4 acceleration.
+                // The AAAA answers point at ::1, so the same port must exist on the
+                // IPv6 loopback too (the original's Kestrel socket is dual-stack).
                 let mut listeners_443 = vec![mitm_listener];
-                match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 443u16)).await {
+                match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, mitm_port))
+                    .await
+                {
                     Ok(listener) => listeners_443.push(listener),
                     Err(e) => log::warn!(
                         target: "wtlite_core::proxy",
-                        "IPv6 443 监听绑定失败（IPv6 加速可能不可用）: {e}"
+                        "IPv6 {mitm_port} 监听绑定失败（IPv6 加速可能不可用）: {e}"
                     ),
                 }
                 let decrypt_443 =
@@ -1046,6 +1102,9 @@ impl ProxyManager {
     fn stop_inner(&self) {
         let mut g = self.inner.lock().unwrap();
         if let Some(f) = g.windivert_stop.take() {
+            f.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for f in g.tcp_redirect_stop.drain(..) {
             f.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         for t in g.tasks.drain(..) {
