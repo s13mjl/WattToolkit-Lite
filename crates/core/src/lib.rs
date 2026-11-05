@@ -12,6 +12,7 @@ pub mod dns;
 pub mod fwd;
 pub mod hosts;
 pub mod http1;
+pub mod manifest;
 pub mod mitm;
 pub mod model;
 pub mod nettest;

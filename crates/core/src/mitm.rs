@@ -93,32 +93,11 @@ pub struct MitmRuntime {
     /// resolved via the system resolver when DoH fails (they are not answered
     /// with 127.0.0.1, so no self-connect loop).
     pub domains: Arc<RwLock<std::collections::HashSet<String>>>,
-    /// Host -> alternate hostname to dial upstream (mirrors the original
-    /// `ForwardDestination`: the request keeps its original Host header while
-    /// the TCP/TLS connection targets a different, reachable name).
-    pub forward: Arc<RwLock<Vec<(String, String)>>>,
-    /// Acceleration patterns whose manifest entry sets
-    /// `ignore_ssl_cert_verification` (the original's `TlsIgnoreNameMismatch`):
-    /// a name mismatch on those hosts is tolerated, the chain is still checked.
-    pub cert_relaxed: Arc<RwLock<Vec<String>>>,
-    /// Manifest-configured upstream addresses (original
-    /// `ReverseProxyConfig.IPAddress`), in manifest order: the first pattern
-    /// matching the requested host wins (`domain_matches`, so `*.x.com` keys are
-    /// honoured). Offered ahead of the resolved answers; the TLS handshake still
-    /// decides whether an address is usable.
-    pub configured_ips: crate::fwd::ConfiguredIps,
-    /// Manifest-configured substitute upstream names (original
-    /// `ReverseProxyConfig.FakeServerName`), in manifest order: the name presented
-    /// to the upstream as the TLS SNI for the first pattern matching the requested
-    /// host. Absent means the requested host itself is presented (see
-    /// `sni_candidates`).
-    pub fake_names: crate::fwd::FakeNames,
-    /// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`).
-    pub fake_user_agents: crate::fwd::FakeUserAgents,
-    /// Pattern -> `ProxyType::Redirect` destination (original
-    /// `IDomainConfig.Destination`). Only the https destinations (port 443) are
-    /// rewritten here; see `forward_one`.
-    pub redirects: crate::fwd::Redirects,
+    /// The manifest as the original's domain-config tree. The single source of
+    /// every per-request upstream choice: the configured addresses, the connect
+    /// alias, the substitute SNI name, the User-Agent, the Redirect destination and
+    /// the certificate relaxation all come from the one entry that wins.
+    pub manifest: Arc<RwLock<Vec<crate::manifest::Node>>>,
 }
 
 /// Build the rustls server config.
@@ -236,13 +215,13 @@ async fn handle_conn(
         // (the original `ForwardDestination` + `TlsSni` pair).
         let connect_host = {
             let cfg = rt.config.read().unwrap();
-            let table = rt.forward.read().unwrap();
-            crate::fwd::manifest_forward_for(
+            let table = rt.manifest.read().unwrap();
+            crate::fwd::select_manifest(
                 &cfg,
                 &table,
                 &crate::fwd::url_subject(&host, port, &req.path),
             )
-            .map(str::to_string)
+            .and_then(|found| found.alias)
             .unwrap_or_else(|| host.clone())
         };
         rt.send_log(format!("[MITM] {} {host} -> {connect_host}", req.method));
@@ -407,13 +386,13 @@ async fn handle_h2_request(
     };
     let connect_host = {
         let cfg = rt.config.read().unwrap();
-        let table = rt.forward.read().unwrap();
-        crate::fwd::manifest_forward_for(
+        let table = rt.manifest.read().unwrap();
+        crate::fwd::select_manifest(
             &cfg,
             &table,
             &crate::fwd::url_subject(&host, port, &req.path),
         )
-        .map(str::to_string)
+        .and_then(|found| found.alias)
         .unwrap_or_else(|| host.clone())
     };
     rt.send_log(format!("[MITM:h2] {} {host} -> {connect_host}", req.method));
@@ -1141,21 +1120,20 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // (`HttpReverseProxyMiddleware` L77) - so a path-scoped entry only applies to
     // the requests under it.
     let subject = crate::fwd::url_subject(host, port, &req.path);
-    // `UserAgent` comes from the matched domain config
-    // (`HttpReverseProxyMiddleware` L134-L137). The same
-    // `OnlyEnableProxyScript` gate that hides the rest of the manifest hides
-    // it too, and the request is only cloned for projects that actually carry
-    // a `FakeUserAgent`.
-    let req_with_agent: Option<http1::HttpRequest> = if cfg.only_enable_proxy_script {
-        None
-    } else {
-        let table = rt.fake_user_agents.read().unwrap();
-        crate::fwd::fake_name_for(&table, &subject).map(|template| {
+    // The one entry the original would forward with: its `UserAgent`
+    // (`HttpReverseProxyMiddleware` L134-L137), `TlsIgnoreNameMismatch`,
+    // `TlsSniPattern`, `Destination` and `IPAddress` are all read from here, under
+    // the single `OnlyEnableProxyScript` gate that hides the whole manifest - and
+    // the request is only cloned for entries that actually carry a `FakeUserAgent`.
+    let entry = crate::fwd::select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject);
+    let req_with_agent: Option<http1::HttpRequest> = entry
+        .as_ref()
+        .and_then(|found| found.user_agent.as_deref())
+        .map(|template| {
             let mut owned = req.clone();
             crate::fwd::apply_fake_user_agent(&mut owned, template);
             owned
-        })
-    };
+        });
     let req = req_with_agent.as_ref().unwrap_or(req);
     let accelerated = crate::fwd::is_accelerated(host, &rt.domains.read().unwrap());
     let retry_response = accelerated && retryable_response(&req.method, &req.path);
@@ -1170,13 +1148,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // With the second-level agent on, the original turns certificate validation
     // off entirely (`=> true`, L111); a manifest entry asking for
     // `TlsIgnoreNameMismatch` tolerates only the name mismatch (L320-L334).
-    let cert_relaxed = crate::fwd::is_cert_relaxed(&subject, &rt.cert_relaxed.read().unwrap());
+    let cert_relaxed = entry.as_ref().is_some_and(|found| found.ignore_cert);
     let connector = upstream_connector(agent_on, cert_relaxed);
     // Computed before the budget so a pooled connection can be matched and used
     // without re-running DNS or the endpoint sequence.
-    let fake_template =
-        crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), &subject)
-            .map(str::to_string);
+    let fake_template = entry
+        .as_ref()
+        .and_then(|found| found.fake_server_name.clone());
     // `ProxyType::Redirect` (original `IDomainConfig.Destination`, consumed by
     // `GetDestinationPrefix` L232-L243): the middleware rewrites the whole request
     // URI, so the Host header, the dial target and the certificate name check all
@@ -1188,13 +1166,11 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // `Scheme = Port == 443 ? https : http` - is not rewritten here: the original
     // would forward it in the clear, and every upstream connection on this path is
     // TLS. Those patterns are announced at startup.
-    let redirect_dest: Option<(String, u16)> = if cfg.only_enable_proxy_script {
-        None
-    } else {
-        let table = rt.redirects.read().unwrap();
-        crate::fwd::redirect_for(&table, &subject)
-            .and_then(|(_, dest, port, https)| (*https).then(|| (dest.clone(), *port)))
-    };
+    let redirect_dest: Option<(String, u16)> = entry
+        .as_ref()
+        .and_then(|found| found.destination.clone())
+        .filter(|(_, _, https)| *https)
+        .map(|(dest, port, _)| (dest, port));
     let (host, connect_host, port) = match &redirect_dest {
         Some((dest, dest_port)) => (dest.as_str(), dest.as_str(), *dest_port),
         None => (host, connect_host, port),
@@ -1349,7 +1325,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // `IPAddress`), offered ahead of the alias answers exactly like
         // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
         let preferred: Vec<IpAddr> =
-            crate::fwd::manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &subject).to_vec();
+            entry
+                .as_ref()
+                .map(|found| found.ips.clone())
+                .unwrap_or_default();
         let mut addrs = http1::candidate_endpoints(&preferred, port, &ips);
         if accelerated {
             // The edge that answered last time goes first, even if DNS has since
@@ -2499,23 +2478,39 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             domains: Arc::new(RwLock::new(std::collections::HashSet::new())),
-            forward: Arc::new(RwLock::new(
-                forward
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-            )),
-            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
-            redirects: Arc::new(RwLock::new(Vec::new())),
-            configured_ips: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
-            fake_names: Arc::new(RwLock::new(
-                fake_names
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-            )),
+            // One entry per pattern, carrying the connect alias and/or the substitute
+            // name the test asked for, built through the production `build` path.
+            manifest: Arc::new(RwLock::new(crate::manifest::test_tree(test_projects(
+                forward, fake_names,
+            )))),
         }
+    }
+
+    /// Projects for `runtime()`: a pattern that appears in both lists is one project
+    /// carrying both fields, exactly like a manifest entry.
+    fn test_projects(
+        forward: &[(&str, &str)],
+        fake_names: &[(&str, &str)],
+    ) -> Vec<crate::model::AccelerateProject> {
+        let mut out: Vec<crate::model::AccelerateProject> = Vec::new();
+        for (pattern, value, alias) in forward
+            .iter()
+            .map(|(p, v)| (*p, *v, true))
+            .chain(fake_names.iter().map(|(p, v)| (*p, *v, false)))
+        {
+            match out.iter_mut().find(|p| p.match_domain_names == pattern) {
+                Some(existing) if alias => existing.forward_domain_names = Some(value.to_string()),
+                Some(existing) => existing.fake_server_name = Some(value.to_string()),
+                None => out.push(crate::model::AccelerateProject {
+                    three_state_enable: Some(true),
+                    match_domain_names: pattern.to_string(),
+                    forward_domain_names: alias.then(|| value.to_string()),
+                    fake_server_name: (!alias).then(|| value.to_string()),
+                    ..Default::default()
+                }),
+            }
+        }
+        out
     }
 
     /// A loopback DoH endpoint answering every query with `127.0.0.1` (the `name`

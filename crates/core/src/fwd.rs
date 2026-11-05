@@ -12,33 +12,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Manifest-configured upstream addresses (original
-/// `ReverseProxyConfig.IPAddress`): host pattern -> addresses, in manifest order.
-pub type ConfiguredIps = Arc<RwLock<Vec<(String, Vec<IpAddr>)>>>;
-
-/// Manifest-configured substitute upstream names (original
-/// `ReverseProxyConfig.FakeServerName`): host pattern -> name, in manifest order
-/// (the first pattern matching the host wins, exactly like `ConfiguredIps`).
-///
-/// When one is configured it is the name presented to the upstream as the TLS SNI
-/// instead of the requested host - the explicit form of the substitution that the
-/// `ForwardDestination` alias only implies.
-pub type FakeNames = Arc<RwLock<Vec<(String, String)>>>;
-
-/// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`,
-/// `HttpReverseProxyMiddleware` L134-L137). Same first-pattern-wins list as
-/// `FakeNames`.
-pub type FakeUserAgents = Arc<RwLock<Vec<(String, String)>>>;
-
-/// A `ProxyType::Redirect` destination: pattern -> (host, port, https).
-///
-/// Mirrors `AccelerateProjectDTO`'s `IDomainConfig.Destination`:
-/// `UriBuilder { Scheme = Port == 443 ? https : http, Host = ForwardDomainNames,
-/// Port }` - only port 443 yields an https destination; every other port is
-/// plaintext. The tuple carries that bit so the forward path can pick TLS or a
-/// plain dial accordingly.
-pub type Redirects = Arc<RwLock<Vec<(String, String, u16, bool)>>>;
-
 /// Shared runtime state for the forward proxy.
 #[derive(Clone)]
 pub struct FwdRuntime {
@@ -52,23 +25,11 @@ pub struct FwdRuntime {
     /// requests for hosts with a substitute hostname are then MITM'd instead of
     /// being tunnelled, so the upstream SNI can differ from the requested host.
     pub mitm: Option<Arc<crate::mitm::MitmRuntime>>,
-    /// Hosts dialled through a substitute hostname.
-    pub forward: Arc<RwLock<Vec<(String, String)>>>,
-    /// Manifest-configured upstream addresses (original
-    /// `ReverseProxyConfig.IPAddress`), kept in manifest order: the first pattern
-    /// matching the requested host wins (`domain_matches`, so `*.x.com` keys are
-    /// honoured). They lead the candidate sequence, but the TLS handshake still
-    /// decides whether an address is usable.
-    pub configured_ips: ConfiguredIps,
-    /// Manifest `FakeUserAgent` per pattern (original `UserAgent`).
-    pub fake_user_agents: FakeUserAgents,
-    /// `ProxyType::Redirect` destinations by manifest pattern.
-    pub redirects: Redirects,
-    /// Acceleration patterns whose manifest entry sets
-    /// `ignore_ssl_cert_verification` (original `TlsIgnoreNameMismatch`). Only the
-    /// TLS leg of `handle_http` reads it - the decrypting path carries the same
-    /// set on `MitmRuntime`.
-    pub cert_relaxed: Arc<RwLock<Vec<String>>>,
+    /// The manifest as the original's domain-config tree. One lookup per request
+    /// answers every upstream choice - addresses, alias, substitute SNI name,
+    /// User-Agent, Redirect destination, certificate relaxation - because the
+    /// original hands the middleware a single `IDomainConfig`.
+    pub manifest: Arc<RwLock<Vec<crate::manifest::Node>>>,
 }
 
 impl FwdRuntime {
@@ -248,24 +209,24 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
     let accelerated = is_accelerated(&host, &domains);
+    // The tunnel decision has no path to match on, so the subject is the authority
+    // alone: `GetDisplayUrl` minus the scheme, with an empty path.
+    let subject = url_subject(&host, port, "");
+    let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject);
     // Manifest-configured addresses of the *requested* host (the original looks
     // `ReverseProxyConfig.IPAddress` up by the request host, not by the alias):
     // the first segment of `GetIPEndPointsAsync`, ahead of the alias answers.
-    // The tunnel decision has no path to match on, so the subject is the
-    // authority alone (`GetDisplayUrl` minus the scheme, path empty).
-    let subject = url_subject(&host, port, "");
-    let preferred: Vec<IpAddr> =
-        manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &subject).to_vec();
+    let preferred: Vec<IpAddr> = selection
+        .as_ref()
+        .map(|entry| entry.ips.clone())
+        .unwrap_or_default();
     // `ForwardDestination`: a host that must be dialled through a substitute
     // hostname keeps doing so on this path too. The alias is only a dial target -
     // the TLS session still runs between the browser and the alias (the browser's
     // SNI is the requested host, which is what the alias serves) - so a host whose
     // certificate is not trusted is tunnelled through its alias rather than
     // straight to the poisoned IP of the blocked name.
-    let alias: Option<String> = {
-        let table = rt.forward.read().unwrap();
-        manifest_forward_for(&cfg, &table, &subject).map(str::to_string)
-    };
+    let alias: Option<String> = selection.and_then(|entry| entry.alias);
     let dial_host = alias.clone().unwrap_or_else(|| host.clone());
     // Accelerated domains resolve through the configured DoH/plain DNS; the rest
     // keep using the system resolver (mirrors DomainResolver.ResolveAsync).
@@ -683,127 +644,25 @@ pub(crate) fn is_accelerated(host: &str, domains: &HashSet<String>) -> bool {
     })
 }
 
-/// The manifest addresses configured for `host` (original
-/// `ReverseProxyConfig.IPAddress`).
+/// The manifest entry that answers for `subject`, or nothing while the original's
+/// `OnlyEnableProxyScript` hides the manifest (`TryGetDomainConfig` skips the whole
+/// lookup there).
 ///
-/// The lookup reuses `domain_matches`, so a `*.example.com` key covers the bare
-/// domain and every sub-domain, and the entry order of the manifest decides: the
-/// first matching entry wins. An empty slice means nothing is configured.
-pub(crate) fn configured_ips_for<'a>(
-    table: &'a [(String, Vec<IpAddr>)],
-    subject: &str,
-) -> &'a [IpAddr] {
-    for (pattern, ips) in table {
-        if pattern_matches(pattern, subject) {
-            return ips.as_slice();
-        }
-    }
-    &[]
-}
-
-/// The manifest addresses to offer for `subject`, or none at all while the
-/// original's `OnlyEnableProxyScript` is on.
-///
-/// That option makes `TryGetDomainConfig` skip the manifest lookup entirely, so
-/// every domain-like host falls back to the default domain config and
-/// `ReverseProxyConfig.IPAddress` never applies. The DNS strategy is untouched
-/// (`match_domain_names` still decides whether the DoH chain is used); in PAC
-/// mode only accelerated hosts reach this proxy, so both are equivalent there.
-pub(crate) fn manifest_ips_for<'a>(
+/// One call per request: the original selects a single `IDomainConfig` and reads
+/// every field of it, so the addresses, the connect alias, the substitute SNI
+/// name, the User-Agent, the Redirect destination and the certificate relaxation
+/// always come from the same entry.
+pub(crate) fn select_manifest(
     cfg: &ProxySettings,
-    table: &'a [(String, Vec<IpAddr>)],
+    tree: &[crate::manifest::Node],
     subject: &str,
-) -> &'a [IpAddr] {
-    if cfg.only_enable_proxy_script {
-        return &[];
-    }
-    configured_ips_for(table, subject)
-}
-
-/// The substitute hostname configured for `subject` (original
-/// `ForwardDestination`), or `None` to dial the host itself.
-///
-/// A list in manifest order like the other tables: the original's
-/// `SortedDictionary` enumerates patterns by `Order` and takes the first whose
-/// `DomainPattern` matches, so the first matching entry wins here too. (The map
-/// this replaces used a "most specific pattern" score, which is not the
-/// original's rule.)
-pub(crate) fn forward_for<'a>(table: &'a [(String, String)], subject: &str) -> Option<&'a str> {
-    table
-        .iter()
-        .find(|(pattern, _)| pattern_matches(pattern, subject))
-        .map(|(_, alias)| alias.as_str())
-}
-
-/// The substitute hostname to dial `subject` through, or `None` while the
-/// original's `OnlyEnableProxyScript` is on: the same manifest lookup as
-/// `manifest_ips_for`, so `ForwardDestination` never applies either.
-pub(crate) fn manifest_forward_for<'a>(
-    cfg: &ProxySettings,
-    table: &'a [(String, String)],
-    subject: &str,
-) -> Option<&'a str> {
+) -> Option<crate::manifest::Selection> {
     if cfg.only_enable_proxy_script {
         return None;
     }
-    forward_for(table, subject)
+    crate::manifest::select(tree, subject).map(|node| node.config().clone())
 }
 
-/// The substitute upstream name configured for `subject` (original
-/// `ReverseProxyConfig.FakeServerName`), or `None` to present the requested host.
-///
-/// Kept as a list rather than a map so the manifest order survives: the first
-/// pattern matching the subject wins, exactly like `configured_ips_for`.
-pub(crate) fn fake_name_for<'a>(table: &'a [(String, String)], subject: &str) -> Option<&'a str> {
-    for (pattern, name) in table {
-        if pattern_matches(pattern, subject) {
-            return Some(name.as_str());
-        }
-    }
-    None
-}
-
-/// The substitute upstream name to present for `subject`, or `None` while the
-/// original's `OnlyEnableProxyScript` is on: the same manifest lookup as
-/// `manifest_ips_for`, so `FakeServerName` never applies either.
-pub(crate) fn manifest_fake_name_for<'a>(
-    cfg: &ProxySettings,
-    table: &'a [(String, String)],
-    subject: &str,
-) -> Option<&'a str> {
-    if cfg.only_enable_proxy_script {
-        return None;
-    }
-    fake_name_for(table, subject)
-}
-
-/// The redirect destination configured for `subject`, or `None` while
-/// `OnlyEnableProxyScript` is on (the original then never reaches a domain
-/// config at all). First matching pattern wins, like the other manifest lists.
-pub(crate) fn redirect_for<'a>(
-    table: &'a [(String, String, u16, bool)],
-    subject: &str,
-) -> Option<&'a (String, String, u16, bool)> {
-    table
-        .iter()
-        .find(|(pattern, ..)| pattern_matches(pattern, subject))
-}
-
-/// Whether the manifest asks to tolerate a name mismatch for `subject`
-/// (`IgnoreSSLCertVerification` / `TlsIgnoreNameMismatch`): the same pattern
-/// lookup as the other manifest tables, so a path-scoped entry only relaxes the
-/// requests whose URL matches it.
-pub(crate) fn is_cert_relaxed(subject: &str, patterns: &[String]) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| pattern_matches(pattern, subject))
-}
-
-/// Rewrite the outgoing request's `User-Agent` from the manifest template,
-/// mirroring `HttpReverseProxyMiddleware` L134-L137 exactly:
-/// `Request.Headers.UserAgent = domainConfig.UserAgent.Replace("${origin}",
-/// Request.Headers.UserAgent, OrdinalIgnoreCase)` - the header value is
-/// replaced wholesale, and `${origin}` matches case-insensitively.
 /// Expands a manifest `FakeServerName` the way the original's `TlsSniPattern`
 /// does: `@domain` becomes the requested host and `@random` a varying tick, both
 /// replaced case-insensitively (`WithDomain` / `WithRandom`, TlsSniPattern.cs
@@ -819,6 +678,11 @@ pub(crate) fn expand_sni_template(template: &str, domain: &str) -> String {
     replace_ignore_case(&with_domain, "@random", &ticks)
 }
 
+/// Rewrite the outgoing request's `User-Agent` from the manifest template,
+/// mirroring `HttpReverseProxyMiddleware` L134-L137 exactly:
+/// `Request.Headers.UserAgent = domainConfig.UserAgent.Replace("${origin}",
+/// Request.Headers.UserAgent, OrdinalIgnoreCase)` - the header value is
+/// replaced wholesale, and `${origin}` matches case-insensitively.
 pub(crate) fn apply_fake_user_agent(req: &mut http1::HttpRequest, template: &str) {
     let origin = req.header("User-Agent").unwrap_or("").to_string();
     let value = replace_ignore_case(template, "${origin}", &origin);
@@ -1111,6 +975,7 @@ pub(crate) async fn dial_upstream_tls_no_sni(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::{select_config, test_tree};
     use std::collections::HashSet;
 
     /// `TlsSniPattern` substitutes `@domain` (case-insensitively) with the request
@@ -1161,31 +1026,6 @@ mod tests {
         };
         apply_fake_user_agent(&mut bare, "Only ${origin}");
         assert_eq!(bare.header("User-Agent"), Some("Only "));
-    }
-
-    /// A destination table in manifest order: the first pattern that matches wins,
-    /// and only a port-443 entry carries the https flag.
-    #[test]
-    fn the_first_matching_redirect_pattern_wins() {
-        let table: Vec<(String, String, u16, bool)> = vec![
-            (
-                "*.a.com".to_string(),
-                "mirror.example".to_string(),
-                443,
-                true,
-            ),
-            (
-                "x.a.com".to_string(),
-                "other.example".to_string(),
-                8080,
-                false,
-            ),
-        ];
-        let hit = redirect_for(&table, "x.a.com").unwrap();
-        assert_eq!(hit.1, "mirror.example");
-        assert_eq!(hit.2, 443);
-        assert!(hit.3);
-        assert!(redirect_for(&table, "b.com").is_none());
     }
 
     #[test]
@@ -1246,55 +1086,84 @@ mod tests {
         );
     }
 
-    #[test]
-    fn configured_ips_use_pattern_matching_and_manifest_order() {
-        let table = vec![
-            (
-                "*.example.com".to_string(),
-                vec![IpAddr::from([1, 1, 1, 1])],
-            ),
-            (
-                "sub.example.com".to_string(),
-                vec![IpAddr::from([2, 2, 2, 2])],
-            ),
-        ];
-        // `*.example.com` needs the dot, so the bare domain carries no configured
-        // address - the coverage of `DomainPattern`'s `[^.]*\.example\.com`, which
-        // is narrower than the PAC's `shExpMatch` and than the certificate rule.
-        assert!(configured_ips_for(&table, "example.com").is_empty());
-        // `*` does not cross a dot either.
-        assert!(configured_ips_for(&table, "a.b.example.com").is_empty());
-        // Both keys match `sub.example.com`, and the first entry wins: the original
-        // enumerates its sorted dictionary and takes the first match. The subject is
-        // the whole URL, so the path and query do not change the answer.
-        assert_eq!(
-            configured_ips_for(&table, "sub.example.com/x?y=1").to_vec(),
-            vec![IpAddr::from([1, 1, 1, 1])]
-        );
-        assert!(configured_ips_for(&table, "other.test").is_empty());
+    /// A manifest project as the tests need it: patterns and order only.
+    fn project(pattern: &str, order: i32) -> crate::model::AccelerateProject {
+        crate::model::AccelerateProject {
+            three_state_enable: Some(true),
+            match_domain_names: pattern.to_string(),
+            order,
+            ..Default::default()
+        }
     }
 
+    /// A one-entry tree that pins `ip` for `pattern` - the original's
+    /// `ReverseProxyConfig.IPAddress`.
+    fn ip_tree(pattern: &str, ip: IpAddr) -> Vec<crate::manifest::Node> {
+        test_tree(vec![crate::model::AccelerateProject {
+            three_state_enable: Some(true),
+            match_domain_names: pattern.to_string(),
+            ip_address: vec![ip],
+            ..Default::default()
+        }])
+    }
+
+    /// A local project whose `ForwardDomainNames` is a hostname, i.e. the
+    /// original's `ForwardDestination` alias.
+    fn alias_project(pattern: &str, alias: &str) -> crate::model::AccelerateProject {
+        crate::model::AccelerateProject {
+            forward_domain_names: Some(alias.to_string()),
+            ..project(pattern, 0)
+        }
+    }
+
+    /// The addresses come from the entry the tree selects, and `*.example.com`
+    /// needs the dot: neither the bare domain nor a two-label sub-domain is
+    /// covered, which is `DomainPattern`'s `[^.]*\.example\.com` - narrower than
+    /// the PAC's `shExpMatch` and than the certificate rule.
     #[test]
-    fn forward_alias_lookup_uses_pattern_matching() {
-        // The table arrives in the original's enumeration order, where an exact
-        // key sorts before the wildcard that also matches it; the first matching
-        // entry wins, as `SortedDictionary` enumerates in that order.
-        let table = vec![
-            ("api.example.com".to_string(), "api.example.net".to_string()),
-            ("*.example.com".to_string(), "cdn.example.net".to_string()),
-        ];
+    fn configured_addresses_come_from_the_selected_entry() {
+        let tree = test_tree(vec![crate::model::AccelerateProject {
+            ip_address: vec![IpAddr::from([1, 1, 1, 1])],
+            ..project("*.example.com", 0)
+        }]);
         assert_eq!(
-            forward_for(&table, "api.example.com"),
+            select_config(&tree, "sub.example.com/x?y=1").unwrap().ips,
+            vec![IpAddr::from([1, 1, 1, 1])]
+        );
+        // `*.example.com` requires the dot, so the bare domain has no entry at all -
+        // the original forwards it under the default domain config, which carries no
+        // addresses.
+        assert!(select_config(&tree, "example.com").is_none());
+        // `*` does not cross a dot, so a two-label sub-domain has no entry at all.
+        assert!(select_config(&tree, "a.b.example.com").is_none());
+        assert!(select_config(&tree, "other.test").is_none());
+    }
+
+    /// The connect alias is read from the same selection, and when two entries
+    /// match one URL the sorted first one answers - the original enumerates its
+    /// `SortedDictionary` and takes the first match.
+    #[test]
+    fn the_connect_alias_comes_from_the_selected_entry() {
+        let tree = test_tree(vec![
+            alias_project("*.example.com", "cdn.example.net"),
+            alias_project("api.example.com", "api.example.net"),
+        ]);
+        // `api.example.com` sorts before `*.example.com`, so it answers for itself.
+        assert_eq!(
+            select_config(&tree, "api.example.com")
+                .unwrap()
+                .alias
+                .as_deref(),
             Some("api.example.net")
         );
         assert_eq!(
-            forward_for(&table, "www.example.com"),
+            select_config(&tree, "www.example.com")
+                .unwrap()
+                .alias
+                .as_deref(),
             Some("cdn.example.net")
         );
-        // `*.example.com` needs the dot, so the bare domain has no alias - the
-        // same coverage as the original's `[^.]*\.example\.com`.
-        assert_eq!(forward_for(&table, "example.com"), None);
-        assert_eq!(forward_for(&table, "other.test"), None);
+        assert!(select_config(&tree, "example.com").is_none());
     }
 
     /// The manifest's own pattern rule (`DomainPattern`): `*` cannot cross a dot,
@@ -1417,7 +1286,7 @@ mod tests {
         accelerated: bool,
         enable_redirect: bool,
         only_enable_proxy_script: bool,
-        configured: Vec<(String, Vec<IpAddr>)>,
+        tree: Vec<crate::manifest::Node>,
         target: &str,
     ) -> String {
         let cfg = ProxySettings {
@@ -1436,11 +1305,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(Vec::new())),
-            configured_ips: Arc::new(RwLock::new(configured)),
-            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
-            redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
+            manifest: Arc::new(RwLock::new(tree)),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1690,7 +1555,7 @@ mod tests {
                 let _ = sock.flush().await;
             }
         });
-        let configured = vec![("localhost.".to_string(), vec![IpAddr::from([127, 0, 0, 1])])];
+        let configured = ip_tree("localhost.", IpAddr::from([127, 0, 0, 1]));
         let answer = handle_http_with(
             ProxySettings::default(),
             HashSet::new(),
@@ -1805,11 +1670,18 @@ mod tests {
                 let _ = sock.flush().await;
             }
         });
+        let tree = test_tree(vec![crate::model::AccelerateProject {
+            three_state_enable: Some(true),
+            match_domain_names: "src.test".to_string(),
+            proxy_type: crate::model::ProxyType::Redirect,
+            forward_domain_names: Some("127.0.0.1".to_string()),
+            port,
+            ..Default::default()
+        }]);
         let answer = handle_http_full(
             ProxySettings::default(),
             HashSet::new(),
-            Vec::new(),
-            vec![("src.test".to_string(), "127.0.0.1".to_string(), port, false)],
+            tree,
             "http://src.test/foo",
             std::time::Duration::from_secs(5),
         )
@@ -1832,19 +1704,19 @@ mod tests {
     async fn handle_http_with(
         cfg: ProxySettings,
         domains: HashSet<String>,
-        configured: Vec<(String, Vec<IpAddr>)>,
+        tree: Vec<crate::manifest::Node>,
         target: &str,
         limit: std::time::Duration,
     ) -> String {
-        handle_http_full(cfg, domains, configured, Vec::new(), target, limit).await
+        handle_http_full(cfg, domains, tree, target, limit).await
     }
 
     /// `handle_http_with` with a `ProxyType::Redirect` table in hand.
     async fn handle_http_full(
         cfg: ProxySettings,
         domains: HashSet<String>,
-        configured: Vec<(String, Vec<IpAddr>)>,
-        redirects: Vec<(String, String, u16, bool)>,
+        tree: Vec<crate::manifest::Node>,
+
         target: &str,
         limit: std::time::Duration,
     ) -> String {
@@ -1859,11 +1731,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(Vec::new())),
-            configured_ips: Arc::new(RwLock::new(configured)),
-            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
-            redirects: Arc::new(RwLock::new(redirects)),
-            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
+            manifest: Arc::new(RwLock::new(tree)),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -1889,16 +1757,12 @@ mod tests {
     async fn proxy_answer(request_line: &str) -> String {
         let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
             domains: Arc::new(RwLock::new(HashSet::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(Vec::new())),
-            configured_ips: Arc::new(RwLock::new(Vec::new())),
-            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
-            redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1963,7 +1827,7 @@ mod tests {
             .await
             .unwrap();
         });
-        let configured = vec![("other.test".to_string(), vec![IpAddr::from([127, 0, 0, 1])])];
+        let configured = ip_tree("other.test", IpAddr::from([127, 0, 0, 1]));
         let target = format!("https://other.test:{upstream_port}/foo");
         let answer = proxy_response(false, false, false, configured, &target).await;
         assert!(
@@ -1985,16 +1849,12 @@ mod tests {
         let (mut server, _) = listener.accept().await.unwrap();
         let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
             domains: Arc::new(RwLock::new(HashSet::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(Vec::new())),
-            configured_ips: Arc::new(RwLock::new(Vec::new())),
-            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
-            redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -2036,16 +1896,12 @@ mod tests {
         });
         let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
             domains: Arc::new(RwLock::new(HashSet::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(Vec::new())),
-            configured_ips: Arc::new(RwLock::new(Vec::new())),
-            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
-            redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2296,16 +2152,12 @@ mod tests {
         });
         let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
             config: Arc::new(RwLock::new(ProxySettings::default())),
             domains: Arc::new(RwLock::new(HashSet::new())),
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
-            forward: Arc::new(RwLock::new(Vec::new())),
-            configured_ips: Arc::new(RwLock::new(Vec::new())),
-            fake_user_agents: Arc::new(RwLock::new(Vec::new())),
-            redirects: Arc::new(RwLock::new(Vec::new())),
-            cert_relaxed: Arc::new(RwLock::new(Vec::new())),
         };
         // The browser end of a loopback pair; the accepted end stands in for the
         // socket `run_steered_tunnel_on` would have handed to the handler.
@@ -2340,68 +2192,56 @@ mod tests {
             .unwrap();
     }
 
+    /// `OnlyEnableProxyScript` hides the whole manifest: the original's
+    /// `TryGetDomainConfig` returns the default domain config without looking
+    /// anything up, so no entry answers at all - addresses, alias, substitute name
+    /// and User-Agent alike. The gate belongs to the selection, not to the
+    /// individual fields.
     #[test]
-    fn manifest_lookups_are_gated_by_only_enable_proxy_script() {
-        let ips: Vec<(String, Vec<IpAddr>)> = vec![(
-            "*.example.com".to_string(),
-            vec![IpAddr::from([1, 1, 1, 1])],
-        )];
-        let forward = vec![("*.example.com".to_string(), "cdn.example.net".to_string())];
-        // Default: the manifest drives the upstream lookups.
-        let manifest_on = ProxySettings::default();
-        assert_eq!(
-            manifest_ips_for(&manifest_on, &ips, "www.example.com").to_vec(),
-            vec![IpAddr::from([1, 1, 1, 1])]
-        );
-        assert_eq!(
-            manifest_forward_for(&manifest_on, &forward, "www.example.com"),
-            Some("cdn.example.net")
-        );
-        // `OnlyEnableProxyScript` on: the original skips the whole manifest lookup
-        // (`TryGetDomainConfig` returns the default domain config), so neither the
-        // configured addresses nor the substitute hostname applies.
+    fn the_manifest_gate_skips_the_selection_entirely() {
+        let tree = test_tree(vec![crate::model::AccelerateProject {
+            three_state_enable: Some(true),
+            match_domain_names: "*.example.com".to_string(),
+            forward_domain_names: Some("cdn.example.net".to_string()),
+            fake_server_name: Some("sni.example.net".to_string()),
+            fake_user_agent: Some("Watt/1.0 ${origin}".to_string()),
+            ..Default::default()
+        }]);
+        let on = ProxySettings::default();
+        let entry = select_manifest(&on, &tree, "www.example.com/").unwrap();
+        assert_eq!(entry.alias.as_deref(), Some("cdn.example.net"));
+        assert_eq!(entry.fake_server_name.as_deref(), Some("sni.example.net"));
+        assert_eq!(entry.user_agent.as_deref(), Some("Watt/1.0 ${origin}"));
+
         let script_only = ProxySettings {
             only_enable_proxy_script: true,
             ..Default::default()
         };
-        assert!(manifest_ips_for(&script_only, &ips, "www.example.com").is_empty());
-        assert_eq!(
-            manifest_forward_for(&script_only, &forward, "www.example.com"),
-            None
-        );
+        assert!(select_manifest(&script_only, &tree, "www.example.com/").is_none());
     }
 
+    /// One entry answers for every field at once - which the previous per-table
+    /// lookups could not promise, since each table was matched separately.
     #[test]
-    fn the_fake_server_name_lookup_is_pattern_matched_and_gated() {
-        let names: Vec<(String, String)> = vec![
-            ("other.example.com".to_string(), "cdn.other.net".to_string()),
-            ("*.example.com".to_string(), "cdn.example.net".to_string()),
-        ];
-        // The first pattern matching the host wins, so the exact entry covers its
-        // own host while the wildcard entry covers the sub-domains.
-        assert_eq!(
-            fake_name_for(&names, "other.example.com"),
-            Some("cdn.other.net")
-        );
-        assert_eq!(
-            fake_name_for(&names, "www.example.com"),
-            Some("cdn.example.net")
-        );
-        assert_eq!(fake_name_for(&names, "unrelated.test"), None);
-        // `OnlyEnableProxyScript` skips the whole manifest lookup, exactly like the
-        // configured addresses and the substitute hostname.
-        let script_only = ProxySettings {
-            only_enable_proxy_script: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            manifest_fake_name_for(&script_only, &names, "www.example.com"),
-            None
-        );
-        assert_eq!(
-            manifest_fake_name_for(&ProxySettings::default(), &names, "www.example.com"),
-            Some("cdn.example.net")
-        );
+    fn one_entry_carries_the_substitute_name_and_the_certificate_rule_together() {
+        let tree = test_tree(vec![
+            crate::model::AccelerateProject {
+                fake_server_name: Some("cdn.other.net".to_string()),
+                ignore_ssl_cert_verification: true,
+                ..project("other.example.com", 0)
+            },
+            crate::model::AccelerateProject {
+                fake_server_name: Some("CDN.Example.NET".to_string()),
+                ..project("*.example.com", 0)
+            },
+        ]);
+        let entry = select_config(&tree, "other.example.com").unwrap();
+        assert_eq!(entry.fake_server_name.as_deref(), Some("cdn.other.net"));
+        assert!(entry.ignore_cert);
+        let entry = select_config(&tree, "www.example.com").unwrap();
+        assert_eq!(entry.fake_server_name.as_deref(), Some("cdn.example.net"));
+        assert!(!entry.ignore_cert);
+        assert!(select_config(&tree, "unrelated.test").is_none());
     }
 
     #[tokio::test]
@@ -2423,7 +2263,7 @@ mod tests {
             .await
             .unwrap();
         });
-        let configured = vec![("127.0.0.2".to_string(), vec![IpAddr::from([127, 0, 0, 1])])];
+        let configured = ip_tree("127.0.0.2", IpAddr::from([127, 0, 0, 1]));
         let target = format!("http://127.0.0.2:{upstream_port}/foo");
 
         // Default: `ReverseProxyConfig.IPAddress` applies and the request is
@@ -2952,14 +2792,16 @@ async fn handle_http(
         return Ok(());
     }
 
-    // `UserAgent` comes from the matched domain config, so the same
-    // `OnlyEnableProxyScript` gate that hides the manifest applies (see
-    // `manifest_fake_name_for`).
-    if !cfg.only_enable_proxy_script {
-        let ua_table = rt.fake_user_agents.read().unwrap();
-        if let Some(template) = fake_name_for(&ua_table, &req_host) {
-            apply_fake_user_agent(&mut req2, template);
-        }
+    // The one entry the original would forward with. `UserAgent`, the Redirect
+    // destination, the configured addresses and the certificate rule are all read
+    // from it, under the same `OnlyEnableProxyScript` gate that hides the whole
+    // manifest.
+    let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject);
+    if let Some(template) = selection
+        .as_ref()
+        .and_then(|entry| entry.user_agent.as_deref())
+    {
+        apply_fake_user_agent(&mut req2, template);
     }
 
     // `ProxyType::Redirect`: the original rewrites the forward target to
@@ -2967,17 +2809,14 @@ async fn handle_http(
     // handler then sets `Host` to the destination authority
     // (ReverseProxyHttpClientHandler.cs L38) - resolution, dial and Host all
     // follow the destination, the path/query do not change.
-    let mut redirect_https: Option<bool> = None;
-    if !cfg.only_enable_proxy_script {
-        let dest = {
-            let table = rt.redirects.read().unwrap();
-            redirect_for(&table, &req_host).cloned()
-        };
-        if let Some((_, dest_host, dest_port, https)) = dest {
-            host = dest_host;
-            port = dest_port;
-            redirect_https = Some(https);
-        }
+    let mut redirect_https = false;
+    if let Some((dest_host, dest_port, https)) = selection
+        .as_ref()
+        .and_then(|entry| entry.destination.clone())
+    {
+        host = dest_host;
+        port = dest_port;
+        redirect_https = https;
     }
     // The transport follows the destination's scheme, which the original gives
     // https only for port 443 (`UriBuilder` in `AccelerateProjectDTO`). Without a
@@ -2985,10 +2824,18 @@ async fn handle_http(
     // reports http for a plain proxy connection even when the request line is
     // absolute (`HttpProtocol.cs` L402-L408) - so an absolute-form `https://`
     // target is still forwarded in the clear here, exactly like the original.
-    let upstream_tls = redirect_https.unwrap_or(false);
+    // The transport follows the destination's scheme, which the original gives
+    // https only for port 443 (`UriBuilder` in `AccelerateProjectDTO`). Without a
+    // destination the prefix is built from the *connection* scheme - Kestrel
+    // reports http for a plain proxy connection even when the request line is
+    // absolute (`HttpProtocol.cs` L402-L408) - so an absolute-form `https://`
+    // target is still forwarded in the clear here, exactly like the original.
+    let upstream_tls = redirect_https;
 
-    let preferred: Vec<IpAddr> =
-        manifest_ips_for(&cfg, &rt.configured_ips.read().unwrap(), &req_host).to_vec();
+    let preferred: Vec<IpAddr> = selection
+        .as_ref()
+        .map(|entry| entry.ips.clone())
+        .unwrap_or_default();
     // Only an accelerated host is resolved through B's own DoH-first chain. Every
     // other host is dialled by name below (P2-9b), the same way the CONNECT path
     // answers an unmatched host, so the two paths finally agree.
@@ -3107,7 +2954,7 @@ async fn handle_http(
     // of the (possibly agent-provided) TCP connection, with the same certificate
     // rules as the decrypting path.
     if upstream_tls {
-        let cert_relaxed = is_cert_relaxed(&subject, &rt.cert_relaxed.read().unwrap());
+        let cert_relaxed = selection.as_ref().is_some_and(|entry| entry.ignore_cert);
         let connector = crate::mitm::upstream_connector(agent_config(&cfg).is_some(), cert_relaxed);
         let dns_name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
             Ok(name) => name,

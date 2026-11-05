@@ -2,13 +2,10 @@
 //! system proxy / PAC registry writes, and the WinDivert DNS interceptor.
 
 use crate::cert::CertificateManager;
-use crate::fwd::{
-    run_forward_proxy_on, run_steered_tunnel_on, ConfiguredIps, FakeNames, FakeUserAgents,
-    FwdRuntime, Redirects,
-};
+use crate::fwd::{run_forward_proxy_on, run_steered_tunnel_on, FwdRuntime};
 use crate::hosts;
 use crate::mitm::{run_mitm_on, MitmRuntime};
-use crate::model::{AccelerateProject, AccelerateProjectGroup, ProxyMode, ProxyType};
+use crate::model::{AccelerateProjectGroup, ProxyMode};
 use crate::settings::ProxySettings;
 use crate::sysproxy;
 use crate::windivert::DnsInterceptRuntime;
@@ -155,248 +152,35 @@ async fn run_http_redirect_on(
     }
 }
 
-/// The manifest's enabled projects, in the order the original enumerates them.
-///
-/// `AddDomainConfigs` (`ReverseProxyConfig.cs` L46-L59) inserts **every** project
-/// into a `SortedDictionary<DomainPattern, IDomainConfig>` - a project that has
-/// children is inserted too, and `MatchDomainNames` is required - and the
-/// dictionary's order is `DomainPattern.CompareTo` (L54-L92): the project's
-/// `Order`, then fewer dot-separated segments first, then the segments compared
-/// from the rightmost towards the left with `*` above every other character.
-/// Lookups take the first matching pattern, so this order - not the order the
-/// entries happen to appear in the file - decides which project wins, and every
-/// collector has to enumerate in it.
-///
-/// Groups are walked from the top: `ProxyService.GetEnableProxyDomains` hands the
-/// proxy the project level with its children still attached, filtering on
-/// `ThreeStateEnable != false` (an indeterminate box passes), and the group's own
-/// state is cascaded into it. Lite's built-in list nests the real projects under
-/// unnamed container projects, so a container that carries no pattern of its own
-/// is descended into instead - which is where those projects live in the official
-/// data.
-///
-/// A project's own children are emitted **before** it. They are not dictionary
-/// keys in the original; they are reached by `RecursionMatchDomainConfig`
-/// (middleware L113-L114), which replaces the matched parent's config with a
-/// child whose pattern matches the URL. In a flat first-match table that only
-/// comes out right if the child enumerates ahead of the parent it belongs to.
-fn enabled_projects(groups: &[AccelerateProjectGroup]) -> Vec<&AccelerateProject> {
-    struct Top<'a> {
-        order: i32,
-        blob: &'a str,
-        project: &'a AccelerateProject,
+/// The hostnames the proxy dials rather than intercepts: a `ForwardDestination`
+/// alias and a `Redirect` destination. Both must resolve to their real addresses,
+/// or the DNS hook would answer them with the local address and the proxy would
+/// connect to itself. Children are walked too - a child's alias is used exactly
+/// like its parent's.
+fn collect_dial_targets(nodes: &[crate::manifest::Node], out: &mut Vec<String>) {
+    for node in nodes {
+        if let Some(alias) = &node.config().alias {
+            out.push(alias.clone());
+        }
+        if let Some((dest, _, _)) = &node.config().destination {
+            out.push(dest.clone());
+        }
+        collect_dial_targets(node.children(), out);
     }
-
-    fn collect_toplevel<'b>(proj: &'b AccelerateProject, out: &mut Vec<Top<'b>>) {
-        if proj.three_state_enable == Some(false) {
-            return;
-        }
-        if proj.match_domain_names.trim().is_empty() {
-            // A container, not an entry: the original would have thrown on it.
-            for child in &proj.items {
-                collect_toplevel(child, out);
-            }
-            return;
-        }
-        out.push(Top {
-            order: proj.order,
-            blob: &proj.match_domain_names,
-            project: proj,
-        });
-    }
-
-    // Post-order: every descendant ahead of the project it belongs to.
-    fn emit_subtree<'b>(proj: &'b AccelerateProject, out: &mut Vec<&'b AccelerateProject>) {
-        if proj.three_state_enable == Some(false) {
-            return;
-        }
-        for child in &proj.items {
-            emit_subtree(child, out);
-        }
-        out.push(proj);
-    }
-
-    let mut tops: Vec<Top> = Vec::new();
-    for grp in groups {
-        if grp.three_state_enable == Some(false) {
-            continue;
-        }
-        for proj in &grp.items {
-            collect_toplevel(proj, &mut tops);
-        }
-    }
-    tops.sort_by(|a, b| {
-        a.order
-            .cmp(&b.order)
-            .then_with(|| crate::fwd::compare_domain_patterns(a.blob, b.blob))
-    });
-    let mut projects: Vec<&AccelerateProject> = Vec::new();
-    for top in tops {
-        emit_subtree(top.project, &mut projects);
-    }
-    projects
 }
 
-/// The acceleration patterns whose manifest leaf asks to tolerate an upstream
-/// name mismatch (`ignore_ssl_cert_verification`, the original's
-/// `TlsIgnoreNameMismatch` consumed by `ValidateServerCertificate`).
-///
-/// Same gates the startup check used: a group that is not explicitly enabled is
-/// skipped, and inside it a leaf counts only when it is itself enabled and
-/// carries the flag. Each of the leaf's `match_domain_names` patterns is
-/// collected, so the relaxation applies exactly to that project's hosts.
-fn collect_cert_relaxed(groups: &[AccelerateProjectGroup]) -> Vec<String> {
+/// The patterns of every entry that asks to tolerate an upstream name mismatch
+/// (`ignore_ssl_cert_verification`, the original's `TlsIgnoreNameMismatch`), for
+/// the startup log.
+fn cert_relaxed_patterns(nodes: &[crate::manifest::Node]) -> Vec<String> {
     let mut patterns = Vec::new();
-    for proj in enabled_projects(groups) {
-        if !proj.ignore_ssl_cert_verification {
-            continue;
+    for node in nodes {
+        if node.config().ignore_cert {
+            patterns.extend(node.patterns().iter().cloned());
         }
-        for d in proj.match_domain_names.split(';') {
-            let d = d.trim().to_lowercase();
-            if !d.is_empty() {
-                patterns.push(d);
-            }
-        }
+        patterns.extend(cert_relaxed_patterns(node.children()));
     }
     patterns
-}
-
-/// The manifest's substitute upstream names (original `FakeServerName`): one entry
-/// per `MatchDomainNames` pattern, in manifest order.
-///
-/// Lifted verbatim out of the manifest loop in `start` (which also collects the
-/// domains, the configured addresses and the hosts entries): the same
-/// `three_state_enable` gates, the same per-pattern trimming and lowercasing, and
-/// the same "an empty value is not a name" test.
-/// The upstream addresses a manifest leaf pins for local acceleration.
-///
-/// The original `AccelerateProjectDTO` maps `ForwardDomainNames` to
-/// `IDomainConfig.IPAddress` when the value parses as an IP and the project is
-/// `ProxyType.Local`; Lite's separate `ip_address` field carries the same
-/// information in its built-in/JSON manifest. Both shapes are accepted here so
-/// an official cache that puts an IP in `ForwardDomainNames` is not treated as
-/// a hostname alias.
-fn leaf_local_ips(leaf: &AccelerateProject) -> Vec<IpAddr> {
-    if leaf.proxy_type != ProxyType::Normal {
-        return Vec::new();
-    }
-    let mut ips = leaf.ip_address.clone();
-    if let Some(ip) = leaf
-        .forward_domain_names
-        .as_deref()
-        .and_then(|value| value.trim().parse::<IpAddr>().ok())
-    {
-        if !ips.contains(&ip) {
-            ips.push(ip);
-        }
-    }
-    ips
-}
-
-/// The substitute hostname (`ForwardDestination`) of a local project, or `None`
-/// when the value is an IP (handled by `leaf_local_ips`) or the project is
-/// server-accelerated (where `ForwardDomainNames` is the server URI, which Lite
-/// cannot use).
-fn leaf_local_alias(leaf: &AccelerateProject) -> Option<String> {
-    if leaf.proxy_type != ProxyType::Normal {
-        return None;
-    }
-    let aliases = leaf.forward_domain_names.as_deref()?.trim();
-    if aliases.is_empty() || aliases.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    Some(aliases.to_lowercase())
-}
-
-/// The manifest's fake User-Agents (original `FakeUserAgent`, surfaced to the
-/// reverse proxy as `IDomainConfig.UserAgent`): one entry per
-/// `MatchDomainNames` pattern, in manifest order, same gates as
-/// `collect_fake_names`. The value keeps its case (only `${origin}` matching
-/// is case-insensitive).
-fn collect_fake_user_agents(groups: &[AccelerateProjectGroup]) -> Vec<(String, String)> {
-    let mut user_agents: Vec<(String, String)> = Vec::new();
-    for leaf in enabled_projects(groups) {
-        let Some(ua) = leaf.fake_user_agent.as_deref().map(str::trim) else {
-            continue;
-        };
-        if ua.is_empty() {
-            continue;
-        }
-        for d in leaf.match_domain_names.split(';') {
-            let d = d.trim().to_lowercase();
-            if !d.is_empty() {
-                user_agents.push((d, ua.to_string()));
-            }
-        }
-    }
-    user_agents
-}
-
-fn collect_fake_names(groups: &[AccelerateProjectGroup]) -> Vec<(String, String)> {
-    let mut fake_names: Vec<(String, String)> = Vec::new();
-    for leaf in enabled_projects(groups) {
-        // Every pattern of a project carries the same substitute name, mirroring
-        // `AddDomainConfigs` in the original, which keys each pattern to the same
-        // `FakeServerName`.
-        let Some(name) = leaf.fake_server_name.as_deref().map(str::trim) else {
-            continue;
-        };
-        let name = name.to_lowercase();
-        if name.is_empty() {
-            continue;
-        }
-        for d in leaf.match_domain_names.split(';') {
-            let d = d.trim().to_lowercase();
-            if !d.is_empty() {
-                fake_names.push((d, name.clone()));
-            }
-        }
-    }
-    fake_names
-}
-
-/// The `ProxyType::Redirect` destinations of the manifest: pattern ->
-/// (host, port, https), one entry per `MatchDomainNames` pattern in manifest
-/// order and under the same gates as `collect_fake_names`.
-///
-/// Mirrors `AccelerateProjectDTO`'s `IDomainConfig.Destination`, which the
-/// original builds with `new UriBuilder { Scheme = Port == 443 ? https : http,
-/// Host = ForwardDomainNames, Port }`: only port 443 yields an https
-/// destination, every other port stays plaintext.
-fn collect_redirect_destinations(
-    groups: &[AccelerateProjectGroup],
-) -> Vec<(String, String, u16, bool)> {
-    let mut redirects: Vec<(String, String, u16, bool)> = Vec::new();
-    for leaf in enabled_projects(groups) {
-        if leaf.proxy_type != ProxyType::Redirect {
-            continue;
-        }
-        let dest = leaf
-            .forward_domain_names
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("");
-        if dest.is_empty() {
-            continue;
-        }
-        if leaf.port == 0 {
-            log::warn!(
-                target: "wtlite_core::proxy",
-                "加速项目 {} 声明 Redirect 但端口为 0，已忽略该目标",
-                leaf.name
-            );
-            continue;
-        }
-        let dest = dest.to_lowercase();
-        let https = leaf.port == 443;
-        for d in leaf.match_domain_names.split(';') {
-            let d = d.trim().to_lowercase();
-            if !d.is_empty() {
-                redirects.push((d, dest.clone(), leaf.port, https));
-            }
-        }
-    }
-    redirects
 }
 
 /// Which listener fell back to a bare tunnel. The warning differs per listener,
@@ -504,22 +288,9 @@ struct Inner {
     pub stats: Arc<Mutex<FlowStats>>,
     pub config: Arc<RwLock<ProxySettings>>,
     pub domains: Arc<RwLock<HashSet<String>>>,
-    /// Blocked host -> reachable substitute hostname to dial upstream
-    /// (the original `ForwardDestination`/`TlsSni` mechanism).
-    pub forward: Arc<RwLock<Vec<(String, String)>>>,
-    /// Host pattern -> manifest-configured upstream addresses (original
-    /// `ReverseProxyConfig.IPAddress`). A list, not a map, because the manifest
-    /// order decides which entry wins when several patterns match one host.
-    pub configured_ips: ConfiguredIps,
-    /// Host pattern -> manifest-configured substitute upstream name (original
-    /// `ReverseProxyConfig.FakeServerName`), the SNI the MITM upstream presents.
-    /// Same list/order reasoning as `configured_ips`.
-    pub fake_names: FakeNames,
-    /// Pattern -> manifest `FakeUserAgent` (original `IDomainConfig.UserAgent`).
-    pub fake_user_agents: FakeUserAgents,
-    /// Pattern -> `ProxyType::Redirect` destination (original
-    /// `IDomainConfig.Destination`).
-    pub redirects: Redirects,
+    /// The manifest as the original's domain-config tree: the single source the
+    /// upstream lookups read, so one request cannot mix two entries' fields.
+    pub manifest: Arc<RwLock<Vec<crate::manifest::Node>>>,
     pub started_at: Option<SystemTime>,
 }
 
@@ -528,11 +299,7 @@ impl ProxyManager {
         let stats = Arc::new(Mutex::new(FlowStats::default()));
         let config = Arc::new(RwLock::new(ProxySettings::default()));
         let domains = Arc::new(RwLock::new(HashSet::new()));
-        let forward = Arc::new(RwLock::new(Vec::new()));
-        let configured_ips = Arc::new(RwLock::new(Vec::new()));
-        let fake_names = Arc::new(RwLock::new(Vec::new()));
-        let fake_user_agents = Arc::new(RwLock::new(Vec::new()));
-        let redirects = Arc::new(RwLock::new(Vec::new()));
+        let manifest = Arc::new(RwLock::new(Vec::new()));
         let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -545,11 +312,7 @@ impl ProxyManager {
                 stats,
                 config,
                 domains,
-                forward,
-                configured_ips,
-                fake_names,
-                fake_user_agents,
-                redirects,
+                manifest,
                 started_at: None,
             })),
             cert: Arc::new(CertificateManager::new()),
@@ -631,20 +394,6 @@ impl ProxyManager {
             let _ = crate::dns::is_support_ipv6().await;
         });
 
-        // Compute acceleration domains from `MatchDomainNames` of the enabled
-        // projects (the original `ReverseProxyConfig.AddDomainConfigs` keys and
-        // `GetDomainPatterns`, which feed both matching and the PAC). Patterns
-        // keep their leading `*`: `*.example.com` covers the bare domain and
-        // every sub-domain. Official data uses `*.st.dl.eccdnx.com`,
-        // `*.steamcommunity.com`.
-        let mut domains = HashSet::new();
-        // `ListenDomainNames` feeds the hosts file only. An entry may pin a
-        // host to an explicit IP (`"1.2.3.4 example.com"`, mirroring
-        // `ProxyService.Operate`'s `host.Split(' ')`); the first entry for a
-        // host wins, mirroring `ToDictionaryIgnoreRepeat(x => x.Key, ...)`.
-        // A `*.` prefix is dropped because a hosts line cannot contain `*`.
-        let mut hosts_hosts: HashSet<String> = HashSet::new();
-        let mut hosts_entries: Vec<(String, String)> = Vec::new();
         // The original Hosts branch points entries at the configured proxy IP
         // (`IPAddress.Any` means loopback) and binds the 443 listener to that
         // same IP. The previous code hard-coded 127.0.0.1 for both.
@@ -654,100 +403,57 @@ impl ProxyManager {
             _ => "127.0.0.1".to_string(),
         };
         let hosts_bind_ip = configured_proxy_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
-        // Manifest-configured upstream addresses (original
-        // `ReverseProxyConfig.IPAddress`), tried ahead of the resolved DNS
-        // answers. Kept as a list so the manifest order survives: at lookup time
-        // the first pattern matching the host wins.
-        let mut configured_ips: Vec<(String, Vec<IpAddr>)> = Vec::new();
-        for leaf in enabled_projects(groups) {
-            if leaf.proxy_type == ProxyType::ServerAccelerate {
-                log::warn!(
-                    target: "wtlite_core::proxy",
-                    "加速项目 {} 使用服务器加速（ServerAccelerate），本程序未实现该后端，按本地直连处理",
-                    leaf.name
-                );
-            }
-            let leaf_ips = leaf_local_ips(leaf);
-            for d in leaf.match_domain_names.split(';') {
-                let d = d.trim().to_lowercase();
-                if d.is_empty() {
-                    continue;
-                }
-                // Every pattern of a project carries the same configured
-                // addresses, mirroring `AddDomainConfigs` in the original,
-                // which keys each pattern to the same `IPAddress`.
-                if !leaf_ips.is_empty() {
-                    configured_ips.push((d.clone(), leaf_ips.clone()));
-                }
-                domains.insert(d);
-            }
-            for h in leaf.listen_domain_names.split(';') {
-                let h = h.trim().to_lowercase();
-                if h.is_empty() {
-                    continue;
-                }
-                let (host, ip) = match h.split_once(' ') {
-                    Some((ip, host)) => (host.trim().to_string(), ip.trim().to_string()),
-                    None => (h, hosts_default_ip.clone()),
-                };
-                let host = host.strip_prefix("*.").unwrap_or(&host).to_string();
-                if !host.is_empty() && hosts_hosts.insert(host.clone()) {
-                    hosts_entries.push((host, ip));
-                }
-            }
+        // The manifest as the original's domain-config tree: one entry per enabled
+        // top-level project, sorted the way its `SortedDictionary` enumerates them,
+        // with each project's children kept underneath it for the recursive match.
+        // Everything the upstream legs read - the configured addresses, the connect
+        // alias, the substitute SNI name, the User-Agent, the Redirect destination
+        // and the certificate relaxation - is answered by the one entry that wins
+        // for the request URL, exactly as `TryGetDomainConfig` hands the middleware
+        // a single `IDomainConfig`.
+        let manifest = crate::manifest::build(groups, &hosts_default_ip);
+        // The interception and PAC set is the dictionary's keys, i.e. the
+        // **top-level** patterns (`GetDomainPatterns()` feeds `CreateProxyPac`): a
+        // child is reached through its parent's entry there, not as a PAC line of
+        // its own. Patterns keep their leading `*`.
+        let mut domains: HashSet<String> = HashSet::new();
+        for node in &manifest {
+            domains.extend(node.patterns().iter().cloned());
         }
-        let fake_names = collect_fake_names(groups);
-        let fake_user_agents = collect_fake_user_agents(groups);
-        let redirects = collect_redirect_destinations(groups);
-        // Blocked host -> reachable substitute hostname (original
-        // `ForwardDestination` + `TlsSni`). Mirrors the official data, where
-        // sites are aliased onto their CDN hostnames.
-        let mut forward: Vec<(String, String)> = Vec::new();
-        for leaf in enabled_projects(groups) {
-            if let Some(fwd) = leaf_local_alias(leaf) {
-                for host in leaf.match_domain_names.split(';') {
-                    let host = host.trim().to_lowercase();
-                    if !host.is_empty() {
-                        forward.push((host, fwd.clone()));
+        // `ListenDomainNames` feeds the hosts file, and the first entry per host
+        // wins (`ToDictionaryIgnoreRepeat` in `ProxyService.Operate`).
+        let mut hosts_entries: Vec<(String, String)> = Vec::new();
+        {
+            let mut seen: HashSet<String> = HashSet::new();
+            for node in &manifest {
+                for (host, ip) in node.listen() {
+                    if seen.insert(host.clone()) {
+                        hosts_entries.push((host.clone(), ip.clone()));
                     }
                 }
             }
         }
-        // Forward targets are connect aliases, not intercept entries: they
-        // must resolve to their real IPs for the MITM upstream, so keep them
-        // out of the interception set (otherwise the hook would answer them
-        // with 127.0.0.1 and the proxy would connect to itself).
-        for (_, target) in &forward {
-            domains.remove(target);
+        // Connect aliases and Redirect destinations are dialled, not intercepted:
+        // answering them with the local address would make the proxy connect to
+        // itself. They are collected from the whole tree, because a child's alias
+        // is used exactly like its parent's.
+        let mut dial_targets: Vec<String> = Vec::new();
+        collect_dial_targets(&manifest, &mut dial_targets);
+        for target in &dial_targets {
+            domains.remove(target.as_str());
             domains.remove(&format!("*.{target}"));
-            let bare = target.strip_prefix("*.").unwrap_or(target);
-            hosts_entries.retain(|(h, _)| h.as_str() != target && h.as_str() != bare);
-        }
-        // A `Redirect` destination is dialled, not intercepted, for exactly the
-        // reason above: answering it with the local address would make the proxy
-        // connect to itself.
-        for (_, dest, _, _) in &redirects {
-            domains.remove(dest.as_str());
-            domains.remove(&format!("*.{dest}"));
-            let bare = dest.strip_prefix("*.").unwrap_or(dest.as_str());
-            hosts_entries.retain(|(h, _)| h.as_str() != dest.as_str() && h.as_str() != bare);
+            let bare = target.strip_prefix("*.").unwrap_or(target.as_str());
+            hosts_entries.retain(|(h, _)| h.as_str() != target.as_str() && h.as_str() != bare);
         }
         *g.domains.write().unwrap() = domains.clone();
-        *g.forward.write().unwrap() = forward.clone();
-        *g.configured_ips.write().unwrap() = configured_ips.clone();
-        *g.fake_names.write().unwrap() = fake_names.clone();
-        *g.fake_user_agents.write().unwrap() = fake_user_agents.clone();
-        *g.redirects.write().unwrap() = redirects.clone();
+        *g.manifest.write().unwrap() = manifest.clone();
         *g.config.write().unwrap() = settings.clone();
         log::info!(
             target: "wtlite_core::proxy",
-            "starting proxy: mode={mode:?} port={} domains={} forward={} configured_ips={} fake_names={} redirects={}",
+            "starting proxy: mode={mode:?} port={} domains={} manifest_entries={}",
             settings.system_proxy_port,
             domains.len(),
-            forward.len(),
-            configured_ips.len(),
-            fake_names.len(),
-            redirects.len()
+            manifest.len()
         );
         if domains.is_empty() {
             log::warn!(
@@ -759,28 +465,23 @@ impl ProxyManager {
         let log_tx = self.log_tx.clone();
         g.log_tx = Some(log_tx.clone());
         // `IgnoreSSLCertVerification` / the original's `TlsIgnoreNameMismatch`:
-        // the patterns that ask for it get a connector that tolerates only the
-        // name mismatch (`ValidateServerCertificate`, L320-L334). Say so once at
-        // startup so the relaxation is visible in the log.
-        let cert_relaxed: Vec<String> = collect_cert_relaxed(groups);
-        if !cert_relaxed.is_empty() {
+        // the entries that ask for it tolerate a name mismatch only
+        // (`ValidateServerCertificate`, L320-L334). Say so once at startup so the
+        // relaxation is visible in the log.
+        let relaxed = cert_relaxed_patterns(&manifest);
+        if !relaxed.is_empty() {
             let msg = format!(
                 "按清单放宽上游证书域名校验（ignore_ssl_cert_verification / 原项目 TlsIgnoreNameMismatch）：{} 等 {} 条模式仅容忍名称不匹配，证书链本身仍校验。",
-                cert_relaxed.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
-                cert_relaxed.len()
+                relaxed.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                relaxed.len()
             );
             log::info!(target: "wtlite_core::proxy", "{msg}");
             let _ = log_tx.send(msg);
         }
-        let cert_relaxed_arc = Arc::new(RwLock::new(cert_relaxed));
         let stats = g.stats.clone();
         let config = g.config.clone();
         let domains_arc = g.domains.clone();
-        let forward_arc = g.forward.clone();
-        let configured_ips_arc = g.configured_ips.clone();
-        let fake_names_arc = g.fake_names.clone();
-        let fake_user_agents_arc = g.fake_user_agents.clone();
-        let redirects_arc = g.redirects.clone();
+        let manifest_arc = g.manifest.clone();
         let cert = self.cert.clone();
         // Root cert is needed by the MITM path (Hosts + DnsIntercept modes).
         let root_for_mitm = cert.root().ok();
@@ -837,13 +538,8 @@ impl ProxyManager {
                     config: config.clone(),
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
-                    forward: forward_arc.clone(),
-                    configured_ips: configured_ips_arc.clone(),
-                    fake_names: fake_names_arc.clone(),
-                    fake_user_agents: fake_user_agents_arc.clone(),
-                    redirects: redirects_arc.clone(),
                     domains: domains_arc.clone(),
-                    cert_relaxed: cert_relaxed_arc.clone(),
+                    manifest: manifest_arc.clone(),
                 })
             })
         } else {
@@ -883,13 +579,8 @@ impl ProxyManager {
                     config: config.clone(),
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
-                    forward: forward_arc.clone(),
-                    configured_ips: configured_ips_arc.clone(),
-                    fake_names: fake_names_arc.clone(),
-                    fake_user_agents: fake_user_agents_arc.clone(),
-                    redirects: redirects_arc.clone(),
                     domains: domains_arc.clone(),
-                    cert_relaxed: cert_relaxed_arc.clone(),
+                    manifest: manifest_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_mitm_on(mitm_listener, rt).await;
@@ -933,14 +624,10 @@ impl ProxyManager {
                 let rt = FwdRuntime {
                     config: config.clone(),
                     domains: domains_arc.clone(),
+                    manifest: manifest_arc.clone(),
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
                     mitm: mitm_rt.clone(),
-                    forward: forward_arc.clone(),
-                    configured_ips: configured_ips_arc.clone(),
-                    fake_user_agents: fake_user_agents_arc.clone(),
-                    redirects: redirects_arc.clone(),
-                    cert_relaxed: cert_relaxed_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -992,14 +679,10 @@ impl ProxyManager {
                 let rt = FwdRuntime {
                     config: config.clone(),
                     domains: domains_arc.clone(),
+                    manifest: manifest_arc.clone(),
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
                     mitm: mitm_rt.clone(),
-                    forward: forward_arc.clone(),
-                    configured_ips: configured_ips_arc.clone(),
-                    fake_user_agents: fake_user_agents_arc.clone(),
-                    redirects: redirects_arc.clone(),
-                    cert_relaxed: cert_relaxed_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -1125,13 +808,8 @@ impl ProxyManager {
                             config: intercept_cfg.clone(),
                             stats: stats.clone(),
                             log_tx: log_tx.clone(),
-                            forward: forward_arc.clone(),
-                            configured_ips: configured_ips_arc.clone(),
-                            fake_names: fake_names_arc.clone(),
-                            fake_user_agents: fake_user_agents_arc.clone(),
-                            redirects: redirects_arc.clone(),
                             domains: domains_arc.clone(),
-                            cert_relaxed: cert_relaxed_arc.clone(),
+                            manifest: manifest_arc.clone(),
                         };
                         tokio::spawn(async move {
                             let _ = run_mitm_on(mitm_listener, rt).await;
@@ -1140,14 +818,10 @@ impl ProxyManager {
                         let rt = FwdRuntime {
                             config: intercept_cfg.clone(),
                             domains: domains_arc.clone(),
+                            manifest: manifest_arc.clone(),
                             stats: stats.clone(),
                             log_tx: log_tx.clone(),
                             mitm: None,
-                            forward: forward_arc.clone(),
-                            configured_ips: configured_ips_arc.clone(),
-                            fake_user_agents: fake_user_agents_arc.clone(),
-                            redirects: redirects_arc.clone(),
-                            cert_relaxed: cert_relaxed_arc.clone(),
                         };
                         tokio::spawn(async move {
                             let _ = run_steered_tunnel_on(mitm_listener, rt).await;
@@ -1158,14 +832,10 @@ impl ProxyManager {
                 let fwd_rt = FwdRuntime {
                     config: intercept_cfg,
                     domains: domains_arc.clone(),
+                    manifest: manifest_arc.clone(),
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
                     mitm: mitm_rt.clone(),
-                    forward: forward_arc.clone(),
-                    configured_ips: configured_ips_arc.clone(),
-                    fake_user_agents: fake_user_agents_arc.clone(),
-                    redirects: redirects_arc.clone(),
-                    cert_relaxed: cert_relaxed_arc.clone(),
                 };
                 let task_fwd = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(fwd_listener, fwd_rt).await;
@@ -1263,11 +933,10 @@ impl Default for ProxyManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_cert_relaxed, collect_fake_names, collect_fake_user_agents,
-        collect_redirect_destinations, is_decrypting_mode, leaf_local_alias, leaf_local_ips,
-        local_decryption_fallback_warning, proxy_bind_ip, should_decrypt_locally, DecryptionSite,
+        is_decrypting_mode, local_decryption_fallback_warning, proxy_bind_ip,
+        should_decrypt_locally, DecryptionSite,
     };
-    use crate::model::{AccelerateProject, AccelerateProjectGroup, ProxyMode, ProxyType};
+    use crate::model::ProxyMode;
     use std::net::IpAddr;
 
     fn loopback() -> IpAddr {
@@ -1315,255 +984,6 @@ mod tests {
         for text in ["", "   ", "not an ip", "127.0.0.1:26561", "256.0.0.1"] {
             assert_eq!(proxy_bind_ip(text), loopback(), "{text:?}");
         }
-    }
-
-    /// A leaf that carries only the fields the manifest lookups read.
-    fn leaf(
-        pattern: &str,
-        fake: Option<&str>,
-        enabled: bool,
-        ignore_cert: bool,
-    ) -> AccelerateProject {
-        AccelerateProject {
-            three_state_enable: Some(enabled),
-            match_domain_names: pattern.to_string(),
-            fake_server_name: fake.map(str::to_string),
-            fake_user_agent: None,
-            port: 0,
-            ignore_ssl_cert_verification: ignore_cert,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn fake_user_agents_follow_the_manifest_gates_and_pattern_order() {
-        let with_agent = AccelerateProject {
-            three_state_enable: Some(true),
-            match_domain_names: "*.a.com;b.com".to_string(),
-            fake_user_agent: Some("Watt/1.0 ${origin}".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            collect_fake_user_agents(&[group(true, vec![with_agent.clone()])]),
-            vec![
-                ("*.a.com".to_string(), "Watt/1.0 ${origin}".to_string()),
-                ("b.com".to_string(), "Watt/1.0 ${origin}".to_string()),
-            ]
-        );
-        // Disabled group and disabled leaf are both skipped, like the other
-        // manifest collectors.
-        assert!(collect_fake_user_agents(&[group(false, vec![with_agent.clone()])]).is_empty());
-        let disabled_leaf = AccelerateProject {
-            three_state_enable: Some(false),
-            ..with_agent.clone()
-        };
-        assert!(collect_fake_user_agents(&[group(true, vec![disabled_leaf])]).is_empty());
-        // An empty template is no template at all.
-        let blank = AccelerateProject {
-            fake_user_agent: Some("   ".to_string()),
-            ..with_agent
-        };
-        assert!(collect_fake_user_agents(&[group(true, vec![blank])]).is_empty());
-    }
-
-    /// `UriBuilder { Scheme = Port == 443 ? https : http, Host =
-    /// ForwardDomainNames, Port }` - only 443 becomes an https destination, and a
-    /// port of 0 is a manifest typo rather than a target.
-    #[test]
-    fn redirect_destinations_take_their_scheme_from_the_port() {
-        let redirect = |port: u16, dest: &str| AccelerateProject {
-            three_state_enable: Some(true),
-            proxy_type: ProxyType::Redirect,
-            match_domain_names: "*.a.com;b.com".to_string(),
-            forward_domain_names: Some(dest.to_string()),
-            port,
-            ..Default::default()
-        };
-        let expected = |dest: &str, port: u16, https: bool| {
-            vec![
-                ("*.a.com".to_string(), dest.to_string(), port, https),
-                ("b.com".to_string(), dest.to_string(), port, https),
-            ]
-        };
-        assert_eq!(
-            collect_redirect_destinations(&[group(
-                true,
-                vec![redirect(443, "Mirror.Example.COM")]
-            )]),
-            expected("mirror.example.com", 443, true)
-        );
-        assert_eq!(
-            collect_redirect_destinations(&[group(true, vec![redirect(8080, "127.0.0.1")])]),
-            expected("127.0.0.1", 8080, false)
-        );
-        // Port 0 and an empty destination are skipped; so is any other proxy type.
-        assert!(
-            collect_redirect_destinations(&[group(true, vec![redirect(0, "x.example")])])
-                .is_empty()
-        );
-        assert!(
-            collect_redirect_destinations(&[group(true, vec![redirect(443, "  ")])]).is_empty()
-        );
-        let local = AccelerateProject {
-            proxy_type: ProxyType::Normal,
-            ..redirect(443, "x.example")
-        };
-        assert!(
-            collect_redirect_destinations(&[group(true, vec![local])]).is_empty(),
-            "a local project's ForwardDomainNames is an alias, not a destination"
-        );
-        // ... and the usual group/leaf gates.
-        assert!(
-            collect_redirect_destinations(&[group(false, vec![redirect(443, "x.example")])])
-                .is_empty()
-        );
-        let disabled_leaf = AccelerateProject {
-            three_state_enable: Some(false),
-            ..redirect(443, "x.example")
-        };
-        assert!(collect_redirect_destinations(&[group(true, vec![disabled_leaf])]).is_empty());
-    }
-
-    fn group(enabled: bool, items: Vec<AccelerateProject>) -> AccelerateProjectGroup {
-        AccelerateProjectGroup {
-            three_state_enable: Some(enabled),
-            items,
-            ..Default::default()
-        }
-    }
-
-    /// A local project's `ForwardDomainNames` is an IP when it parses as one,
-    /// exactly like the original `IDomainConfig.IPAddress`; otherwise it is the
-    /// substitute hostname. A server-accelerated project's value is neither
-    /// (Lite cannot use the server backend).
-    #[test]
-    fn forward_domain_names_are_classified_like_the_original_dto() {
-        let mut pinned = leaf("a.com", None, true, false);
-        pinned.forward_domain_names = Some(" 1.2.3.4 ".to_string());
-        assert_eq!(leaf_local_ips(&pinned), vec![IpAddr::from([1, 2, 3, 4])]);
-        assert_eq!(leaf_local_alias(&pinned), None);
-
-        let mut alias = leaf("a.com", None, true, false);
-        alias.forward_domain_names = Some(" CDN.Example.NET ".to_string());
-        assert!(leaf_local_ips(&alias).is_empty());
-        assert_eq!(
-            leaf_local_alias(&alias),
-            Some("cdn.example.net".to_string())
-        );
-
-        let mut both = leaf("a.com", None, true, false);
-        both.forward_domain_names = Some("1.2.3.4".to_string());
-        both.ip_address = vec![IpAddr::from([1, 2, 3, 4])];
-        assert_eq!(
-            leaf_local_ips(&both),
-            vec![IpAddr::from([1, 2, 3, 4])],
-            "the same IP from both manifest shapes must not be duplicated"
-        );
-
-        let mut server = leaf("a.com", None, true, false);
-        server.proxy_type = ProxyType::ServerAccelerate;
-        server.forward_domain_names = Some("https://accelerator.example.net".to_string());
-        assert!(leaf_local_ips(&server).is_empty());
-        assert_eq!(leaf_local_alias(&server), None);
-    }
-
-    /// The startup warning's judgement, now that it is a function of its own:
-    /// **any** enabled leaf carrying the flag contributes its patterns; a group or
-    /// leaf that is not explicitly enabled is not looked at (`!= Some(true)` rules
-    /// out both `None` and `Some(false)`).
-    #[test]
-    fn the_ignore_certificate_verification_flag_is_read_from_enabled_leaves_only() {
-        assert!(collect_cert_relaxed(&[]).is_empty());
-        assert!(
-            collect_cert_relaxed(&[group(true, vec![leaf("a.com", None, true, false)])]).is_empty()
-        );
-        assert_eq!(
-            collect_cert_relaxed(&[group(true, vec![leaf("a.com", None, true, true)])]),
-            vec!["a.com".to_string()]
-        );
-        // Every enabled leaf's patterns are collected, not just the first one.
-        let both = collect_cert_relaxed(&[group(
-            true,
-            vec![
-                leaf("a.com", None, true, false),
-                leaf("b.com", None, true, true),
-            ],
-        )]);
-        assert_eq!(both, vec!["b.com".to_string()]);
-        // An unenabled group, and an unenabled leaf, are both skipped even when the
-        // flag is set.
-        assert!(
-            collect_cert_relaxed(&[group(false, vec![leaf("a.com", None, true, true)])]).is_empty()
-        );
-        assert!(
-            collect_cert_relaxed(&[group(true, vec![leaf("a.com", None, false, true)])]).is_empty()
-        );
-    }
-
-    /// `collect_fake_names` aggregates the manifest the way the original's
-    /// `AddDomainConfigs` + `SortedDictionary` + `RecursionMatchDomainConfig` do:
-    ///
-    /// - one entry per `MatchDomainNames` pattern;
-    /// - **a project that has children contributes its own patterns too** (they are
-    ///   dictionary keys there), and its children enumerate **before** it, which is
-    ///   how a child overrides the parent it matched in the original;
-    /// - the projects are walked in `DomainPattern.CompareTo` order (`Order`, then
-    ///   fewer segments, then the rightmost labels), not file order - here every
-    ///   project carries `order: 0`, so `e.com` precedes `parent.example.com`;
-    /// - pattern and value are trimmed and lowercased, and an empty pattern or an
-    ///   empty value is dropped;
-    /// - **a repeated pattern yields a repeated entry** (no de-duplication), and
-    ///   `only_enable_proxy_script` is not consulted here at all - it gates the
-    ///   *read* (`manifest_fake_name_for`), not the build.
-    #[test]
-    fn collect_fake_names_keeps_the_manifest_loop_aggregation() {
-        let groups = vec![
-            group(
-                true,
-                vec![
-                    // A project with children contributes through both of them.
-                    AccelerateProject {
-                        three_state_enable: Some(true),
-                        match_domain_names: "parent.example.com".to_string(),
-                        fake_server_name: Some("parent-cdn.example.net".to_string()),
-                        fake_user_agent: None,
-                        port: 0,
-                        items: vec![leaf(
-                            " A.com ;*.B.com",
-                            Some(" CDN.Example.NET "),
-                            true,
-                            false,
-                        )],
-                        ..Default::default()
-                    },
-                    leaf("", Some("empty-pattern.example.net"), true, false),
-                    leaf("c.com", Some("   "), true, false),
-                    leaf("d.com", None, true, false),
-                    leaf("e.com", Some("dup.example.net"), true, false),
-                    leaf("e.com", Some("dup.example.net"), true, false),
-                    leaf("f.com", Some("off-leaf.example.net"), false, false),
-                ],
-            ),
-            group(
-                false,
-                vec![leaf("g.com", Some("off-group.example.net"), true, false)],
-            ),
-        ];
-        assert_eq!(
-            collect_fake_names(&groups),
-            vec![
-                ("e.com".to_string(), "dup.example.net".to_string()),
-                ("e.com".to_string(), "dup.example.net".to_string()),
-                // The parent's subtree: children first (they override the parent for
-                // the URLs they match), then the parent's own pattern.
-                ("a.com".to_string(), "cdn.example.net".to_string()),
-                ("*.b.com".to_string(), "cdn.example.net".to_string()),
-                (
-                    "parent.example.com".to_string(),
-                    "parent-cdn.example.net".to_string()
-                ),
-            ]
-        );
     }
 
     /// The judgement every decryption decision point asks, over its whole input
