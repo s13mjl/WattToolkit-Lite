@@ -97,6 +97,10 @@ pub struct MitmRuntime {
     /// `ForwardDestination`: the request keeps its original Host header while
     /// the TCP/TLS connection targets a different, reachable name).
     pub forward: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    /// Acceleration patterns whose manifest entry sets
+    /// `ignore_ssl_cert_verification` (the original's `TlsIgnoreNameMismatch`):
+    /// a name mismatch on those hosts is tolerated, the chain is still checked.
+    pub cert_relaxed: Arc<RwLock<std::collections::HashSet<String>>>,
     /// Manifest-configured upstream addresses (original
     /// `ReverseProxyConfig.IPAddress`), in manifest order: the first pattern
     /// matching the requested host wins (`domain_matches`, so `*.x.com` keys are
@@ -1128,7 +1132,17 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // and a `2.0` request version, which `RequestVersionOrLower` downgrades.
     // Advertising h2 here was tried and broke GitHub: a no-SNI h2 connection is
     // routed to the api.github.com backend, so `/` answered a JSON 404.
-    let connector = tls_connector();
+    // With the second-level agent on, the original turns certificate validation
+    // off entirely (`=> true`, L111); a manifest entry asking for
+    // `TlsIgnoreNameMismatch` tolerates only the name mismatch (L320-L334).
+    let cert_relaxed = crate::fwd::is_accelerated(host, &rt.cert_relaxed.read().unwrap());
+    let connector = if agent_on {
+        insecure_tls_connector()
+    } else if cert_relaxed {
+        relaxed_tls_connector()
+    } else {
+        tls_connector()
+    };
     // Computed before the budget so a pooled connection can be matched and used
     // without re-running DNS or the endpoint sequence.
     let fake_name = crate::fwd::manifest_fake_name_for(&cfg, &rt.fake_names.read().unwrap(), host)
@@ -1146,7 +1160,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // cover it (e.g. api.github.com) falls through to the SNI attempts below.
     let no_sni_allowed = accelerated && fake_name.is_none();
     let no_sni_tls = if no_sni_allowed {
-        no_sni_connector(host)
+        if agent_on {
+            // Certificate trusted through the agent exactly like the original,
+            // SNI still suppressed.
+            Some(insecure_tls_connector())
+        } else {
+            no_sni_connector(host, cert_relaxed)
+        }
     } else {
         None
     };
@@ -1826,6 +1846,7 @@ pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
 #[derive(Debug)]
 struct NoSniVerifier {
     host: String,
+    tolerate_name_mismatch: bool,
     inner: Arc<WebPkiServerVerifier>,
 }
 
@@ -1840,8 +1861,13 @@ impl ServerCertVerifier for NoSniVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let name = ServerName::try_from(self.host.clone())
             .map_err(|_| rustls::Error::General("invalid no-SNI verify host".into()))?;
-        self.inner
-            .verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+        let result =
+            self.inner
+                .verify_server_cert(end_entity, intermediates, &name, ocsp_response, now);
+        if self.tolerate_name_mismatch {
+            return NameMismatchTolerantVerifier::accept_name_mismatch(result);
+        }
+        result
     }
 
     fn verify_tls12_signature(
@@ -1869,11 +1895,21 @@ impl ServerCertVerifier for NoSniVerifier {
 
 /// Connector that sends no SNI but verifies the upstream certificate against
 /// `verify_host` (the requested domain).
-fn no_sni_connector(verify_host: &str) -> Option<tokio_rustls::TlsConnector> {
+///
+/// `tolerate_name_mismatch` mirrors the original
+/// `ValidateServerCertificate` (`ReverseProxyHttpClientHandler.cs` L320-L334):
+/// with `TlsIgnoreNameMismatch` set by the manifest, a
+/// `RemoteCertificateNameMismatch` is accepted outright - the chain itself is
+/// still validated, every other `SslPolicyError` still rejects.
+fn no_sni_connector(
+    verify_host: &str,
+    tolerate_name_mismatch: bool,
+) -> Option<tokio_rustls::TlsConnector> {
     ensure_crypto_provider();
     let inner = WebPkiServerVerifier::builder(webpki_roots()).build().ok()?;
     let verifier = Arc::new(NoSniVerifier {
         host: verify_host.to_string(),
+        tolerate_name_mismatch,
         inner,
     });
     let config = rustls::ClientConfig::builder()
@@ -1882,6 +1918,161 @@ fn no_sni_connector(verify_host: &str) -> Option<tokio_rustls::TlsConnector> {
         .with_no_client_auth();
     // No ALPN, matching `ConnectAsync`: the upstream leg is HTTP/1.1.
     Some(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+/// `ServerCertVerifier` used when the manifest sets
+/// `ignore_ssl_cert_verification` (the original's `TlsIgnoreNameMismatch`) on an
+/// SNI connection: delegates everything to the webpki verifier and swallows
+/// only the name-mismatch error.
+#[derive(Debug)]
+struct NameMismatchTolerantVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl NameMismatchTolerantVerifier {
+    fn accept_name_mismatch(
+        result: Result<ServerCertVerified, rustls::Error>,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match result {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            other => other,
+        }
+    }
+}
+
+impl ServerCertVerifier for NameMismatchTolerantVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Self::accept_name_mismatch(self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// SNI connector for manifest hosts that tolerate a name mismatch
+/// (`TlsIgnoreNameMismatch`); the chain is still validated against webpki roots.
+fn relaxed_tls_connector() -> tokio_rustls::TlsConnector {
+    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            let inner = WebPkiServerVerifier::builder(webpki_roots())
+                .build()
+                .expect("webpki verifier");
+            let verifier = Arc::new(NameMismatchTolerantVerifier { inner });
+            let config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+        })
+        .clone()
+}
+
+/// Verifier that accepts anything. The original uses
+/// `RemoteCertificateValidationCallback = (…), … => true` on the
+/// second-level-agent path (`ReverseProxyHttpClientHandler.cs` L111), so
+/// whatever the agent's tunnel presents is trusted once the agent is
+/// configured.
+#[derive(Debug)]
+struct AlwaysAcceptVerifier;
+
+impl ServerCertVerifier for AlwaysAcceptVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        use rustls::SignatureScheme::*;
+        vec![
+            RSA_PKCS1_SHA256,
+            RSA_PKCS1_SHA384,
+            RSA_PKCS1_SHA512,
+            ECDSA_NISTP256_SHA256,
+            ECDSA_NISTP384_SHA384,
+            ECDSA_NISTP521_SHA512,
+            RSA_PSS_SHA256,
+            RSA_PSS_SHA384,
+            RSA_PSS_SHA512,
+            ED25519,
+        ]
+    }
+}
+
+/// Connector used when the second-level agent is on: the SNI is still sent,
+/// but the certificate is trusted through the agent exactly like the original.
+pub(crate) fn insecure_tls_connector() -> tokio_rustls::TlsConnector {
+    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            let config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AlwaysAcceptVerifier))
+                .with_no_client_auth();
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+        })
+        .clone()
 }
 
 async fn write_400<W: tokio::io::AsyncWrite + Unpin>(w: &mut W) {
@@ -1916,6 +2107,73 @@ fn sni_candidates<'a>(primary: &'a str, fallback: &'a str) -> Vec<&'a str> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    /// `TlsIgnoreNameMismatch`, verbatim: a certificate the chain accepts but
+    /// that names another host is tolerated; a chain failure is not.
+    #[test]
+    fn the_relaxed_verifier_tolerates_only_a_name_mismatch() {
+        ensure_crypto_provider();
+        let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut rp = rcgen::CertificateParams::new(vec!["wtlite-relax-root".to_string()]).unwrap();
+        rp.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = rp.self_signed(&root_key).unwrap();
+        let root_der = rustls::pki_types::CertificateDer::from(root.der().to_vec());
+        let issuer = rcgen::Issuer::from_ca_cert_der(&root_der, root_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let lp = rcgen::CertificateParams::new(vec!["other.test".to_string()]).unwrap();
+        let leaf = lp.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_der = rustls::pki_types::CertificateDer::from(leaf.der().to_vec());
+
+        let mut store = rustls::RootCertStore::empty();
+        store.add(root_der).unwrap();
+        let inner = WebPkiServerVerifier::builder(Arc::new(store))
+            .build()
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from("github.com".to_string()).unwrap();
+        let now = UnixTime::now();
+
+        let strict = inner.verify_server_cert(&leaf_der, &[], &name, &[], now);
+        assert!(
+            matches!(
+                strict,
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForName
+                        | rustls::CertificateError::NotValidForNameContext { .. }
+                ))
+            ),
+            "expected a name mismatch, got {strict:?}"
+        );
+        let tolerant = NameMismatchTolerantVerifier {
+            inner: inner.clone(),
+        };
+        assert!(tolerant
+            .verify_server_cert(&leaf_der, &[], &name, &[], now)
+            .is_ok());
+
+        // An untrusted chain must still be refused through the tolerant
+        // verifier: a store that holds a different root cannot validate this
+        // leaf, and only the *name* mismatch is tolerated.
+        let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut op = rcgen::CertificateParams::new(vec!["wtlite-other-root".to_string()]).unwrap();
+        op.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let other_root = op.self_signed(&other_key).unwrap();
+        let mut other_store = rustls::RootCertStore::empty();
+        other_store
+            .add(rustls::pki_types::CertificateDer::from(
+                other_root.der().to_vec(),
+            ))
+            .unwrap();
+        let empty_inner = WebPkiServerVerifier::builder(Arc::new(other_store))
+            .build()
+            .unwrap();
+        let untrusted = NameMismatchTolerantVerifier { inner: empty_inner };
+        assert!(
+            untrusted
+                .verify_server_cert(&leaf_der, &[], &name, &[], now)
+                .is_err(),
+            "a broken chain was accepted by the tolerant verifier"
+        );
+    }
 
     #[tokio::test]
     async fn an_upgrade_response_keeps_the_switching_headers() {
@@ -1980,6 +2238,7 @@ mod tests {
                     .collect(),
             )),
             configured_ips: Arc::new(RwLock::new(Vec::new())),
+            cert_relaxed: Arc::new(RwLock::new(std::collections::HashSet::new())),
             fake_names: Arc::new(RwLock::new(
                 fake_names
                     .iter()

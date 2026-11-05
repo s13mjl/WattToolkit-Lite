@@ -879,12 +879,11 @@ async fn dial_by_name(host: &str, port: u16) -> Option<TcpStream> {
 
 /// `dial_upstream`, plus the upstream TLS handshake on top of the tunnel.
 ///
-/// `host` is both the tunnel target and the TLS SNI: every B call site verifies
-/// exactly the name it dials. The certificate is checked by B's own connector
-/// (webpki roots) - deliberate deviation from the original, which turns
-/// verification off on the proxy path (`RemoteCertificateValidationCallback =
-/// (…) => true`, L103-L114) and would thereby punch a hole in the TLS-failure
-/// fallback P0-1 / P0-2a depend on.
+/// `host` is the TLS SNI. The certificate check is decided by the **connector
+/// the caller passes**: strict webpki verification by default; an accepting
+/// connector when the second-level agent is on, mirroring the original, which
+/// disables verification on exactly that path
+/// (`ReverseProxyHttpClientHandler.cs` L103-L114, `=> true`).
 pub(crate) async fn dial_upstream_tls(
     cfg: &ProxySettings,
     addrs: &[SocketAddr],
@@ -2310,38 +2309,38 @@ mod tests {
         );
     }
 
-    /// The agent tunnel is established, yet the upstream certificate is still
-    /// refused: B's own connector verifies it against the webpki roots, so the
-    /// certificate has to fail and the fallback to the next SNI candidate stays
-    /// meaningful. The original disables verification on this path
-    /// (`ReverseProxyHttpClientHandler.cs` L103-L114) and would keep the stream.
+    /// The agent tunnel is established and the upstream certificate outside the
+    /// webpki roots is then **accepted**: the original turns certificate validation
+    /// off on exactly this path (`ReverseCertificateValidationCallback = (…), … =>
+    /// true`, ReverseProxyHttpClientHandler.cs L111), and the 1:1 rewrite does the
+    /// same via `insecure_tls_connector`. Without the agent the same certificate is
+    /// still refused by the strict connector.
     #[tokio::test]
-    async fn an_upstream_certificate_outside_the_webpki_roots_is_still_refused_over_the_agent() {
+    async fn an_upstream_certificate_is_trusted_through_the_agent_like_the_original() {
         let tls = untrusted_tls_upstream().await;
         let (agent_addr, captured) = fake_http_agent(tls).await;
         let cfg = agent_enabled(agent_addr);
+        let dialed = dial_upstream_tls(
+            &cfg,
+            &[],
+            "upstream.test",
+            443,
+            &crate::mitm::insecure_tls_connector(),
+        )
+        .await;
         assert!(
-            dial_upstream_tls(
-                &cfg,
-                &[],
-                "upstream.test",
-                443,
-                &crate::mitm::tls_connector()
-            )
-            .await
-            .is_none(),
-            "an upstream certificate outside the webpki roots was accepted over the agent"
+            dialed.is_some(),
+            "the agent path must accept the upstream certificate, as the original does"
         );
-        // The tunnel itself was established, so the failure above is the
-        // certificate check and not a missing agent path.
+        // The tunnel itself was established through the agent.
         let head = String::from_utf8_lossy(&captured.await.unwrap()).to_string();
         assert!(
             head.starts_with("CONNECT upstream.test:443 HTTP/1.1\r\n"),
             "unexpected agent request: {head}"
         );
 
-        // Unchanged for a disabled agent: the same untrusted upstream is dialled
-        // directly and refused there too.
+        // Unchanged without the agent: the same untrusted upstream is dialled
+        // directly and refused by the strict webpki connector.
         let off = ProxySettings::default();
         assert!(dial_upstream_tls(
             &off,

@@ -154,15 +154,16 @@ async fn run_http_redirect_on(
     }
 }
 
-/// Whether any enabled leaf of the manifest asks for the upstream certificate
-/// verification to be relaxed (the original `TlsIgnoreNameMismatch`).
+/// The acceleration patterns whose manifest leaf asks to tolerate an upstream
+/// name mismatch (`ignore_ssl_cert_verification`, the original's
+/// `TlsIgnoreNameMismatch` consumed by `ValidateServerCertificate`).
 ///
-/// This is the judgement the startup warning applies, verbatim: a group that is not
-/// explicitly enabled is skipped, and inside it a leaf counts only when it is itself
-/// enabled and carries the field. Nothing else consumes the flag - the relaxation is
-/// not implemented.
-fn manifest_asks_to_ignore_cert(groups: &[AccelerateProjectGroup]) -> bool {
-    let mut asks_to_ignore_cert = false;
+/// Same gates the startup check used: a group that is not explicitly enabled is
+/// skipped, and inside it a leaf counts only when it is itself enabled and
+/// carries the flag. Each of the leaf's `match_domain_names` patterns is
+/// collected, so the relaxation applies exactly to that project's hosts.
+fn collect_cert_relaxed(groups: &[AccelerateProjectGroup]) -> Vec<String> {
+    let mut patterns = Vec::new();
     for grp in groups {
         if grp.three_state_enable != Some(true) {
             continue;
@@ -170,12 +171,17 @@ fn manifest_asks_to_ignore_cert(groups: &[AccelerateProjectGroup]) -> bool {
         for proj in &grp.items {
             for leaf in proj.all_leaves() {
                 if leaf.three_state_enable == Some(true) && leaf.ignore_ssl_cert_verification {
-                    asks_to_ignore_cert = true;
+                    for d in leaf.match_domain_names.split(';') {
+                        let d = d.trim().to_lowercase();
+                        if !d.is_empty() {
+                            patterns.push(d);
+                        }
+                    }
                 }
             }
         }
     }
-    asks_to_ignore_cert
+    patterns
 }
 
 /// The manifest's substitute upstream names (original `FakeServerName`): one entry
@@ -614,15 +620,22 @@ impl ProxyManager {
 
         let log_tx = self.log_tx.clone();
         g.log_tx = Some(log_tx.clone());
-        // The manifest's `IgnoreSSLCertVerification` (the original's
-        // `TlsIgnoreNameMismatch`) has no consumer here: the upstream certificate
-        // is always verified. Say so once at startup, so a manifest that asks for
-        // the relaxation cannot look like it is in effect.
-        if manifest_asks_to_ignore_cert(groups) {
-            let msg = "清单要求忽略上游证书校验（ignore_ssl_cert_verification / 原项目 TlsIgnoreNameMismatch）：本程序未实现该校验放宽，上游证书仍按 webpki 根校验。";
-            log::warn!(target: "wtlite_core::proxy", "{msg}");
-            let _ = log_tx.send(msg.to_string());
+        // `IgnoreSSLCertVerification` / the original's `TlsIgnoreNameMismatch`:
+        // the patterns that ask for it get a connector that tolerates only the
+        // name mismatch (`ValidateServerCertificate`, L320-L334). Say so once at
+        // startup so the relaxation is visible in the log.
+        let cert_relaxed: std::collections::HashSet<String> =
+            collect_cert_relaxed(groups).into_iter().collect();
+        if !cert_relaxed.is_empty() {
+            let msg = format!(
+                "按清单放宽上游证书域名校验（ignore_ssl_cert_verification / 原项目 TlsIgnoreNameMismatch）：{} 等 {} 条模式仅容忍名称不匹配，证书链本身仍校验。",
+                cert_relaxed.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                cert_relaxed.len()
+            );
+            log::info!(target: "wtlite_core::proxy", "{msg}");
+            let _ = log_tx.send(msg);
         }
+        let cert_relaxed_arc = Arc::new(RwLock::new(cert_relaxed));
         let stats = g.stats.clone();
         let config = g.config.clone();
         let domains_arc = g.domains.clone();
@@ -689,6 +702,7 @@ impl ProxyManager {
                     configured_ips: configured_ips_arc.clone(),
                     fake_names: fake_names_arc.clone(),
                     domains: domains_arc.clone(),
+                    cert_relaxed: cert_relaxed_arc.clone(),
                 })
             })
         } else {
@@ -732,6 +746,7 @@ impl ProxyManager {
                     configured_ips: configured_ips_arc.clone(),
                     fake_names: fake_names_arc.clone(),
                     domains: domains_arc.clone(),
+                    cert_relaxed: cert_relaxed_arc.clone(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_mitm_on(mitm_listener, rt).await;
@@ -965,6 +980,7 @@ impl ProxyManager {
                             configured_ips: configured_ips_arc.clone(),
                             fake_names: fake_names_arc.clone(),
                             domains: domains_arc.clone(),
+                            cert_relaxed: cert_relaxed_arc.clone(),
                         };
                         tokio::spawn(async move {
                             let _ = run_mitm_on(mitm_listener, rt).await;
@@ -1090,9 +1106,9 @@ impl Default for ProxyManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_fake_names, is_decrypting_mode, leaf_local_alias, leaf_local_ips,
-        local_decryption_fallback_warning, manifest_asks_to_ignore_cert, proxy_bind_ip,
-        should_decrypt_locally, DecryptionSite,
+        collect_cert_relaxed, collect_fake_names, is_decrypting_mode, leaf_local_alias,
+        leaf_local_ips, local_decryption_fallback_warning, proxy_bind_ip, should_decrypt_locally,
+        DecryptionSite,
     };
     use crate::model::{AccelerateProject, AccelerateProjectGroup, ProxyMode, ProxyType};
     use std::net::IpAddr;
@@ -1204,38 +1220,36 @@ mod tests {
     }
 
     /// The startup warning's judgement, now that it is a function of its own:
-    /// **any** enabled leaf carrying the flag makes it true; a group or leaf that is
-    /// not explicitly enabled is not looked at (`!= Some(true)` rules out both
-    /// `None` and `Some(false)`), and the flag is read nowhere else.
+    /// **any** enabled leaf carrying the flag contributes its patterns; a group or
+    /// leaf that is not explicitly enabled is not looked at (`!= Some(true)` rules
+    /// out both `None` and `Some(false)`).
     #[test]
     fn the_ignore_certificate_verification_flag_is_read_from_enabled_leaves_only() {
-        assert!(!manifest_asks_to_ignore_cert(&[]));
-        assert!(!manifest_asks_to_ignore_cert(&[group(
-            true,
-            vec![leaf("a.com", None, true, false)]
-        )]));
-        assert!(manifest_asks_to_ignore_cert(&[group(
-            true,
-            vec![leaf("a.com", None, true, true)]
-        )]));
-        // The judgement is "any", not "the first one".
-        assert!(manifest_asks_to_ignore_cert(&[group(
+        assert!(collect_cert_relaxed(&[]).is_empty());
+        assert!(
+            collect_cert_relaxed(&[group(true, vec![leaf("a.com", None, true, false)])]).is_empty()
+        );
+        assert_eq!(
+            collect_cert_relaxed(&[group(true, vec![leaf("a.com", None, true, true)])]),
+            vec!["a.com".to_string()]
+        );
+        // Every enabled leaf's patterns are collected, not just the first one.
+        let both = collect_cert_relaxed(&[group(
             true,
             vec![
                 leaf("a.com", None, true, false),
-                leaf("b.com", None, true, true)
-            ]
-        )]));
+                leaf("b.com", None, true, true),
+            ],
+        )]);
+        assert_eq!(both, vec!["b.com".to_string()]);
         // An unenabled group, and an unenabled leaf, are both skipped even when the
         // flag is set.
-        assert!(!manifest_asks_to_ignore_cert(&[group(
-            false,
-            vec![leaf("a.com", None, true, true)]
-        )]));
-        assert!(!manifest_asks_to_ignore_cert(&[group(
-            true,
-            vec![leaf("a.com", None, false, true)]
-        )]));
+        assert!(
+            collect_cert_relaxed(&[group(false, vec![leaf("a.com", None, true, true)])]).is_empty()
+        );
+        assert!(
+            collect_cert_relaxed(&[group(true, vec![leaf("a.com", None, false, true)])]).is_empty()
+        );
     }
 
     /// `collect_fake_names` keeps the manifest loop's aggregation, verbatim - what
