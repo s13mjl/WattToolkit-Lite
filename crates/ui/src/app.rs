@@ -68,6 +68,9 @@ pub struct App {
     pub platform_leaves: HashMap<String, isize>,
     pub services_leaves: HashMap<String, isize>,
     pub actions: Vec<Action>,
+    /// Last text written to the status bar, so the clock only repaints when a
+    /// second actually ticks over.
+    pub status_clock: String,
 }
 
 impl Drop for App {
@@ -136,6 +139,7 @@ impl App {
             platform_leaves: HashMap::new(),
             services_leaves: HashMap::new(),
             actions: Vec::new(),
+            status_clock: String::new(),
         })
     }
 
@@ -234,6 +238,32 @@ impl App {
         if let Some(err) = start_err {
             self.push_log(format!("[ERROR] 启动加速失败: {err}"));
             self.toast(format!("启动加速失败: {err}"));
+        }
+
+        // `ProxyService.AccelerateTime` + its 1 s timer: `ToDisplayString` is
+        // `{floor(TotalHours):00}:{Minutes:00}:{Seconds:00}` (BD.Common).
+        let status = if self.proxy.is_running() {
+            match self.proxy.started_at() {
+                Some(started) => {
+                    let secs = started.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+                    format!(
+                        "运行中 {:02}:{:02}:{:02}",
+                        secs / 3600,
+                        (secs / 60) % 60,
+                        secs % 60
+                    )
+                }
+                None => "运行中".to_string(),
+            }
+        } else {
+            "已停止".to_string()
+        };
+        if status != self.status_clock {
+            unsafe {
+                win32::set_text(self.ui.status, &status);
+                win32::invalidate(self.ui.status);
+            }
+            self.status_clock = status;
         }
 
         if self.main_tab == MainTab::Accelerator

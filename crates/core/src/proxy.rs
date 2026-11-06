@@ -487,6 +487,11 @@ impl ProxyManager {
         self.inner.lock().unwrap().running
     }
 
+    /// When the current acceleration run started (`ProxyService._StartAccelerateTime`).
+    pub fn started_at(&self) -> Option<SystemTime> {
+        self.inner.lock().unwrap().started_at
+    }
+
     pub fn current_mode(&self) -> Option<ProxyMode> {
         self.inner.lock().unwrap().mode
     }
