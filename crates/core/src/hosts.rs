@@ -1,9 +1,12 @@
 //! Hosts file management, mirroring the original HostsFileServiceImpl.
 //!
 //! Uses marker blocks in the system hosts file so entries can be added and
-//! removed atomically. The original uses "Steam++" markers; this secondary
-//! development uses its own "WattToolkit-Lite" markers to avoid clobbering
-//! the upstream app's entries.
+//! removed atomically. The markers are the original's (`HostsFileServiceImpl`
+//! L129-L132: `# Steam++ Start`/`End` and the Backup pair): the original's
+//! `ContainsHostsByTag`/`RemoveHostsByTag` look for exactly those lines, so a
+//! differently named block would survive it and two blocks would fight over the
+//! same names. A block written by an earlier build of this program is recognised
+//! and replaced.
 //!
 //! Entries that already existed for a managed domain are moved into a backup
 //! block (like the original) and restored when acceleration stops, so starting
@@ -14,10 +17,16 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-const MARK_START: &str = "# WattToolkit-Lite Start";
-const MARK_END: &str = "# WattToolkit-Lite End";
-const BACKUP_MARK_START: &str = "# WattToolkit-Lite Backup Start";
-const BACKUP_MARK_END: &str = "# WattToolkit-Lite Backup End";
+const MARK_START: &str = "# Steam++ Start";
+const MARK_END: &str = "# Steam++ End";
+const BACKUP_MARK_START: &str = "# Steam++ Backup Start";
+const BACKUP_MARK_END: &str = "# Steam++ Backup End";
+/// Blocks written by earlier builds of this program: recognised so an upgrade
+/// replaces them instead of leaving a second block behind.
+const LEGACY_MARK_START: &str = "# WattToolkit-Lite Start";
+const LEGACY_MARK_END: &str = "# WattToolkit-Lite End";
+const LEGACY_BACKUP_MARK_START: &str = "# WattToolkit-Lite Backup Start";
+const LEGACY_BACKUP_MARK_END: &str = "# WattToolkit-Lite Backup End";
 
 /// The original uses `Environment.SystemDirectory` (normally
 /// `C:\Windows\System32`); `%SystemRoot%` is the equivalent without a Win32
@@ -71,6 +80,29 @@ fn read_hosts_at(path: &Path) -> Option<String> {
 /// Read the hosts file content (best effort).
 pub fn read_hosts() -> Option<String> {
     read_hosts_at(&hosts_file_path())
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum MarkKind {
+    MainStart,
+    MainEnd,
+    BackupStart,
+    BackupEnd,
+}
+
+/// Which block boundary this line is, whichever marker generation wrote it.
+fn mark_kind(line: &str) -> Option<MarkKind> {
+    if is_mark(line, MARK_START) || is_mark(line, LEGACY_MARK_START) {
+        Some(MarkKind::MainStart)
+    } else if is_mark(line, MARK_END) || is_mark(line, LEGACY_MARK_END) {
+        Some(MarkKind::MainEnd)
+    } else if is_mark(line, BACKUP_MARK_START) || is_mark(line, LEGACY_BACKUP_MARK_START) {
+        Some(MarkKind::BackupStart)
+    } else if is_mark(line, BACKUP_MARK_END) || is_mark(line, LEGACY_BACKUP_MARK_END) {
+        Some(MarkKind::BackupEnd)
+    } else {
+        None
+    }
 }
 
 fn is_mark(line: &str, mark: &str) -> bool {
@@ -162,9 +194,12 @@ fn write_hosts_at(path: &Path, text: &str) -> Result<(), String> {
 /// Whether our marker block is present in the hosts file.
 pub fn contains_by_tag() -> bool {
     match read_hosts() {
-        Some(content) => content
-            .lines()
-            .any(|line| is_mark(line, MARK_START) || is_mark(line, MARK_END)),
+        Some(content) => content.lines().any(|line| {
+            matches!(
+                mark_kind(line),
+                Some(MarkKind::MainStart | MarkKind::MainEnd)
+            )
+        }),
         None => false,
     }
 }
@@ -194,11 +229,14 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
         let line = raw.trim_end_matches('\r').to_string();
         match phase {
             Phase::Main => {
-                if is_mark(&line, MARK_START) {
+                if mark_kind(&line) == Some(MarkKind::MainStart) {
                     phase = Phase::Block;
-                } else if is_mark(&line, BACKUP_MARK_START) {
+                } else if mark_kind(&line) == Some(MarkKind::BackupStart) {
                     phase = Phase::Backup;
-                } else if is_mark(&line, MARK_END) || is_mark(&line, BACKUP_MARK_END) {
+                } else if matches!(
+                    mark_kind(&line),
+                    Some(MarkKind::MainEnd | MarkKind::BackupEnd)
+                ) {
                     // Stray end marker: do not copy it.
                 } else if let Some(domains) = line_domains(&line) {
                     if domains.iter().any(|domain| managed.contains(domain)) {
@@ -211,13 +249,19 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
                 }
             }
             Phase::Block => {
-                if is_mark(&line, MARK_END) {
+                if matches!(
+                    mark_kind(&line),
+                    Some(MarkKind::MainEnd | MarkKind::BackupEnd)
+                ) {
                     phase = Phase::Main;
                 }
                 // Everything inside our block is regenerated.
             }
             Phase::Backup => {
-                if is_mark(&line, BACKUP_MARK_END) {
+                if matches!(
+                    mark_kind(&line),
+                    Some(MarkKind::MainEnd | MarkKind::BackupEnd)
+                ) {
                     phase = Phase::Main;
                 } else if let Some(domains) = line_domains(&line) {
                     if domains.iter().any(|domain| managed.contains(domain)) {
@@ -279,23 +323,32 @@ fn remove_hosts_at(path: &Path) -> Result<(), String> {
         let line = raw.trim_end_matches('\r').to_string();
         match phase {
             Phase::Main => {
-                if is_mark(&line, MARK_START) {
+                if mark_kind(&line) == Some(MarkKind::MainStart) {
                     phase = Phase::Block;
-                } else if is_mark(&line, BACKUP_MARK_START) {
+                } else if mark_kind(&line) == Some(MarkKind::BackupStart) {
                     phase = Phase::Backup;
-                } else if is_mark(&line, MARK_END) || is_mark(&line, BACKUP_MARK_END) {
+                } else if matches!(
+                    mark_kind(&line),
+                    Some(MarkKind::MainEnd | MarkKind::BackupEnd)
+                ) {
                     // Stray end marker.
                 } else {
                     main_lines.push(line);
                 }
             }
             Phase::Block => {
-                if is_mark(&line, MARK_END) {
+                if matches!(
+                    mark_kind(&line),
+                    Some(MarkKind::MainEnd | MarkKind::BackupEnd)
+                ) {
                     phase = Phase::Main;
                 }
             }
             Phase::Backup => {
-                if is_mark(&line, BACKUP_MARK_END) {
+                if matches!(
+                    mark_kind(&line),
+                    Some(MarkKind::MainEnd | MarkKind::BackupEnd)
+                ) {
                     phase = Phase::Main;
                 } else {
                     push_unique(&mut backup_lines, &mut seen, line);
@@ -479,6 +532,25 @@ mod tests {
         let text = read_hosts_at(&path).unwrap();
         assert!(text.contains("127.0.0.1 localhost"), "{text}");
         assert!(text.contains("127.0.0.1 example.com"), "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+    /// A block written by an earlier build is replaced rather than left beside the
+    /// new one, and the output carries the original's markers so the original can
+    /// clean it up too.
+    #[test]
+    fn a_legacy_block_is_replaced_with_the_originals_markers() {
+        let path = temp_hosts();
+        write_hosts_at(
+            &path,
+            "# header\n# WattToolkit-Lite Start\n127.0.0.1 old.test\n# WattToolkit-Lite End\n",
+        )
+        .unwrap();
+        update_hosts_at(&path, &[("new.test".to_string(), "1.2.3.4".to_string())]).unwrap();
+        let content = read_hosts_at(&path).unwrap();
+        assert!(content.contains(MARK_START), "{content}");
+        assert!(content.contains("1.2.3.4 new.test"), "{content}");
+        assert!(!content.contains("old.test"), "{content}");
+        assert!(!content.contains("WattToolkit-Lite Start"), "{content}");
         let _ = std::fs::remove_file(&path);
     }
 }
