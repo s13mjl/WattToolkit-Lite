@@ -767,15 +767,22 @@ pub fn write_request_head_version(
         let value: &str = if kl == "cookie" { v.trim() } else { v };
         push_header_value(&mut merged, &kl, name, value);
     }
-    for (lower, name, values) in merged {
-        let separator = if lower == "cookie" {
-            "; "
-        } else if lower == "user-agent" {
-            " "
-        } else {
-            ", "
-        };
-        out.extend_from_slice(format!("{name}: {}\r\n", values.join(separator)).as_bytes());
+    // .NET serializes the request headers first and the content headers
+    // (Content-Type and friends) last, each group in insertion order.
+    for content_group in [false, true] {
+        for (lower, name, values) in &merged {
+            if is_content_header(lower) != content_group {
+                continue;
+            }
+            let separator = if lower == "cookie" {
+                "; "
+            } else if lower == "user-agent" {
+                " "
+            } else {
+                ", "
+            };
+            out.extend_from_slice(format!("{name}: {}\r\n", values.join(separator)).as_bytes());
+        }
     }
     // .NET writes `Content-Length: 0` when a method that must carry a body has no
     // content (`HttpConnection`'s request writer, `HttpMethod.MustHaveRequestBody`),
@@ -3695,6 +3702,43 @@ mod tests {
         assert!(h2_path_rejected("GET", "foo"));
         assert!(h2_path_rejected("CONNECT", "foo:443"));
         assert!(h2_path_rejected("CONNECT", "/a"));
+    }
+
+    /// .NET writes content headers after every request header; insertion order
+    /// inside each group is kept.
+    #[test]
+    fn request_content_headers_are_written_last() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("x-a".to_string(), "1".to_string()),
+                ("Content-Language".to_string(), "en".to_string()),
+                ("x-b".to_string(), "2".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        let order: Vec<&str> = wire
+            .lines()
+            .skip(1)
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split(':').next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "Host",
+                "x-a",
+                "x-b",
+                "Content-Type",
+                "Content-Language",
+                "Content-Length"
+            ],
+            "{wire}"
+        );
     }
 
     #[test]
