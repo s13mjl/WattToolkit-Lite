@@ -1381,7 +1381,7 @@ pub async fn stream_response_body_decoded_with_trailers<
 /// Kestrel's generated response-header bit order (`HttpResponseHeaders`),
 /// starting after Connection/Content-Type/Date/Server. Content-Length and
 /// Connection are written before it; unknown headers follow in insertion order.
-const KNOWN_RESPONSE_ORDER: [&str; 34] = [
+pub(crate) const KNOWN_RESPONSE_ORDER: [&str; 34] = [
     "accept-ranges",
     "access-control-allow-credentials",
     "access-control-allow-headers",
@@ -1420,7 +1420,12 @@ const KNOWN_RESPONSE_ORDER: [&str; 34] = [
 
 /// Append every value of one header, one line per value (Kestrel writes
 /// repeated response headers as separate lines). Returns whether any existed.
-fn append_header_values(out: &mut Vec<u8>, head: &ResponseHead, lower: &str, name: &str) -> bool {
+pub(crate) fn append_header_values(
+    out: &mut Vec<u8>,
+    head: &ResponseHead,
+    lower: &str,
+    name: &str,
+) -> bool {
     let mut found = false;
     for (k, v) in &head.headers {
         if k.eq_ignore_ascii_case(lower) {

@@ -1709,23 +1709,43 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
     writer: &mut W,
     head: &http1::ResponseHead,
 ) -> Result<(), ()> {
+    // Kestrel writes the upgrade's `Connection: Upgrade` first, then Date, the
+    // known-header block with `Upgrade` in its slot, and unknown headers last
+    // (probe-confirmed 101 order).
     let mut out = Vec::new();
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
+    out.extend_from_slice(b"Connection: Upgrade\r\n");
+    http1::append_header_values(&mut out, head, "content-type", "Content-Type");
+    if !http1::append_header_values(&mut out, head, "date", "Date") {
+        out.extend_from_slice(format!("Date: {}\r\n", http1::http_date_now()).as_bytes());
+    }
+    http1::append_header_values(&mut out, head, "server", "Server");
+    for lower in http1::KNOWN_RESPONSE_ORDER {
+        if lower == "upgrade" {
+            http1::append_header_values(&mut out, head, lower, "Upgrade");
+            continue;
+        }
+        if http1::is_excluded_header(lower) {
+            continue;
+        }
+        let name = http1::canonical_header_name(lower).unwrap_or(lower);
+        http1::append_header_values(&mut out, head, lower, name);
+    }
     for (key, value) in &head.headers {
-        if http1::is_excluded_header(key) && !key.eq_ignore_ascii_case("upgrade") {
+        let lower = key.to_lowercase();
+        if http1::is_excluded_header(&lower)
+            || lower == "content-length"
+            || lower == "content-type"
+            || lower == "date"
+            || lower == "server"
+            || http1::KNOWN_RESPONSE_ORDER.contains(&lower.as_str())
+        {
             continue;
         }
         let name = http1::canonical_header_name(key).unwrap_or(key.as_str());
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    if !head
-        .headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("Date"))
-    {
-        out.extend_from_slice(format!("Date: {}\r\n", http1::http_date_now()).as_bytes());
-    }
-    out.extend_from_slice(b"Connection: Upgrade\r\n\r\n");
+    out.extend_from_slice(b"\r\n");
     writer.write_all(&out).await.map_err(|_| ())?;
     writer.flush().await.map_err(|_| ())
 }
@@ -2377,22 +2397,40 @@ mod tests {
             status: 101,
             reason: "Switching Protocols".to_string(),
             headers: vec![
-                ("Upgrade".to_string(), "websocket".to_string()),
-                ("Connection".to_string(), "Upgrade".to_string()),
                 ("Sec-WebSocket-Accept".to_string(), "abc".to_string()),
+                ("Set-Cookie".to_string(), "a=b".to_string()),
+                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Upgrade".to_string(), "websocket".to_string()),
+                ("Cache-Control".to_string(), "no-cache".to_string()),
+                ("x-unknown".to_string(), "u1".to_string()),
             ],
         };
         let mut out = Vec::new();
         write_upgrade_head(&mut out, &head).await.unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        let names: Vec<&str> = text
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split(':').next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "HTTP/1.1 101 Switching Protocols",
+                "Connection",
+                "Date",
+                "Cache-Control",
+                "Set-Cookie",
+                "Upgrade",
+                "Sec-WebSocket-Accept",
+                "x-unknown",
+            ],
             "{text}"
         );
+        assert!(text.contains("Connection: Upgrade\r\n"), "{text}");
         assert!(text.contains("Upgrade: websocket\r\n"), "{text}");
-        assert!(text.contains("Sec-WebSocket-Accept: abc\r\n"), "{text}");
         assert_eq!(text.matches("Connection:").count(), 1, "{text}");
-        assert!(text.ends_with("Connection: Upgrade\r\n\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
     }
 
     /// A `MitmRuntime` for tests.
