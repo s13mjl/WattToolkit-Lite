@@ -695,7 +695,13 @@ pub fn write_request_head_version(
     // port - so the upstream Host header is always the bare host name, whatever
     // port is dialled. (The absolute-form request line keeps the host too; only
     // the scheme there depends on the port.)
-    let host_value = host.to_string();
+    // `Uri.Host` keeps the brackets of an IPv6 literal, so the Host header
+    // carries them too (`[::1]`), while the dial host does not.
+    let host_value = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     // `read_request` de-chunks a chunked body before returning. Forwarding the
     // original `Transfer-Encoding: chunked` alongside that decoded body would
     // make the upstream parse the body as chunk framing (GitHub answers every
@@ -3739,6 +3745,20 @@ mod tests {
             ],
             "{wire}"
         );
+    }
+
+    /// `Uri.Host` keeps the brackets of an IPv6 literal; the Host header does
+    /// too, while the dial target stays bare.
+    #[test]
+    fn an_ipv6_host_is_written_in_brackets() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "::1", 8080, false)).unwrap();
+        assert!(wire.contains("\r\nHost: [::1]\r\n"), "{wire}");
     }
 
     #[test]
