@@ -887,7 +887,32 @@ pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Un
     head: &ResponseHead,
     request_method: &str,
 ) -> Result<(bool, u64), ()> {
-    stream_response_body_inner(reader, writer, head, request_method, false, None).await
+    stream_response_body_inner(reader, writer, head, request_method, false, None, None).await
+}
+
+/// Like `stream_response_body`, but for a request whose client-connection
+/// semantics are known: Kestrel writes `Connection: close`/`keep-alive` from
+/// the client's own connection state, and re-chunks a close-delimited body for
+/// an HTTP/1.1 client so the connection can stay alive.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_response_body_for_client<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    head: &ResponseHead,
+    request_method: &str,
+    http10: bool,
+    client_close: bool,
+) -> Result<(bool, u64), ()> {
+    stream_response_body_inner(
+        reader,
+        writer,
+        head,
+        request_method,
+        false,
+        None,
+        Some((http10, client_close)),
+    )
+    .await
 }
 
 /// Like `stream_response_body`, but a chunked body is **decoded**: only the
@@ -903,7 +928,7 @@ pub async fn stream_response_body_decoded<R: AsyncReadExt + Unpin, W: AsyncWrite
     head: &ResponseHead,
     request_method: &str,
 ) -> Result<(bool, u64), ()> {
-    stream_response_body_inner(reader, writer, head, request_method, true, None).await
+    stream_response_body_inner(reader, writer, head, request_method, true, None, None).await
 }
 
 /// Like `stream_response_body_decoded`, but also returns the chunked trailer
@@ -926,6 +951,7 @@ pub async fn stream_response_body_decoded_with_trailers<
         request_method,
         true,
         Some(&mut trailers),
+        None,
     )
     .await?;
     Ok((keep, moved, trailers))
@@ -938,6 +964,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     request_method: &str,
     decode_chunked: bool,
     mut trailers: Option<&mut Vec<(String, String)>>,
+    client: Option<(bool, bool)>,
 ) -> Result<(bool, u64), ()> {
     // Every byte this function hands to the client is traffic, exactly what the
     // original's `FlowAnalyzeStream` counts on the connection; the counter is the
@@ -962,21 +989,25 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
     });
     // YARP strips the upstream `Connection` header before the response reaches
-    // the client, and Kestrel keeps the client connection unless the client
-    // asked to close. This relay writes the body in the upstream's own framing,
-    // so the client can only be kept when the body has a length of its own: a
-    // close-delimited body ends at EOF, and keeping the connection would leave
-    // the client without an end marker. Upstream close therefore never closes
-    // the client; an unframed body always does.
+    // the client; Kestrel then writes the connection headers from the *client's*
+    // state. A close-delimited body cannot mark its end without closing, so an
+    // HTTP/1.1 client gets it re-chunked (Kestrel's own behavior) while an
+    // HTTP/1.0 client keeps the close-delimited shape.
     let framed = response_is_framed(head, request_method);
-    let keep_alive = framed;
+    let (http10, client_close) = client.unwrap_or((false, false));
+    let chunk_unframed = client.is_some() && !framed && !http10;
+    let keep_alive = match client {
+        Some(_) if client_close => false,
+        Some(_) => framed || chunk_unframed,
+        None => framed,
+    };
 
     // Write the response head to the client.
     let mut out = Vec::new();
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
     for (k, v) in &head.headers {
         let kl = k.to_lowercase();
-        // A bodyless response never carries chunk framing, even if the origin
+        // A bodyless status never carries chunk framing, even if the origin
         // advertised it; Kestrel/YARP strip that header and write no body.
         if kl == "transfer-encoding" && (!chunked || bodyless) {
             continue;
@@ -986,8 +1017,9 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if kl == "content-length" && chunked {
             continue;
         }
-        // `HttpTransformer`: a bodyless status carries no `Content-Length: 0`.
-        if kl == "content-length" && status_bodyless && v.trim() == "0" {
+        // Kestrel omits Content-Length entirely on 204/304/1xx; a 205 response
+        // is required to carry `Content-Length: 0`.
+        if kl == "content-length" && status_bodyless && head.status != 205 {
             continue;
         }
         // YARP's excluded set; chunked framing is re-added by the branch above.
@@ -995,6 +1027,14 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             continue;
         }
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    if head.status == 205
+        && !head
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+    {
+        out.extend_from_slice(b"Content-Length: 0\r\n");
     }
     // Kestrel adds the response date automatically; a relayed response that
     // already carries one keeps the origin's value.
@@ -1005,7 +1045,12 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     {
         out.extend_from_slice(format!("Date: {}\r\n", http_date_now()).as_bytes());
     }
-    if !keep_alive {
+    if chunk_unframed {
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    }
+    if client.is_some() && http10 && keep_alive {
+        out.extend_from_slice(b"Connection: keep-alive\r\n");
+    } else if !keep_alive {
         out.extend_from_slice(b"Connection: close\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -1026,6 +1071,8 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if len > 0 {
             stream_exact_n(&mut reader, &mut writer, len).await?;
         }
+    } else if chunk_unframed {
+        relay_chunked_encode(&mut reader, &mut writer).await?;
     } else {
         // No framing: the body runs until the upstream closes.
         let mut buf = vec![0u8; 64 * 1024];
@@ -1135,6 +1182,28 @@ async fn relay_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
 }
 
 /// Relay one chunked body as decoded entity bytes: chunk sizes, CRLFs and
+/// Re-frame a close-delimited body as HTTP/1.1 chunked, which is what Kestrel
+/// does when the response has no length of its own.
+async fn relay_chunked_encode<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), ()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = read_body(reader, &mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(format!("{n:x}\r\n").as_bytes())
+            .await
+            .map_err(|_| ())?;
+        writer.write_all(&buf[..n]).await.map_err(|_| ())?;
+        writer.write_all(b"\r\n").await.map_err(|_| ())?;
+    }
+    writer.write_all(b"0\r\n\r\n").await.map_err(|_| ())
+}
+
 /// trailers are consumed but not forwarded.
 async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
@@ -1860,10 +1929,11 @@ mod tests {
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
     }
 
-    /// YARP treats 205 as bodyless and drops a `Content-Length: 0` from bodyless
-    /// statuses before Kestrel writes the response.
+    /// Kestrel treats 205 as bodyless but still writes `Content-Length: 0`
+    /// (RFC 7231 requires zero length); the probe of a minimal Kestrel app
+    /// confirms it.
     #[tokio::test]
-    async fn a_205_response_is_bodyless_and_drops_a_zero_length() {
+    async fn a_205_response_is_bodyless_and_carries_zero_length() {
         let mut reader: &[u8] = b"ignored";
         let mut writer = Vec::new();
         let head = response_head(205, &[("Content-Length", "0")]);
@@ -1873,7 +1943,7 @@ mod tests {
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
         assert!(text.starts_with("HTTP/1.1 205 "), "{text}");
-        assert!(!text.to_lowercase().contains("content-length"), "{text}");
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
         assert!(!text.contains("ignored"), "{text}");
     }
 
@@ -1891,6 +1961,57 @@ mod tests {
         let text = String::from_utf8_lossy(&writer);
         assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
         assert!(text.ends_with("\r\n\r\n"), "{text}");
+    }
+
+    /// Kestrel re-chunks a close-delimited body for an HTTP/1.1 client, so the
+    /// client connection can stay alive without an end-of-connection marker.
+    #[tokio::test]
+    async fn an_unframed_body_is_chunked_for_an_http11_client() {
+        let mut reader: &[u8] = b"hello";
+        let mut writer = Vec::new();
+        let head = response_head(200, &[]);
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("Transfer-Encoding: chunked\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("connection:"), "{text}");
+    }
+
+    /// Kestrel echoes the client's connection intent: an HTTP/1.1 close request
+    /// and a default HTTP/1.0 request both get `Connection: close`, while an
+    /// HTTP/1.0 keep-alive request gets `Connection: keep-alive`.
+    #[tokio::test]
+    async fn the_client_connection_intent_is_echoed() {
+        let cases = [
+            (false, true, "Connection: close", false),
+            (true, true, "Connection: close", false),
+            (true, false, "Connection: keep-alive", true),
+        ];
+        for (http10, client_close, expected, keep) in cases {
+            let mut reader: &[u8] = b"ok";
+            let mut writer = Vec::new();
+            let head = response_head(200, &[("Content-Length", "2")]);
+            let result = stream_response_body_for_client(
+                &mut reader,
+                &mut writer,
+                &head,
+                "GET",
+                http10,
+                client_close,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.0, keep, "http10={http10} close={client_close}");
+            let text = String::from_utf8_lossy(&writer);
+            assert!(
+                text.contains(&format!("\r\n{expected}\r\n")),
+                "http10={http10} close={client_close}: {text}"
+            );
+        }
     }
 
     /// HTTP/2 may split cookies over several `cookie` headers; the h1 upstream

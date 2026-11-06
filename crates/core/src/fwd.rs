@@ -214,7 +214,8 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         // Every absolute-form request is forwarded, whatever its method: the
         // original Kestrel/YARP pipeline has no method allowlist, and a proxy that
         // answered PUT/PATCH/DELETE/OPTIONS with 400 would break APIs that use them.
-        let keep_alive = handle_http_body(&mut tcp, req, Some(framing), &rt, http10).await?;
+        let keep_alive =
+            handle_http_body(&mut tcp, req, Some(framing), &rt, http10, client_close).await?;
         // Kestrel keeps an HTTP/1.1 connection open for the next request unless
         // the client sent `Connection: close` or the response closed it. The local
         // PAC/302/500 answers carry a length and report true; the 502 does not and
@@ -2446,7 +2447,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let (req, framing, _) = http1::read_request_head(&mut server).await.unwrap();
             assert_eq!(framing, http1::BodyFraming::Length(5));
-            handle_http_body(&mut server, req, Some(framing), &rt, false)
+            handle_http_body(&mut server, req, Some(framing), &rt, false, false)
                 .await
                 .unwrap();
         });
@@ -3563,7 +3564,7 @@ async fn handle_http(
     req: http1::HttpRequest,
     rt: &FwdRuntime,
 ) -> Result<(), String> {
-    handle_http_body(tcp, req, None, rt, false)
+    handle_http_body(tcp, req, None, rt, false, false)
         .await
         .map(|_| ())
 }
@@ -3579,6 +3580,7 @@ async fn handle_http_body(
     framing: Option<http1::BodyFraming>,
     rt: &FwdRuntime,
     http10: bool,
+    client_close: bool,
 ) -> Result<bool, String> {
     // The original's request span begins in `RequestLoggingMiddleware`, i.e.
     // once the request has been parsed; the manifest lookup, the dialling and
@@ -3885,6 +3887,7 @@ async fn handle_http_body(
                     started,
                     framing,
                     http10,
+                    client_close,
                 )
                 .await?
                 {
@@ -3933,6 +3936,7 @@ async fn handle_http_body(
                 started,
                 framing,
                 http10,
+                client_close,
             )
             .await?;
             match outcome {
@@ -4130,6 +4134,7 @@ async fn transmit_http<S>(
     started: std::time::Instant,
     framing: Option<http1::BodyFraming>,
     http10: bool,
+    client_close: bool,
 ) -> Result<TransmitOutcome, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -4211,7 +4216,16 @@ where
             reusable: false,
         });
     }
-    let keep = match http1::stream_response_body(upstream, tcp, &head, method).await {
+    let keep = match http1::stream_response_body_for_client(
+        upstream,
+        tcp,
+        &head,
+        method,
+        http10,
+        client_close,
+    )
+    .await
+    {
         Ok((keep, moved)) => {
             // Both directions on the client connection, like the original's
             // `FlowAnalyzeStream`: the request line plus headers we relayed

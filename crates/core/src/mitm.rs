@@ -205,6 +205,7 @@ async fn handle_conn(
             Some(parts) => parts,
             None => break,
         };
+        let client_close = crate::http1::client_wants_close(&req, http10);
         let host = match req.host() {
             Some(h) => h,
             None => {
@@ -237,12 +238,13 @@ async fn handle_conn(
             &pool,
             BodySource::Streamed(framing),
             http10,
+            client_close,
         )
         .await;
         // The response must be delimited (or upgraded away) and the client must
         // want another request; HTTP/1.0 defaults to close unless it asked for
         // keep-alive, HTTP/1.1 the other way round.
-        if !keep_alive || crate::http1::client_wants_close(&req, http10) {
+        if !keep_alive || client_close {
             break;
         }
     }
@@ -469,6 +471,7 @@ async fn handle_h2_request(
             &task_rt,
             &pool,
             body,
+            false,
             false,
         )
         .await
@@ -1077,6 +1080,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     pool: &UpstreamPool,
     mut body: BodySource<'_>,
     http10: bool,
+    client_close: bool,
 ) -> bool {
     // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
     // so the time it reports covers the manifest lookup, the dialling and the
@@ -1267,6 +1271,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     pool,
                     started,
                     Ok((stream, head, peer, previous.sni.clone(), previous.no_sni)),
+                    http10,
+                    client_close,
                 )
                 .await;
             }
@@ -1421,6 +1427,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 pool,
                 started,
                 outcome,
+                http10,
+                client_close,
             )
             .await;
         }
@@ -1435,6 +1443,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         pool,
         started,
         outcome,
+        http10,
+        client_close,
     )
     .await
 }
@@ -1459,6 +1469,8 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     pool: &UpstreamPool,
     started: std::time::Instant,
     outcome: Result<UpstreamAnswer, UpstreamFailure>,
+    http10: bool,
+    client_close: bool,
 ) -> bool {
     let (mut stream, mut head, _, sni, no_sni) = match outcome {
         Ok(answer) => answer,
@@ -1534,7 +1546,16 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         ));
         return false;
     }
-    match http1::stream_response_body(&mut stream, write_half, &head, &req.method).await {
+    match http1::stream_response_body_for_client(
+        &mut stream,
+        write_half,
+        &head,
+        &req.method,
+        http10,
+        client_close,
+    )
+    .await
+    {
         Ok((keep, moved)) => {
             let now = std::time::Instant::now();
             let mut s = rt.stats.lock().unwrap();
