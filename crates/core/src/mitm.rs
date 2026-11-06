@@ -1010,6 +1010,18 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
 /// against a certificate Lite rejects is the only reason a second endpoint is
 /// dialled for one request.
 #[allow(clippy::too_many_arguments)]
+/// The original's guard covers every request whose manifest lookup failed and
+/// whose host is domain-like (`IsDomain`), unless `OnlyEnableProxyScript`
+/// suppresses the whole manifest lookup.
+fn pollution_guard_needed(
+    accelerated: bool,
+    entry_selected: bool,
+    only_enable_proxy_script: bool,
+    host: &str,
+) -> bool {
+    !accelerated && !entry_selected && !only_enable_proxy_script && crate::fwd::is_domain_form(host)
+}
+
 async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
@@ -1049,6 +1061,41 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     let req = req_with_agent.as_ref().unwrap_or(req);
     let accelerated = crate::fwd::is_accelerated(host, &rt.domains.read().unwrap());
     let retry_response = accelerated && retryable_response(&req.method, &req.path);
+    // The original answers a domain-like host the manifest does not know with
+    // 500 when its DNS analysis yields nothing or a loopback address
+    // (`HttpReverseProxyMiddleware` L100-L111, `defaultDomainConfig`), on this
+    // HTTPS leg just like the plain one (`fwd::handle_http_body`). Without it a
+    // poisoned name would make this process dial loopback - itself.
+    let entry_selected =
+        crate::fwd::select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject, Some("https"))
+            .is_some();
+    if pollution_guard_needed(
+        accelerated,
+        entry_selected,
+        cfg.only_enable_proxy_script,
+        host,
+    ) {
+        let system_ips = crate::fwd::system_addrs(host, port).await;
+        if crate::fwd::is_dns_poisoned(&system_ips) {
+            rt.send_log(format!(
+                "[MITM] {host}:{port} resolved to {system_ips:?}, answering 500 (DNS pollution guard)"
+            ));
+            let body =
+                format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
+            let head = format!(
+                "HTTP/1.1 500 Internal Server Error
+Content-Type: text/plain; charset=utf-8
+                 Content-Length: {}
+Connection: close
+
+",
+                body.len()
+            );
+            let _ = write_half.write_all(head.as_bytes()).await;
+            let _ = write_half.write_all(body.as_bytes()).await;
+            return false;
+        }
+    }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
     // The original `ConnectCallback` hand-builds the TLS stream and never sets
     // `SslClientAuthenticationOptions.ApplicationProtocols`
@@ -2525,6 +2572,16 @@ mod tests {
             domains: Arc::new(RwLock::new(Vec::new())),
             manifest: Arc::new(RwLock::new(Vec::new())),
         };
+        // `upstream.test` is dialled through the agent by the E2E tests; the
+        // original's pollution guard refuses an unmanifested domain whose
+        // resolution yields nothing, so the name is declared as an entry with no
+        // target of its own (the guard is skipped for manifested hosts).
+        let entry: crate::model::AccelerateProject = serde_json::from_str(
+            r#"{"id":"test","name":"test","match_domain_names":"upstream.test",
+                 "three_state_enable":true}"#,
+        )
+        .unwrap();
+        *rt.manifest.write().unwrap() = crate::manifest::test_tree(vec![entry]);
         (rt, log_rx)
     }
 
@@ -2970,6 +3027,20 @@ mod tests {
                 "socks5={socks5}: {head}"
             );
         }
+    }
+
+    /// The guard covers an unmanifested, domain-form host and only then:
+    /// accelerated hosts, a selected entry, `OnlyEnableProxyScript` and IP
+    /// literals / dotless names are all excluded, exactly like
+    /// `HttpReverseProxyMiddleware` L100-L111.
+    #[test]
+    fn the_pollution_guard_scope_matches_the_originals() {
+        assert!(pollution_guard_needed(false, false, false, "example.com"));
+        assert!(!pollution_guard_needed(true, false, false, "example.com"));
+        assert!(!pollution_guard_needed(false, true, false, "example.com"));
+        assert!(!pollution_guard_needed(false, false, true, "example.com"));
+        assert!(!pollution_guard_needed(false, false, false, "127.0.0.1"));
+        assert!(!pollution_guard_needed(false, false, false, "localhost"));
     }
 
     /// The real manifest's URL-shaped children (`https://host/path`) only win

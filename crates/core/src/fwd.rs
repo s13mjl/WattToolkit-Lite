@@ -916,7 +916,7 @@ pub(crate) async fn dial_upstream(
 /// and after, and that source is untouched. A name the OS cannot answer - or no
 /// resolver at all - yields an empty list, which `is_dns_poisoned` counts as
 /// poisoned.
-async fn system_addrs(host: &str, port: u16) -> Vec<IpAddr> {
+pub(crate) async fn system_addrs(host: &str, port: u16) -> Vec<IpAddr> {
     match tokio::net::lookup_host((host, port)).await {
         Ok(addrs) => addrs.map(|a| a.ip()).collect(),
         Err(_) => Vec::new(),
@@ -2976,7 +2976,7 @@ fn is_absolute_http_target(target: &str) -> bool {
 /// needs a DNS lookup is the pollution guard's business - an IP literal, or a
 /// dotless name such as `localhost`, never is (the original hands those to
 /// `next(context)` / its agent instead of the guard).
-fn is_domain_form(host: &str) -> bool {
+pub(crate) fn is_domain_form(host: &str) -> bool {
     host.parse::<IpAddr>().is_err() && host.contains('.')
 }
 
@@ -2984,7 +2984,7 @@ fn is_domain_form(host: &str) -> bool {
 /// `ip == null || IPAddress.IsLoopback(ip)`, where `ip` is the *first* address
 /// the analysis yields. An empty answer counts as poisoned, so a name the chain
 /// cannot resolve is refused rather than forwarded.
-fn is_dns_poisoned(ips: &[IpAddr]) -> bool {
+pub(crate) fn is_dns_poisoned(ips: &[IpAddr]) -> bool {
     match ips.first() {
         Some(ip) => ip.is_loopback(),
         None => true,
