@@ -107,6 +107,10 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     const HEADERS_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const HEADERS_TIMEOUT: &[u8] =
         b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    // Kestrel's answer to a malformed request line/headers or framing
+    // (`BadHttpRequestException`): an empty body and a close.
+    const BAD_REQUEST: &[u8] =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
     // Read until end of headers.
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
@@ -168,16 +172,30 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
     let header_text = String::from_utf8_lossy(&buf).to_string();
     let mut lines = header_text.lines();
-    let request_line = lines.next()?.to_string();
+    let Some(request_line) = lines.next() else {
+        let _ = stream.write_all(BAD_REQUEST).await;
+        let _ = stream.flush().await;
+        return None;
+    };
     let mut rl = request_line.split_whitespace();
-    let method = rl.next()?.to_string();
-    let path = rl.next()?.to_string();
+    let (Some(method), Some(path)) = (rl.next(), rl.next()) else {
+        let _ = stream.write_all(BAD_REQUEST).await;
+        let _ = stream.flush().await;
+        return None;
+    };
+    let (method, path) = (method.to_string(), path.to_string());
     // version = third token (ignored)
     let mut headers = Vec::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+        if line.is_empty() {
+            continue;
         }
+        let Some((k, v)) = line.split_once(':') else {
+            let _ = stream.write_all(BAD_REQUEST).await;
+            let _ = stream.flush().await;
+            return None;
+        };
+        headers.push((k.trim().to_string(), v.trim().to_string()));
     }
     // Answer the interim expectation before touching the body. The header is
     // not forwarded upstream (see `write_request`): the body is already in
@@ -192,7 +210,14 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .ok()?;
         stream.flush().await.ok()?;
     }
-    let framing = body_framing(&headers);
+    let framing = match body_framing(&headers) {
+        Ok(framing) => framing,
+        Err(()) => {
+            let _ = stream.write_all(BAD_REQUEST).await;
+            let _ = stream.flush().await;
+            return None;
+        }
+    };
     Some((
         HttpRequest {
             method,
@@ -205,20 +230,40 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 
 /// The framing the client declared for its body.
-fn body_framing(headers: &[(String, String)]) -> BodyFraming {
+///
+/// `Err` is the shape Kestrel rejects with 400: a `Content-Length` that is not a
+/// number, duplicate lengths that disagree, or chunked coding together with a
+/// length (the request-smuggling shape).
+fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
     });
-    if is_chunked {
-        return BodyFraming::Chunked;
-    }
-    match headers
+    let lengths: Vec<&str> = headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-    {
-        Some(n) => BodyFraming::Length(n),
-        None => BodyFraming::None,
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    if is_chunked {
+        return if lengths.is_empty() {
+            Ok(BodyFraming::Chunked)
+        } else {
+            Err(())
+        };
+    }
+    match lengths.len() {
+        0 => Ok(BodyFraming::None),
+        1 => lengths[0]
+            .parse::<u64>()
+            .map(BodyFraming::Length)
+            .map_err(|_| ()),
+        _ => {
+            let first = lengths[0].parse::<u64>().map_err(|_| ())?;
+            if lengths.iter().all(|v| *v == lengths[0]) {
+                Ok(BodyFraming::Length(first))
+            } else {
+                Err(())
+            }
+        }
     }
 }
 
@@ -1502,6 +1547,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(head.status, 200);
+    }
+
+    /// `read_request` against a malformed head: the answer is Kestrel's 400 and
+    /// the parser gives up.
+    async fn expect_400(head: &str) {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "{head:?}"
+        );
+        assert!(task.await.unwrap().is_none());
+    }
+
+    /// Malformed request lines, headers without a colon and invalid framing are
+    /// answered with 400, like Kestrel's `BadHttpRequestException`.
+    #[tokio::test]
+    async fn malformed_requests_are_answered_400() {
+        expect_400("GARBAGE\r\n\r\n").await;
+        expect_400("GET / HTTP/1.1\r\nNoColonHere\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n")
+            .await;
+        expect_400("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n").await;
     }
 
     /// Kestrel's `MaxRequestLineSize` (8 KiB): an over-long request line is answered
