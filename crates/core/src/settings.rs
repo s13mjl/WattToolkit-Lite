@@ -320,16 +320,20 @@ mod tests {
     /// `ProxyService.Operate` does for `SystemProxyPortId`/`TwoLevelAgentPortId`.
     #[test]
     fn invalid_ports_take_the_originals_defaults() {
-        let mut p = crate::settings::ProxySettings::default();
-        p.system_proxy_port = 0;
-        p.two_level_agent_port = 0;
+        let mut p = crate::settings::ProxySettings {
+            system_proxy_port: 0,
+            two_level_agent_port: 0,
+            ..Default::default()
+        };
         p.normalize();
         assert_eq!(p.system_proxy_port, 26561);
         assert_eq!(p.two_level_agent_port, 7890);
 
-        let mut valid = crate::settings::ProxySettings::default();
-        valid.system_proxy_port = 12345;
-        valid.two_level_agent_port = 1080;
+        let mut valid = crate::settings::ProxySettings {
+            system_proxy_port: 12345,
+            two_level_agent_port: 1080,
+            ..Default::default()
+        };
         valid.normalize();
         assert_eq!(valid.system_proxy_port, 12345);
         assert_eq!(valid.two_level_agent_port, 1080);
