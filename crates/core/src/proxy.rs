@@ -670,6 +670,21 @@ impl ProxyManager {
         let domains_arc = g.domains.clone();
         let manifest_arc = g.manifest.clone();
         let cert = self.cert.clone();
+        // `ReverseProxyServiceImpl.StartProxyAsync` L178 calls
+        // `CheckRootCertificate` on every start: the root is generated when
+        // missing and installed into the machine Root store, and a failed
+        // install aborts the start (`TrustRootCertificateFail`). This program
+        // runs elevated, as the original's host does, so it can do the same.
+        if !cert.is_installed() {
+            if let Err(e) = cert.install() {
+                self.stop_inner();
+                return Err(format!("根证书安装失败: {e}"));
+            }
+            log::info!(
+                target: "wtlite_core::proxy",
+                "根证书已安装到本地计算机的根存储"
+            );
+        }
         // Root cert is needed by the MITM path (Hosts + DnsIntercept modes).
         let root_for_mitm = cert.root().ok();
 

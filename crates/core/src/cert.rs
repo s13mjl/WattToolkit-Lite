@@ -14,7 +14,8 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use windows_sys::Win32::Security::Cryptography as crypt;
@@ -99,15 +100,17 @@ impl RootCertificate {
 #[derive(Clone)]
 pub struct CertificateManager {
     inner: Arc<Mutex<Option<Arc<RootCertificate>>>>,
-    /// Cached trust-store verdict, probed once per process (see `is_installed`).
-    trusted: Arc<OnceLock<bool>>,
+    /// Cached trust-store verdict: 0 = not probed, 1 = trusted, 2 = not
+    /// trusted. `install`/`remove` update it so a start can rely on the answer
+    /// it just created (the original re-checks after installing).
+    trusted: Arc<AtomicU8>,
 }
 
 impl CertificateManager {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
-            trusted: Arc::new(OnceLock::new()),
+            trusted: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -117,7 +120,7 @@ impl CertificateManager {
     pub fn with_root(root: Arc<RootCertificate>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Some(root))),
-            trusted: Arc::new(OnceLock::new()),
+            trusted: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -261,6 +264,7 @@ impl CertificateManager {
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
+            self.trusted.store(1, Ordering::Relaxed);
             Ok("installed".to_string())
         } else {
             Err(format!(
@@ -281,6 +285,7 @@ impl CertificateManager {
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
+            self.trusted.store(2, Ordering::Relaxed);
             Ok("removed".to_string())
         } else {
             Err(format!(
@@ -307,10 +312,23 @@ impl CertificateManager {
     /// a certificate installed while the app is running is picked up on the next
     /// start, which is the hint the caller logs.
     pub fn is_installed(&self) -> bool {
-        *self.trusted.get_or_init(|| match self.load() {
-            Some(rc) => store_has_cert(&rc.der),
-            None => false,
-        })
+        const TRUSTED: u8 = 1;
+        const UNTRUSTED: u8 = 2;
+        match self.trusted.load(Ordering::Relaxed) {
+            TRUSTED => true,
+            UNTRUSTED => false,
+            _ => {
+                let installed = match self.load() {
+                    Some(rc) => store_has_cert(&rc.der),
+                    None => false,
+                };
+                self.trusted.store(
+                    if installed { TRUSTED } else { UNTRUSTED },
+                    Ordering::Relaxed,
+                );
+                installed
+            }
+        }
     }
 
     /// Human-readable certificate info (mirrors GetCertificateInfo).
