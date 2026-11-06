@@ -342,4 +342,31 @@ mod tests {
         assert_eq!(bare.proxy_type, ProxyType::Normal);
         assert_eq!(bare.port, 0);
     }
+
+    /// Restoring the saved selection is exact in both directions: a leaf is on iff
+    /// the set names it, and a container reports what its leaves say. The original's
+    /// `RestoreAccelerateEnableAllIds` only ever turns things **on** (a leaf whose
+    /// data default is on comes back on even after the user turned it off, and an
+    /// empty set skips the restore entirely). Those are defects rather than
+    /// behaviour worth copying: here the selection really is what gets accelerated.
+    #[test]
+    fn restore_enable_honours_both_directions() {
+        let mut project: AccelerateProject = serde_json::from_str(
+            r#"{"id":"p","name":"p","match_domain_names":"",
+                 "items":[
+                   {"id":"on-before","name":"a","match_domain_names":"a.com","three_state_enable":true},
+                   {"id":"off-before","name":"b","match_domain_names":"b.com","three_state_enable":false}
+                 ]}"#,
+        )
+        .unwrap();
+        let saved: std::collections::HashSet<String> =
+            ["off-before".to_string()].into_iter().collect();
+        project.restore_enable(&saved);
+        assert_eq!(project.items[0].three_state_enable, Some(false));
+        assert_eq!(project.items[1].three_state_enable, Some(true));
+        assert_eq!(project.three_state_enable, None, "one of the two is on");
+
+        project.restore_enable(&std::collections::HashSet::new());
+        assert_eq!(project.three_state_enable, Some(false), "nothing selected");
+    }
 }

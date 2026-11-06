@@ -324,6 +324,11 @@ pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM) {
 fn commit(app: &mut App) {
     let ids = state::enabled_ids(&app.groups);
     app.accel.apply_enabled(&ids);
+    // The original writes `SupportProxyServicesStatus` on every toggle
+    // (`ProxyService` L76-L77), not only when acceleration starts, so a selection
+    // made and then abandoned still survives the next start.
+    app.settings.proxy.support_proxy_services_status = ids;
+    let _ = app.settings.save();
     unsafe { sync_checks(app) };
 }
 
