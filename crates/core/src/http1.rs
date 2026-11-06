@@ -272,6 +272,7 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 /// `Length(n)` copies exactly `n` bytes; `Chunked` relays the chunk framing
 /// verbatim (size lines, extensions and trailers, like the response path);
 /// `None` writes nothing.
+#[allow(clippy::result_unit_err)]
 pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
