@@ -273,13 +273,29 @@ fn collect_toplevel(proj: &AccelerateProject, default_listen_ip: &str, out: &mut
 /// `OnlyEnableProxyScript` is the caller's gate, not this function's: the original
 /// skips the manifest lookup in `TryGetDomainConfig` under that option, so each
 /// consumer asks for the selection only when the manifest is in play.
-pub fn select<'a>(tree: &'a [Node], subject: &str) -> Option<&'a Node> {
-    let hit = tree.iter().find(|node| node.matches(subject))?;
+/// The entry answering for `subject` (host[:port]/path?query) on a request of
+/// `scheme`.
+///
+/// `scheme` is the connection's, as in `HttpReverseProxyMiddleware`: the
+/// top-level lookup strips it (`url.Remove(0, Scheme.Length + 3)`), while
+/// `RecursionMatchDomainConfig` re-matches **the full URL**
+/// (`Request.GetDisplayUrl()`, scheme included). That is why the real manifest
+/// writes child entries as `https://host/path`; passing `None` (no request URL,
+/// e.g. a CONNECT tunnel) matches children against the scheme-less subject.
+pub fn select<'a>(tree: &'a [Node], subject: &str, scheme: Option<&str>) -> Option<&'a Node> {
+    let mut current = tree.iter().find(|node| node.matches(subject))?;
+    let mut full_url: Option<String> = None;
     // `RecursionMatchDomainConfig`: a child whose pattern matches the same URL
     // replaces its parent, and that repeats down the tree. Children keep manifest
     // order because the original's `Items` is a plain dictionary.
-    let mut current = hit;
-    while let Some(child) = current.children.iter().find(|c| c.matches(subject)) {
+    while !current.children.is_empty() {
+        let url = full_url.get_or_insert_with(|| match scheme {
+            Some(scheme) => format!("{scheme}://{subject}"),
+            None => subject.to_string(),
+        });
+        let Some(child) = current.children.iter().find(|c| c.matches(url)) else {
+            break;
+        };
         current = child;
     }
     Some(current)
@@ -289,7 +305,7 @@ pub fn select<'a>(tree: &'a [Node], subject: &str) -> Option<&'a Node> {
 /// for the paths that have no request URL to match yet (the CONNECT tunnel, where
 /// the subject is the authority alone).
 pub fn select_config(tree: &[Node], subject: &str) -> Option<Selection> {
-    select(tree, subject).map(|node| node.config().clone())
+    select(tree, subject, None).map(|node| node.config().clone())
 }
 
 /// A one-group tree for the proxy tests, built through the same `build` path
@@ -365,7 +381,7 @@ mod tests {
         let tree = build(&[group(vec![parent])], "127.0.0.1");
         assert_eq!(tree.len(), 1, "the child is not a top-level entry");
 
-        let hit = select(&tree, "api.example.com/x").unwrap();
+        let hit = select(&tree, "api.example.com/x", None).unwrap();
         assert_eq!(
             hit.config().fake_server_name.as_deref(),
             Some("cdn.example.net"),
@@ -374,13 +390,65 @@ mod tests {
         assert_eq!(hit.config().ips, vec![IpAddr::from([2, 2, 2, 2])]);
 
         // A URL the child does not cover keeps the parent's entry.
-        let hit = select(&tree, "www.example.com/x").unwrap();
+        let hit = select(&tree, "www.example.com/x", None).unwrap();
         assert_eq!(
             hit.config().fake_server_name.as_deref(),
             Some("parent.example.net")
         );
         assert!(hit.config().ips.is_empty());
-        assert!(select(&tree, "other.test/").is_none());
+        assert!(select(&tree, "other.test/", None).is_none());
+    }
+
+    /// The real manifest writes child entries as full URLs
+    /// (`https://store.steampowered.com/app/*`); the original matches those
+    /// against `Request.GetDisplayUrl()`, scheme included, while the top-level
+    /// lookup sees the scheme-less form. Both halves must hold: the child wins
+    /// only under the scheme it names.
+    #[test]
+    fn url_shaped_children_match_only_under_their_own_scheme() {
+        let mut child = project(
+            "https://store.example.com/app/*",
+            9,
+            Some("cdn.example.net"),
+        );
+        child.proxy_type = ProxyType::Redirect;
+        child.forward_domain_names = Some("store2.example.com".to_string());
+        child.port = 443;
+        let parent = AccelerateProject {
+            items: vec![child],
+            ..project("store.example.com", 0, Some("parent.example.net"))
+        };
+        let tree = build(&[group(vec![parent])], "127.0.0.1");
+        assert_eq!(tree.len(), 1, "the child is not a top-level entry");
+
+        let hit = select(&tree, "store.example.com/app/123", Some("https")).unwrap();
+        assert_eq!(
+            hit.config().destination,
+            Some(("store2.example.com".to_string(), 443, true)),
+            "https request under the child path gets the child's redirect"
+        );
+
+        let hit = select(&tree, "store.example.com/app/123", Some("http")).unwrap();
+        assert_eq!(
+            hit.config().fake_server_name.as_deref(),
+            Some("parent.example.net"),
+            "the same path over http keeps the parent entry"
+        );
+
+        let hit = select(&tree, "store.example.com/other", Some("https")).unwrap();
+        assert_eq!(
+            hit.config().fake_server_name.as_deref(),
+            Some("parent.example.net"),
+            "a path outside the child keeps the parent entry"
+        );
+
+        // No request URL (the CONNECT tunnel): children see the bare subject and
+        // the URL-shaped pattern cannot match it.
+        let hit = select(&tree, "store.example.com/app/123", None).unwrap();
+        assert_eq!(
+            hit.config().fake_server_name.as_deref(),
+            Some("parent.example.net")
+        );
     }
 
     /// A container without patterns is not an entry: its projects take its place,
@@ -417,7 +485,7 @@ mod tests {
         let tree = build(&[group(vec![indeterminate, off])], "127.0.0.1");
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].patterns(), ["may.example.com"]);
-        assert!(select(&tree, "child.example.com").is_none());
+        assert!(select(&tree, "child.example.com", None).is_none());
     }
 
     /// The per-project field mapping the original does in `AccelerateProjectDTO`.
@@ -441,13 +509,13 @@ mod tests {
         };
         let tree = build(&[group(vec![local_ip, local_alias, redirect])], "127.0.0.1");
         assert_eq!(
-            select(&tree, "ip.example.com").unwrap().config().ips,
+            select(&tree, "ip.example.com", None).unwrap().config().ips,
             vec![IpAddr::from([1, 2, 3, 4])]
         );
-        let alias = select(&tree, "alias.example.com").unwrap();
+        let alias = select(&tree, "alias.example.com", None).unwrap();
         assert_eq!(alias.config().alias.as_deref(), Some("cdn.example.net"));
         assert!(alias.config().ips.is_empty());
-        let red = select(&tree, "red.example.com/x").unwrap();
+        let red = select(&tree, "red.example.com/x", None).unwrap();
         assert_eq!(
             red.config().destination,
             Some(("mirror.example.net".to_string(), 8443, false)),

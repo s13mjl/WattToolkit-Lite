@@ -209,7 +209,7 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
     // The tunnel decision has no path to match on, so the subject is the authority
     // alone: `GetDisplayUrl` minus the scheme, with an empty path.
     let subject = url_subject(&host, port, "");
-    let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject);
+    let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject, None);
     // Manifest-configured addresses of the *requested* host (the original looks
     // `ReverseProxyConfig.IPAddress` up by the request host, not by the alias):
     // the first segment of `GetIPEndPointsAsync`, ahead of the alias answers.
@@ -679,11 +679,12 @@ pub(crate) fn select_manifest(
     cfg: &ProxySettings,
     tree: &[crate::manifest::Node],
     subject: &str,
+    scheme: Option<&str>,
 ) -> Option<crate::manifest::Selection> {
     if cfg.only_enable_proxy_script {
         return None;
     }
-    crate::manifest::select(tree, subject).map(|node| node.config().clone())
+    crate::manifest::select(tree, subject, scheme).map(|node| node.config().clone())
 }
 
 /// Expands a manifest `FakeServerName` the way the original's `TlsSniPattern`
@@ -2505,7 +2506,7 @@ mod tests {
             ..Default::default()
         }]);
         let on = ProxySettings::default();
-        let entry = select_manifest(&on, &tree, "www.example.com/").unwrap();
+        let entry = select_manifest(&on, &tree, "www.example.com/", Some("https")).unwrap();
         assert_eq!(entry.alias.as_deref(), Some("cdn.example.net"));
         assert_eq!(entry.fake_server_name.as_deref(), Some("sni.example.net"));
         assert_eq!(entry.user_agent.as_deref(), Some("Watt/1.0 ${origin}"));
@@ -2514,7 +2515,7 @@ mod tests {
             only_enable_proxy_script: true,
             ..Default::default()
         };
-        assert!(select_manifest(&script_only, &tree, "www.example.com/").is_none());
+        assert!(select_manifest(&script_only, &tree, "www.example.com/", Some("https")).is_none());
     }
 
     /// One entry answers for every field at once - which the previous per-table
@@ -3122,7 +3123,7 @@ async fn handle_http_body(
     // destination, the configured addresses and the certificate rule are all read
     // from it, under the same `OnlyEnableProxyScript` gate that hides the whole
     // manifest.
-    let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject);
+    let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject, Some("http"));
     if let Some(template) = selection
         .as_ref()
         .and_then(|entry| entry.user_agent.as_deref())

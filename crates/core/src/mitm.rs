@@ -221,6 +221,7 @@ async fn handle_conn(
                 &cfg,
                 &table,
                 &crate::fwd::url_subject(&host, port, &req.path),
+                Some("https"),
             )
             .and_then(|found| found.alias)
             .unwrap_or_else(|| host.clone())
@@ -429,6 +430,7 @@ async fn handle_h2_request(
             &cfg,
             &table,
             &crate::fwd::url_subject(&host, port, &req.path),
+            Some("https"),
         )
         .and_then(|found| found.alias)
         .unwrap_or_else(|| host.clone())
@@ -1044,7 +1046,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // `TlsSniPattern`, `Destination` and `IPAddress` are all read from here, under
     // the single `OnlyEnableProxyScript` gate that hides the whole manifest - and
     // the request is only cloned for entries that actually carry a `FakeUserAgent`.
-    let entry = crate::fwd::select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject);
+    let entry =
+        crate::fwd::select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject, Some("https"));
     let req_with_agent: Option<http1::HttpRequest> = entry
         .as_ref()
         .and_then(|found| found.user_agent.as_deref())
