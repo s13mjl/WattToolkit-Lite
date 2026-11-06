@@ -68,6 +68,20 @@ pub struct ProxySettings {
     pub support_proxy_services_status: Vec<String>,
 }
 
+impl ProxySettings {
+    /// `ProxyService.Operate` falls back on invalid ports before using them:
+    /// `proxyPort = SystemProxyPortId.Value == 0 ? Default : Value`, and an
+    /// undefined two-level agent port takes `DefaultTwoLevelAgentPortId`.
+    fn normalize(&mut self) {
+        if self.system_proxy_port == 0 {
+            self.system_proxy_port = 26561;
+        }
+        if self.two_level_agent_port == 0 {
+            self.two_level_agent_port = 7890;
+        }
+    }
+}
+
 impl Default for ProxySettings {
     fn default() -> Self {
         Self {
@@ -119,7 +133,8 @@ impl Settings {
     pub fn load() -> Self {
         let p = Self::file_path();
         if let Ok(bytes) = std::fs::read(&p) {
-            if let Ok(s) = serde_json::from_slice::<Settings>(&bytes) {
+            if let Ok(mut s) = serde_json::from_slice::<Settings>(&bytes) {
+                s.proxy.normalize();
                 return s;
             }
         }
@@ -299,6 +314,25 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert!(!dir.join("settings.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Invalid ports are replaced by the original's defaults before use, like
+    /// `ProxyService.Operate` does for `SystemProxyPortId`/`TwoLevelAgentPortId`.
+    #[test]
+    fn invalid_ports_take_the_originals_defaults() {
+        let mut p = crate::settings::ProxySettings::default();
+        p.system_proxy_port = 0;
+        p.two_level_agent_port = 0;
+        p.normalize();
+        assert_eq!(p.system_proxy_port, 26561);
+        assert_eq!(p.two_level_agent_port, 7890);
+
+        let mut valid = crate::settings::ProxySettings::default();
+        valid.system_proxy_port = 12345;
+        valid.two_level_agent_port = 1080;
+        valid.normalize();
+        assert_eq!(valid.system_proxy_port, 12345);
+        assert_eq!(valid.two_level_agent_port, 1080);
     }
 
     /// An unknown mode/agent type falls back to the original's own fallback
