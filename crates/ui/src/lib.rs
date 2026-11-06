@@ -12,6 +12,7 @@ mod app;
 mod dialogs;
 mod ids;
 mod pages;
+mod single_instance;
 mod state;
 mod toast;
 mod tray;
@@ -36,6 +37,8 @@ pub struct IconData {
 }
 
 const WM_APP_INIT_SYNC: u32 = wm::WM_APP + 3;
+/// Another launch asked this instance to come forward (`key_show`).
+const WM_APP_SHOW_INSTANCE: u32 = wm::WM_APP + 5;
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
@@ -243,6 +246,10 @@ unsafe extern "system" fn main_proc(
             info.ptMinTrackSize.y = h;
             0
         }
+        WM_APP_SHOW_INSTANCE => {
+            with_app(|app| app.queue(actions::Action::RestoreWindow));
+            0
+        }
         WM_APP_INIT_SYNC => {
             // First paint initialises the tree state image list and discards
             // check images set while the window was hidden; paint once, apply
@@ -283,6 +290,12 @@ unsafe extern "system" fn main_proc(
 }
 
 pub fn run(icon: IconData) -> Result<(), String> {
+    // Mirrors the original's single-instance pipe: a second launch forwards
+    // "show" and exits instead of opening a second window.
+    let Some(_instance) = single_instance::acquire() else {
+        single_instance::show_existing();
+        return Ok(());
+    };
     unsafe {
         let icc = Controls::ICC_WIN95_CLASSES
             | Controls::ICC_TAB_CLASSES
