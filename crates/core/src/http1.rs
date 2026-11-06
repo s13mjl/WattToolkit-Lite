@@ -294,7 +294,13 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         method.to_string(),
         String::from_utf8_lossy(target).into_owned(),
     );
-    let header_text = String::from_utf8_lossy(&buf[line_end + 2..]).to_string();
+    // Kestrel decodes header values as UTF-8 and rejects the request when the
+    // bytes are not valid UTF-8 (a raw Latin-1 0xE9 is a 400, while the UTF-8
+    // sequence for the same character is accepted).
+    let Ok(header_text) = std::str::from_utf8(&buf[line_end + 2..]) else {
+        write_reject(stream, "400 Bad Request").await;
+        return None;
+    };
     let mut hosts = 0usize;
     let mut headers = Vec::new();
     for line in header_text.lines() {
@@ -1089,6 +1095,20 @@ fn is_content_header(name: &str) -> bool {
     CONTENT_HEADERS
         .iter()
         .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// Whether `HttpClient` would refuse to serialize this request's headers: any
+/// value above 0x7F fails with "Request headers must contain only ASCII
+/// characters.", which YARP reports as `ForwarderError.Request` (502). Headers
+/// YARP never copies, and the `Host` it rewrites, are exempt.
+pub fn request_has_non_ascii_header(req: &HttpRequest) -> bool {
+    req.headers.iter().any(|(name, value)| {
+        !name.eq_ignore_ascii_case("Host")
+            && !name.eq_ignore_ascii_case("Expect")
+            && !name.eq_ignore_ascii_case("Trailer")
+            && !is_excluded_header(name)
+            && value.chars().any(|c| c > '\u{7f}')
+    })
 }
 
 /// YARP's `RequestUtilities._headersToExclude`: hop-by-hop and proxy-only
@@ -2887,6 +2907,51 @@ mod tests {
             .await
             .unwrap();
         assert!(task.await.unwrap().is_some());
+    }
+
+    /// Kestrel decodes header values as UTF-8: an invalid byte is a 400, while
+    /// a valid multi-byte value is accepted and preserved.
+    #[tokio::test]
+    async fn header_values_must_be_utf8() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Test: caf\xe9\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_reject(&answer, "400 Bad Request");
+        assert!(task.await.unwrap().is_none());
+
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all("GET / HTTP/1.1\r\nHost: x\r\nX-Test: café\r\n\r\n".as_bytes())
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.header("X-Test"), Some("café"));
+    }
+
+    /// The HttpClient serialization guard ignores the Host YARP rewrites and the
+    /// headers YARP never copies.
+    #[test]
+    fn non_ascii_header_detection_skips_rewritten_and_excluded_headers() {
+        let mut req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "café".to_string()),
+                ("Connection".to_string(), "café".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        assert!(!request_has_non_ascii_header(&req));
+        req.headers.push(("X-Test".to_string(), "café".to_string()));
+        assert!(request_has_non_ascii_header(&req));
+        req.headers[2].1 = "plain".to_string();
+        assert!(!request_has_non_ascii_header(&req));
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.

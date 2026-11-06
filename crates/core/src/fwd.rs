@@ -2547,6 +2547,23 @@ mod tests {
         assert!(answer.contains("FindProxyForURL"), "{answer}");
     }
 
+    /// `HttpClient` refuses non-ASCII request header values; YARP reports the
+    /// send failure as a `Request:...` 502 instead of forwarding anything.
+    #[tokio::test]
+    async fn a_non_ascii_header_is_answered_with_the_originals_502() {
+        let answer =
+            proxy_answer_with_headers("GET http://localhost:1/x HTTP/1.1", &[("X-Test", "café")])
+                .await;
+        assert!(
+            answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(
+            answer.ends_with("Request:Request headers must contain only ASCII characters."),
+            "unexpected answer: {answer}"
+        );
+    }
+
     /// The plain proxy leg relays a protocol upgrade (WebSocket): the 101 keeps
     /// `Upgrade`/`Connection: Upgrade`, and from then on the two connections
     /// are one pipe, exactly like YARP's handling on the original.
@@ -3835,6 +3852,19 @@ async fn handle_http_body(
             agent.host,
             agent.port
         ));
+    }
+    // `HttpHeaders` refuses to send a header value above 0x7F ("Request headers
+    // must contain only ASCII characters."), which YARP reports as
+    // `ForwarderError.Request`; local answers above still win.
+    if http1::request_has_non_ascii_header(&req2) {
+        send_forwarder_error(
+            tcp,
+            http1::ForwarderError::Request,
+            "Request headers must contain only ASCII characters.",
+            allow_private_network(&req2),
+        )
+        .await;
+        return Ok(false);
     }
     // `SocketsHttpHandler` keeps idle keep-alive connections per origin; reuse
     // one for an idempotent request when this leg is a direct plain-TCP dial.

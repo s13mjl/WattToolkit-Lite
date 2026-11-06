@@ -1171,6 +1171,20 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             return !client_close;
         }
     }
+    // `HttpHeaders` refuses to send a header value above 0x7F ("Request headers
+    // must contain only ASCII characters."), which YARP reports as
+    // `ForwarderError.Request`; local answers above still win, as they do in the
+    // original's middleware.
+    if http1::request_has_non_ascii_header(req) {
+        write_forwarder_error(
+            write_half,
+            http1::ForwarderError::Request,
+            "Request headers must contain only ASCII characters.",
+            crate::fwd::allow_private_network(req),
+        )
+        .await;
+        return false;
+    }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
     // The original `ConnectCallback` hand-builds the TLS stream and never sets
     // `SslClientAuthenticationOptions.ApplicationProtocols`
@@ -2868,6 +2882,28 @@ mod tests {
             without_date(&expected),
             "{}",
             String::from_utf8_lossy(&answer)
+        );
+    }
+
+    /// A non-ASCII header value makes HttpClient refuse the request; YARP
+    /// reports it as a `Request:...` 502 and nothing is dialled.
+    #[tokio::test]
+    async fn a_non_ascii_header_is_answered_with_the_originals_502() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let connector = test_client(&root);
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all("GET / HTTP/1.1\r\nHost: upstream.test\r\nX-Test: café\r\n\r\n".as_bytes())
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(
+            text.ends_with("Request:Request headers must contain only ASCII characters."),
+            "{text}"
         );
     }
 
