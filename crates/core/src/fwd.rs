@@ -4015,6 +4015,7 @@ async fn handle_http_body(
             http10,
             client_close,
             bodyless_request,
+            req2.method.eq_ignore_ascii_case("HEAD"),
         )
         .await;
         return Ok(keep);
@@ -4070,6 +4071,7 @@ async fn handle_http_body(
                 http10,
                 client_close,
                 bodyless_request,
+                req2.method.eq_ignore_ascii_case("HEAD"),
             )
             .await;
             return Ok(keep);
@@ -4093,6 +4095,7 @@ async fn handle_http_body(
                     http10,
                     client_close,
                     bodyless_request,
+                    req2.method.eq_ignore_ascii_case("HEAD"),
                 )
                 .await;
                 return Ok(keep);
@@ -4154,6 +4157,7 @@ async fn handle_http_body(
                     http10,
                     client_close,
                     bodyless_request,
+                    req2.method.eq_ignore_ascii_case("HEAD"),
                 )
                 .await;
                 Ok(keep)
@@ -4262,6 +4266,7 @@ async fn send_forwarder_error(
     http10: bool,
     client_close: bool,
     bodyless: bool,
+    head_request: bool,
 ) -> bool {
     let _ = tcp
         .write_all(&http1::forwarder_error(
@@ -4270,6 +4275,7 @@ async fn send_forwarder_error(
             pna,
             http10,
             client_close,
+            head_request,
         ))
         .await;
     http1::forwarder_error_keeps_alive(http10, client_close, bodyless)
@@ -4366,6 +4372,7 @@ async fn answer_no_response(
         http10,
         client_close,
         bodyless,
+        method.eq_ignore_ascii_case("HEAD"),
     )
     .await
 }

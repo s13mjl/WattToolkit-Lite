@@ -1187,6 +1187,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             http10,
             client_close,
             bodyless,
+            req.method.eq_ignore_ascii_case("HEAD"),
         )
         .await;
     }
@@ -1337,6 +1338,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         http10,
                         client_close,
                         bodyless,
+                        req.method.eq_ignore_ascii_case("HEAD"),
                     )
                     .await;
                 }
@@ -1541,6 +1543,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 http10,
                 client_close,
                 bodyless,
+                req.method.eq_ignore_ascii_case("HEAD"),
             )
             .await;
             // The same line the original writes, with the exception it carried
@@ -2108,6 +2111,7 @@ async fn write_forwarder_error<W: tokio::io::AsyncWrite + Unpin>(
     http10: bool,
     client_close: bool,
     bodyless: bool,
+    head_request: bool,
 ) -> bool {
     let _ = w
         .write_all(&http1::forwarder_error(
@@ -2116,6 +2120,7 @@ async fn write_forwarder_error<W: tokio::io::AsyncWrite + Unpin>(
             pna,
             http10,
             client_close,
+            head_request,
         ))
         .await;
     http1::forwarder_error_keeps_alive(http10, client_close, bodyless)
@@ -2909,6 +2914,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         // The two `Date` values are stamped independently (and may differ by a
         // second); everything else must match byte for byte.

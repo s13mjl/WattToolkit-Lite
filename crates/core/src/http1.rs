@@ -1688,6 +1688,7 @@ pub fn forwarder_error(
     pna: bool,
     http10: bool,
     client_close: bool,
+    head_request: bool,
 ) -> Vec<u8> {
     let pna = if pna {
         "Access-Control-Allow-Private-Network: true\r\n"
@@ -1696,6 +1697,16 @@ pub fn forwarder_error(
     };
     let body = format!("{error}:{message}");
     let date = http_date_now();
+    // A HEAD response has no body at all, so Kestrel writes neither chunked
+    // coding nor the body; the connection follows the keep-alive rules.
+    if head_request {
+        return if !http10 && !client_close {
+            format!("HTTP/1.1 502 Bad Gateway\r\nDate: {date}\r\n{pna}\r\n").into_bytes()
+        } else {
+            format!("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nDate: {date}\r\n{pna}\r\n")
+                .into_bytes()
+        };
+    }
     // Kestrel frames the middleware's `WriteAsync` body with chunked coding on
     // HTTP/1.1 (keeping the connection), adds `Connection: close` when the
     // client asked for it, and falls back to a close-delimited body for
@@ -1929,6 +1940,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         ))
         .unwrap();
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
@@ -1954,6 +1966,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         ))
         .unwrap();
         assert!(
@@ -1972,6 +1985,7 @@ mod tests {
             false,
             true,
             false,
+            false,
         ))
         .unwrap();
         assert!(
@@ -1980,6 +1994,35 @@ mod tests {
         );
         assert!(!text.contains("Transfer-Encoding"), "{text}");
         assert!(text.ends_with(&body), "{text}");
+
+        // A HEAD response carries no body and no framing header at all.
+        let text = String::from_utf8(forwarder_error(
+            ForwarderError::Request,
+            message,
+            false,
+            false,
+            false,
+            true,
+        ))
+        .unwrap();
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(!text.contains("Transfer-Encoding"), "{text}");
+        assert!(!text.contains(&body), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+        let text = String::from_utf8(forwarder_error(
+            ForwarderError::Request,
+            message,
+            false,
+            false,
+            true,
+            true,
+        ))
+        .unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
     }
 
     /// `HttpLocalRequestMiddleware` sets the PNA header before YARP runs, so the
@@ -1990,6 +2033,7 @@ mod tests {
             ForwarderError::Request,
             "boom",
             true,
+            false,
             false,
             false,
         ))
