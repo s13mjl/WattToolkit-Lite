@@ -2949,4 +2949,53 @@ mod tests {
             );
         }
     }
+
+    /// The real manifest's URL-shaped children (`https://host/path`) only win
+    /// because the request URL carries the scheme. Drive that through the
+    /// decrypting leg: the child's alias replaces the parent for its path, which
+    /// the SOCKS5 agent records, and the upstream still sees the requested Host.
+    #[tokio::test]
+    async fn a_url_shaped_child_answers_its_path_through_the_decrypted_leg() {
+        let (up_addr, seen_upstream) = test_tls_upstream(0).await;
+        let (agent_addr, seen_agent) = test_socks5_agent(up_addr).await;
+        let root = crate::cert::test_root();
+        let (rt, _log_rx) =
+            test_mitm_runtime(agent_addr, crate::model::ExternalProxyType::Socks5, &root);
+        let parent: crate::model::AccelerateProject = serde_json::from_str(
+            r#"{"id":"parent","name":"parent","match_domain_names":"shop.invalid",
+                 "three_state_enable":true,"items":[
+                   {"id":"child","name":"child",
+                    "match_domain_names":"https://shop.invalid/app/*",
+                    "forward_domain_names":"localhost",
+                    "fake_server_name":"localhost",
+                    "three_state_enable":true}]}"#,
+        )
+        .unwrap();
+        *rt.manifest.write().unwrap() = crate::manifest::test_tree(vec![parent]);
+        let addr = test_mitm_listener(rt, 443).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(b"GET /app/1 HTTP/1.1\r\nHost: shop.invalid\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        let (dialled, port) = seen_agent.await.unwrap();
+        assert_eq!(
+            dialled, "localhost",
+            "the child's alias must answer under the child path, not the parent host"
+        );
+        assert_eq!(port, 443);
+        let (head, _body) = seen_upstream.await.unwrap();
+        assert!(head.starts_with("GET /app/1 HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains("Host: shop.invalid\r\n"),
+            "an alias dial keeps the requested Host: {head}"
+        );
+    }
 }
