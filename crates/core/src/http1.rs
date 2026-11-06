@@ -423,12 +423,16 @@ pub fn write_request_head(
             }
             continue;
         }
-        // Hop-by-hop headers must not be forwarded.
+        // Hop-by-hop headers must not be forwarded (RFC 7230 section 6.1,
+        // and what YARP's transformer strips before the handler sees the
+        // request): TE and Trailer were the two still leaking through.
         if kl == "proxy-connection"
             || kl == "proxy-authorization"
             || kl == "proxy-authenticate"
             || kl == "keep-alive"
             || kl == "expect"
+            || kl == "te"
+            || kl == "trailer"
         {
             continue;
         }
@@ -1616,12 +1620,21 @@ mod tests {
                 ("Host".to_string(), "example.com".to_string()),
                 ("Upgrade".to_string(), "h2c".to_string()),
                 ("Proxy-Connection".to_string(), "keep-alive".to_string()),
+                ("TE".to_string(), "trailers".to_string()),
+                ("Trailer".to_string(), "X-Checksum".to_string()),
             ],
             body: Vec::new(),
         };
         let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
         assert!(!wire.contains("Upgrade:"), "{wire}");
         assert!(!wire.contains("Proxy-Connection:"), "{wire}");
+        let has = |name: &str| {
+            wire.to_lowercase()
+                .lines()
+                .any(|line| line.starts_with(&format!("{name}:")))
+        };
+        assert!(!has("te"), "{wire}");
+        assert!(!has("trailer"), "{wire}");
         assert!(wire.contains("Connection: keep-alive\r\n"), "{wire}");
     }
 }
