@@ -239,6 +239,7 @@ async fn handle_conn(
             BodySource::Streamed(framing),
             http10,
             client_close,
+            false,
         )
         .await;
         // The response must be delimited (or upgraded away) and the client must
@@ -442,6 +443,13 @@ async fn handle_h2_request(
         .unwrap_or_else(|| host.clone())
     };
     rt.send_log(format!("[MITM:h2] {} {host} -> {connect_host}", req.method));
+    // YARP forwards `TE: trailers` from an HTTP/2+ request to the h1 origin.
+    let te_trailers = req.headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("TE")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
+    });
 
     let (mut response_reader, response_writer) = tokio::io::duplex(64 * 1024);
     let task_req = req.clone();
@@ -473,6 +481,7 @@ async fn handle_h2_request(
             body,
             false,
             false,
+            te_trailers,
         )
         .await
     });
@@ -858,12 +867,19 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     client: &mut W,
     body: BodySource<'_>,
     http10: bool,
+    te_trailers: bool,
 ) -> Result<http1::ResponseHead, AttemptFailure> {
     let head_wire = match body.framing() {
-        None => http1::write_request_version(req, host, port, false, http10),
-        Some(framing) => {
-            http1::write_request_head_version(req, host, port, false, Some(framing), http10)
-        }
+        None => http1::write_request_version(req, host, port, false, http10, te_trailers),
+        Some(framing) => http1::write_request_head_version(
+            req,
+            host,
+            port,
+            false,
+            Some(framing),
+            http10,
+            te_trailers,
+        ),
     };
     let write = async {
         stream.write_all(&head_wire).await.ok()?;
@@ -1002,6 +1018,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     client: &mut W,
     body: &mut BodySource<'_>,
     http10: bool,
+    te_trailers: bool,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
         let via = if agent_on {
@@ -1029,6 +1046,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             client,
             body.reborrow(),
             http10,
+            te_trailers,
         )
         .await
         {
@@ -1081,6 +1099,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     mut body: BodySource<'_>,
     http10: bool,
     client_close: bool,
+    te_trailers: bool,
 ) -> bool {
     // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
     // so the time it reports covers the manifest lookup, the dialling and the
@@ -1262,6 +1281,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             write_half,
             body.reborrow(),
             http10,
+            te_trailers,
         )
         .await
         {
@@ -1382,6 +1402,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         write_half,
         &mut body,
         http10,
+        te_trailers,
     )
     .await;
     if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on && connect_host != host {
@@ -1420,6 +1441,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 write_half,
                 &mut body,
                 http10,
+                te_trailers,
             )
             .await;
             return finish_response(
@@ -3344,6 +3366,7 @@ mod tests {
         let request = http::Request::builder()
             .method("GET")
             .uri("https://upstream.test/hello")
+            .header("te", "trailers")
             .body(())
             .unwrap();
         let (response, _) = send.send_request(request, true).unwrap();
@@ -3361,6 +3384,7 @@ mod tests {
         let (head, _body) = seen.await.unwrap();
         assert!(head.starts_with("GET /hello HTTP/1.1\r\n"), "{head}");
         assert!(head.contains("Host: upstream.test\r\n"), "{head}");
+        assert!(head.contains("TE: trailers\r\n"), "{head}");
     }
 
     /// `HttpTransformer.TransformResponseTrailersAsync` copies response trailers;
@@ -3414,6 +3438,7 @@ mod tests {
         let request = http::Request::builder()
             .method("GET")
             .uri("https://upstream.test/hello")
+            .header("te", "trailers")
             .body(())
             .unwrap();
         let (response, _) = send.send_request(request, true).unwrap();

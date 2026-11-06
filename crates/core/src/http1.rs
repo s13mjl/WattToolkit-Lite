@@ -499,20 +499,24 @@ async fn read_n<R: AsyncReadExt + Unpin>(reader: &mut R, n: usize) -> Option<Vec
 
 /// Serialize a request to wire format (origin-form or absolute-form).
 pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -> Vec<u8> {
-    write_request_version(req, host, port, absolute, false)
+    write_request_version(req, host, port, absolute, false, false)
 }
 
 /// Like `write_request`, with the request line carrying the client's own HTTP
 /// version (`GetHttpVersion` in the original): an HTTP/1.0 client reaches the
 /// origin as an HTTP/1.0 request.
+///
+/// `te_trailers` mirrors YARP's h2 rule: `TE: trailers` from an HTTP/2+ client
+/// is forwarded to the h1 origin; every other TE value stays excluded.
 pub fn write_request_version(
     req: &HttpRequest,
     host: &str,
     port: u16,
     absolute: bool,
     http10: bool,
+    te_trailers: bool,
 ) -> Vec<u8> {
-    let mut out = write_request_head_version(req, host, port, absolute, None, http10);
+    let mut out = write_request_head_version(req, host, port, absolute, None, http10, te_trailers);
     out.extend_from_slice(&req.body);
     out
 }
@@ -530,7 +534,7 @@ pub fn write_request_head(
     absolute: bool,
     framing: Option<BodyFraming>,
 ) -> Vec<u8> {
-    write_request_head_version(req, host, port, absolute, framing, false)
+    write_request_head_version(req, host, port, absolute, framing, false, false)
 }
 
 /// Version-aware form of `write_request_head`.
@@ -541,6 +545,7 @@ pub fn write_request_head_version(
     absolute: bool,
     framing: Option<BodyFraming>,
     http10: bool,
+    te_trailers: bool,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(req.method.as_bytes());
@@ -595,6 +600,17 @@ pub fn write_request_head_version(
         if kl == "upgrade" {
             if upgrade.is_some() {
                 out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+            }
+            continue;
+        }
+        // `TE: trailers` is the one TE value an HTTP/2 request may carry; YARP
+        // forwards it to the h1 origin. Everything else stays excluded.
+        if kl == "te" {
+            if te_trailers
+                && v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
+            {
+                out.extend_from_slice(b"TE: trailers\r\n");
             }
             continue;
         }
@@ -2000,8 +2016,15 @@ mod tests {
             headers: vec![("Host".to_string(), "example.com".to_string())],
             body: Vec::new(),
         };
-        let wire =
-            String::from_utf8(write_request_version(&req, "example.com", 80, false, true)).unwrap();
+        let wire = String::from_utf8(write_request_version(
+            &req,
+            "example.com",
+            80,
+            false,
+            true,
+            false,
+        ))
+        .unwrap();
         assert!(wire.starts_with("GET /x HTTP/1.0\r\n"), "{wire}");
         let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
@@ -2117,6 +2140,56 @@ mod tests {
             wire.contains("Cookie: logged_in=yes; _octo=abc; user_session=xyz\r\n"),
             "{wire}"
         );
+    }
+
+    /// YARP forwards `TE: trailers` from an HTTP/2+ request to the h1 origin;
+    /// an h1 client's TE stays excluded, and non-trailers values never pass.
+    #[test]
+    fn te_trailers_is_forwarded_only_for_an_h2_client() {
+        let request = |te: &str| HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("TE".to_string(), te.to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let req = request("trailers");
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            None,
+            false,
+            true,
+        ))
+        .unwrap();
+        assert!(wire.contains("\r\nTE: trailers\r\n"), "{wire}");
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            None,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(!wire.to_lowercase().contains("\r\nte:"), "{wire}");
+        let gzip = request("gzip");
+        let wire = String::from_utf8(write_request_head_version(
+            &gzip,
+            "example.com",
+            443,
+            false,
+            None,
+            false,
+            true,
+        ))
+        .unwrap();
+        assert!(!wire.to_lowercase().contains("\r\nte:"), "{wire}");
     }
 
     /// `read_request` hands back a decoded body. The forwarded request must then

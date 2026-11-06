@@ -4160,11 +4160,19 @@ where
 {
     let (wire, streamed) = match framing {
         None => (
-            http1::write_request_version(req2, host, port, false, http10),
+            http1::write_request_version(req2, host, port, false, http10, false),
             None,
         ),
         Some(framing) => (
-            http1::write_request_head_version(req2, host, port, false, Some(framing), http10),
+            http1::write_request_head_version(
+                req2,
+                host,
+                port,
+                false,
+                Some(framing),
+                http10,
+                false,
+            ),
             Some(framing),
         ),
     };
