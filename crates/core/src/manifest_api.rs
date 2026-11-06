@@ -293,6 +293,46 @@ mod tests {
         );
     }
 
+    /// Every plain host pattern in the live manifest must select an entry of
+    /// the tree it builds - the lookup the proxy runs per request. Wildcards,
+    /// URL-shaped children and regex patterns are skipped (they need a concrete
+    /// URL, and their own match is covered by the unit tests).
+    #[test]
+    #[ignore = "network"]
+    fn every_live_host_pattern_selects_an_entry() {
+        fn enable(items: &mut [crate::model::AccelerateProject]) {
+            for p in items {
+                p.three_state_enable = Some(true);
+                enable(&mut p.items);
+            }
+        }
+        let mut groups = fetch().unwrap();
+        for g in &mut groups {
+            g.three_state_enable = Some(true);
+            enable(&mut g.items);
+        }
+        let tree = crate::manifest::build(&groups, "127.0.0.1");
+        assert!(!tree.is_empty());
+        for node in &tree {
+            for blob in node.patterns() {
+                for pattern in blob.split(';') {
+                    let pattern = pattern.trim();
+                    if pattern.is_empty()
+                        || pattern.contains('*')
+                        || pattern.contains("://")
+                        || pattern.starts_with('/')
+                    {
+                        continue;
+                    }
+                    assert!(
+                        crate::manifest::select(&tree, pattern, Some("https")).is_some(),
+                        "pattern {pattern} must select an entry"
+                    );
+                }
+            }
+        }
+    }
+
     /// Live check of the real endpoint and the `ureq` call path; ignored so the
     /// suite never depends on the network. Run with
     /// `cargo test -p wtlite-core -- --ignored`.
