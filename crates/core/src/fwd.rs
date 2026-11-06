@@ -116,8 +116,8 @@ pub async fn run_steered_tunnel_on(listener: TcpListener, rt: FwdRuntime) -> Res
 /// request or delivers the head in several TCP segments, which makes browsers
 /// retry the PAC fetch forever.
 async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
-    let req = match http1::read_request(&mut tcp).await {
-        Some(r) => r,
+    let (req, framing) = match http1::read_request_head(&mut tcp).await {
+        Some(parts) => parts,
         None => return Ok(()),
     };
     let method = req.method.clone();
@@ -136,7 +136,7 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
     // Every absolute-form request is forwarded, whatever its method: the
     // original Kestrel/YARP pipeline has no method allowlist, and a proxy that
     // answered PUT/PATCH/DELETE/OPTIONS with 400 would break APIs that use them.
-    handle_http(&mut tcp, req, &rt).await
+    handle_http_body(&mut tcp, req, Some(framing), &rt).await
 }
 
 /// CONNECT tunnel: reply 200, then either terminate TLS locally or relay bytes
@@ -1990,6 +1990,78 @@ mod tests {
         String::from_utf8_lossy(&buf).to_string()
     }
 
+    /// The plain-forward leg's half of the streaming work: when the body is still
+    /// on the client connection, `read_request_head` leaves it there and
+    /// `pump_request_body` hands it to the upstream as it arrives.
+    #[tokio::test]
+    async fn a_streamed_upload_reaches_the_upstream() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut body = [0u8; 5];
+            sock.read_exact(&mut body).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nok-ok",
+            )
+            .await
+            .unwrap();
+            (String::from_utf8_lossy(&head).to_string(), body)
+        });
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(async move {
+            let (req, framing) = http1::read_request_head(&mut server).await.unwrap();
+            assert_eq!(framing, http1::BodyFraming::Length(5));
+            handle_http_body(&mut server, req, Some(framing), &rt)
+                .await
+                .unwrap();
+        });
+        client
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{up_port}/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut answer),
+        )
+        .await
+        .expect("the proxy did not answer within 5s")
+        .unwrap();
+        task.await.unwrap();
+        let (head, body) = seen.await.unwrap();
+        assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+        assert_eq!(&body, b"hello");
+        assert!(String::from_utf8_lossy(&answer).contains("200 OK"));
+    }
+
     #[tokio::test]
     async fn an_origin_form_request_is_answered_with_the_pac_file() {
         // The original `HttpProxyPacMiddleware` answers **every** request whose
@@ -2917,10 +2989,25 @@ async fn serve_pac(
     Ok(())
 }
 
-/// Absolute-URI HTTP request: read the full request, forward to the origin.
+/// Absolute-URI HTTP request whose body is already in `req.body`.
+#[cfg(test)]
 async fn handle_http(
     tcp: &mut TcpStream,
     req: http1::HttpRequest,
+    rt: &FwdRuntime,
+) -> Result<(), String> {
+    handle_http_body(tcp, req, None, rt).await
+}
+
+/// Absolute-URI HTTP request, forwarded to the origin.
+///
+/// `framing = Some(..)`: the body is still on `tcp` and is pumped straight to
+/// the upstream, the way the original's YARP forwarder copies it through.
+/// `None`: the body already sits in `req.body`.
+async fn handle_http_body(
+    tcp: &mut TcpStream,
+    req: http1::HttpRequest,
+    framing: Option<http1::BodyFraming>,
     rt: &FwdRuntime,
 ) -> Result<(), String> {
     // The original's request span begins in `RequestLoggingMiddleware`, i.e.
@@ -3206,6 +3293,7 @@ async fn handle_http(
                     &req.method,
                     "http",
                     started,
+                    framing,
                 )
                 .await
             }
@@ -3231,6 +3319,7 @@ async fn handle_http(
             &req.method,
             "http",
             started,
+            framing,
         )
         .await
     }
@@ -3264,11 +3353,18 @@ async fn transmit_http<S>(
     method: &str,
     scheme: &str,
     started: std::time::Instant,
+    framing: Option<http1::BodyFraming>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let wire = http1::write_request(req2, host, port, false);
+    let (wire, streamed) = match framing {
+        None => (http1::write_request(req2, host, port, false), None),
+        Some(framing) => (
+            http1::write_request_head(req2, host, port, false, Some(framing)),
+            Some(framing),
+        ),
+    };
     {
         let now = std::time::Instant::now();
         let sent = http1::request_wire_len(req2);
@@ -3278,6 +3374,17 @@ where
     }
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
         return Ok(());
+    }
+    if let Some(framing) = streamed {
+        // The body may take minutes; the original sets no per-request body
+        // timeout, so only the head above is bounded.
+        if http1::pump_request_body(tcp, &mut upstream, framing)
+            .await
+            .is_err()
+            || upstream.flush().await.is_err()
+        {
+            return Ok(());
+        }
     }
     let mut head =
         match http1::read_response_head(&mut upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
