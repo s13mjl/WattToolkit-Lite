@@ -252,31 +252,51 @@ impl AccelerateProject {
         out
     }
 
-    /// Restore three-state from a set of persisted (leaf) IDs.
+    /// Restore three-state from a set of persisted IDs.
     ///
-    /// Children are restored first and a container's own state is then derived
-    /// from them, so an expanded subtree keeps a consistent three-state value.
+    /// Mirrors `RestoreAccelerateEnableAllIds` (`ProxyService.cs` L500-L513):
+    /// only leaves whose ID was saved are switched on; every other leaf keeps
+    /// the state the manifest gave it — the original never disables here.
+    /// Containers are then derived from their children, which is what the
+    /// original's checkbox bindings display.
     pub fn restore_enable(&mut self, enabled: &std::collections::HashSet<String>) {
         if self.items.is_empty() {
-            self.three_state_enable = Some(enabled.contains(&self.id));
+            if enabled.contains(&self.id) {
+                self.three_state_enable = Some(true);
+            }
         } else {
             for c in self.items.iter_mut() {
                 c.restore_enable(enabled);
             }
-            // Derive the container state from its children.
-            let leaves = self.all_leaves();
-            let on = leaves
-                .iter()
-                .filter(|l| l.three_state_enable == Some(true))
-                .count();
-            self.three_state_enable = if on == 0 {
-                Some(false)
-            } else if on == leaves.len() {
-                Some(true)
-            } else {
-                None // indeterminate
-            };
+            self.derive_containers();
         }
+    }
+
+    /// Derive a container's flag from its leaves; the original's DTO bindings
+    /// recompute a parent checkbox whenever a child's state changes.
+    pub fn recompute_enable(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        for c in self.items.iter_mut() {
+            c.recompute_enable();
+        }
+        self.derive_containers();
+    }
+
+    fn derive_containers(&mut self) {
+        let leaves = self.all_leaves();
+        let on = leaves
+            .iter()
+            .filter(|l| l.three_state_enable == Some(true))
+            .count();
+        self.three_state_enable = if on == 0 {
+            Some(false)
+        } else if on == leaves.len() {
+            Some(true)
+        } else {
+            None // indeterminate
+        };
     }
 }
 
@@ -293,6 +313,33 @@ pub struct AccelerateProjectGroup {
     pub three_state_enable: Option<bool>,
     #[serde(default)]
     pub items: Vec<AccelerateProject>,
+}
+
+impl AccelerateProjectGroup {
+    /// Derive the group flag from its items, matching the original group DTO:
+    /// none on -> off, all on -> on, otherwise indeterminate.
+    pub fn recompute_enable(&mut self) {
+        for p in self.items.iter_mut() {
+            p.recompute_enable();
+        }
+        let mut on = 0;
+        let mut total = 0;
+        for p in &self.items {
+            let leaves = p.all_leaves();
+            total += leaves.len();
+            on += leaves
+                .iter()
+                .filter(|l| l.three_state_enable == Some(true))
+                .count();
+        }
+        self.three_state_enable = if total == 0 || on == 0 {
+            Some(false)
+        } else if on == total {
+            Some(true)
+        } else {
+            None
+        };
+    }
 }
 
 impl Default for AccelerateProjectGroup {
@@ -343,14 +390,10 @@ mod tests {
         assert_eq!(bare.port, 0);
     }
 
-    /// Restoring the saved selection is exact in both directions: a leaf is on iff
-    /// the set names it, and a container reports what its leaves say. The original's
-    /// `RestoreAccelerateEnableAllIds` only ever turns things **on** (a leaf whose
-    /// data default is on comes back on even after the user turned it off, and an
-    /// empty set skips the restore entirely). Those are defects rather than
-    /// behaviour worth copying: here the selection really is what gets accelerated.
+    /// Mirrors `RestoreAccelerateEnableAllIds`: saved leaves are switched on and
+    /// every other leaf keeps the manifest's own state; nothing is disabled.
     #[test]
-    fn restore_enable_honours_both_directions() {
+    fn restore_enable_only_turns_saved_leaves_on() {
         let mut project: AccelerateProject = serde_json::from_str(
             r#"{"id":"p","name":"p","match_domain_names":"",
                  "items":[
@@ -362,11 +405,22 @@ mod tests {
         let saved: std::collections::HashSet<String> =
             ["off-before".to_string()].into_iter().collect();
         project.restore_enable(&saved);
-        assert_eq!(project.items[0].three_state_enable, Some(false));
+        assert_eq!(
+            project.items[0].three_state_enable,
+            Some(true),
+            "a leaf that is not saved keeps the manifest state"
+        );
         assert_eq!(project.items[1].three_state_enable, Some(true));
-        assert_eq!(project.three_state_enable, None, "one of the two is on");
+        assert_eq!(project.three_state_enable, Some(true), "both leaves on");
 
-        project.restore_enable(&std::collections::HashSet::new());
-        assert_eq!(project.three_state_enable, Some(false), "nothing selected");
+        // An empty set leaves everything as the manifest had it; the original
+        // skips the restore entirely behind `Any_Nullable()`.
+        let mut untouched: AccelerateProject = serde_json::from_str(
+            r#"{"id":"q","name":"q","match_domain_names":"",
+                 "items":[{"id":"x","name":"x","match_domain_names":"x.com","three_state_enable":false}]}"#,
+        )
+        .unwrap();
+        untouched.restore_enable(&std::collections::HashSet::new());
+        assert_eq!(untouched.items[0].three_state_enable, Some(false));
     }
 }

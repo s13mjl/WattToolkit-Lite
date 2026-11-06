@@ -2,7 +2,7 @@
 //! local cache, falling back to the built-in list. Mirrors the original
 //! AcceleratorService (local cache LOCAL_ACCELERATE first, then API, then
 //! default). The API is unavailable in this secondary development, so the
-//! chain is: local cache -> built-in.
+//! chain is: local cache -> the original's own cache (read-only) -> built-in.
 
 use crate::data;
 use crate::model::AccelerateProjectGroup;
@@ -36,6 +36,13 @@ impl AccelerateService {
     }
 
     fn store(&self, groups: Vec<AccelerateProjectGroup>, source: &str) {
+        let mut groups = groups;
+        // The original's DTO bindings show a parent checkbox as the summary of
+        // its children; derive that once here so a loaded manifest never shows
+        // a group state that disagrees with its leaves.
+        for g in groups.iter_mut() {
+            g.recompute_enable();
+        }
         let mut g = self.inner.write().unwrap();
         g.groups = groups.clone();
         g.source = source.to_string();
@@ -76,7 +83,11 @@ impl AccelerateService {
                 ),
             }
         }
-        // 2. Built-in fallback.
+        // 2. The manifest the original itself is using on this machine.
+        if let Some(groups) = self.load_original() {
+            return Ok(groups);
+        }
+        // 3. Built-in fallback.
         let groups = data::built_in_groups();
         self.store(groups.clone(), "built-in");
         Ok(groups)
@@ -111,9 +122,42 @@ impl AccelerateService {
                 ),
             }
         }
+        if let Some(groups) = self.load_original() {
+            return Ok(groups);
+        }
         let groups = data::built_in_groups();
         self.store(groups.clone(), "built-in");
         Ok(groups)
+    }
+
+    /// The original's own `LOCAL_ACCELERATE.json` (MessagePack + LZ4), read-only.
+    /// It is the list the original on this machine accelerates with, so it beats
+    /// this program's hand-written one; a missing or unreadable cache is logged
+    /// and skipped.
+    fn load_original(&self) -> Option<Vec<AccelerateProjectGroup>> {
+        for path in paths::original_accelerate_paths() {
+            if !path.exists() {
+                continue;
+            }
+            match crate::manifest_cache::load(&path) {
+                Ok(groups) => {
+                    log::info!(
+                        target: "wtlite_core::service",
+                        "加速清单 {}（原版缓存）已加载：{} 个分组",
+                        path.display(),
+                        groups.len()
+                    );
+                    self.store(groups.clone(), "original cache");
+                    return Some(groups);
+                }
+                Err(e) => log::warn!(
+                    target: "wtlite_core::service",
+                    "加速清单 {}（原版缓存）解析失败（{e}），继续下一条来源",
+                    path.display()
+                ),
+            }
+        }
+        None
     }
 
     pub fn groups(&self) -> Vec<AccelerateProjectGroup> {
@@ -125,7 +169,14 @@ impl AccelerateService {
     }
 
     /// Restore the three-state enable flags from the enabled IDs.
+    ///
+    /// The original guards this with `SupportProxyServicesStatus.Any_Nullable()`
+    /// (`ProxyService.cs` L444): with nothing saved the manifest's own `Checked`
+    /// values stand, so an empty list must not clear the selection.
     pub fn apply_enabled(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
         let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
         let mut g = self.inner.write().unwrap();
         for grp in g.groups.iter_mut() {

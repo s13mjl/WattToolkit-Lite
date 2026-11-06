@@ -38,3 +38,26 @@ pub fn settings_dir() -> std::path::PathBuf {
 pub fn local_accelerate_path() -> std::path::PathBuf {
     cache_dir().join("LOCAL_ACCELERATE.json")
 }
+
+/// Where the *original* stores its manifest cache
+/// (`ProxyService.LoadOrSaveLocalAccelerate`: `Path.Combine(Plugin.Instance.AppDataDirectory,
+/// "LOCAL_ACCELERATE.json")`, the plugin root being
+/// `%LOCALAPPDATA%\{ProductName}\Plugins\Accelerator`). Read-only: this program
+/// only reads the public acceleration list, never anything else from there. Both
+/// product names the original has shipped under are tried.
+pub fn original_accelerate_paths() -> Vec<std::path::PathBuf> {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    if base.is_empty() {
+        return Vec::new();
+    }
+    ["Steam++", "WattToolkit"]
+        .iter()
+        .map(|name| {
+            std::path::Path::new(&base)
+                .join(name)
+                .join("Plugins")
+                .join("Accelerator")
+                .join("LOCAL_ACCELERATE.json")
+        })
+        .collect()
+}

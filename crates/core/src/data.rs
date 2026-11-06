@@ -163,10 +163,11 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                     9,
                     "githubusercontent.com;*.githubusercontent.com",
                 ),
-                // No `IPAddress` here, exactly like the official built-in data:
-                // the endpoint comes from the DoH answer. Hard-coding a US edge
-                // made every request that edge could not serve wait out the 10 s
-                // per-endpoint timeout before falling back.
+                // No `IPAddress` here, unlike entries in the official manifest
+                // (its Github items carry fixed IPs): the endpoint comes from the
+                // DoH answer. Hard-coding a US edge made every request that edge
+                // could not serve wait out the 10 s per-endpoint timeout before
+                // falling back.
                 leaf(
                     "gh-website",
                     "Github 网站 (Git Push)",
