@@ -1087,12 +1087,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             let body =
                 format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error
-Content-Type: text/plain; charset=utf-8
-                 Content-Length: {}
-Connection: close
-
-",
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = write_half.write_all(head.as_bytes()).await;
@@ -3049,6 +3045,50 @@ mod tests {
         assert!(!pollution_guard_needed(false, false, true, "example.com"));
         assert!(!pollution_guard_needed(false, false, false, "127.0.0.1"));
         assert!(!pollution_guard_needed(false, false, false, "localhost"));
+    }
+
+    /// The refusal itself must be a well-formed HTTP/1.1 answer: CRLF line
+    /// endings and a `Content-Length` that is a header of its own, not a
+    /// continuation folded into the previous value.
+    #[tokio::test]
+    async fn the_pollution_guard_answer_is_a_well_formed_http_response() {
+        let root = crate::cert::test_root();
+        let (rt, _log_rx) = test_mitm_runtime(
+            "127.0.0.1:9".parse().unwrap(),
+            crate::model::ExternalProxyType::Http,
+            &root,
+        );
+        let addr = test_mitm_listener(rt, 443).await;
+        let connector = test_client(&root);
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // `localhost.` carries a dot (so `IsDomain` is true) and the OS resolver
+        // answers it from the hosts file with a loopback address - the guard's
+        // exact shape, entirely offline. The agent is never dialled.
+        let mut tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost.").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost.\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\r\nContent-Length: "),
+            "the length must be a header of its own: {text}"
+        );
+        assert!(text.contains("\r\n\r\n"), "{text}");
+        assert!(
+            !text.contains("\n                 Content-Length"),
+            "a folded header is invisible to clients: {text}"
+        );
     }
 
     /// The real manifest's URL-shaped children (`https://host/path`) only win
