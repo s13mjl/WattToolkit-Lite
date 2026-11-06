@@ -350,6 +350,11 @@ pub fn run(icon: IconData) -> Result<(), String> {
 
         let minimize =
             with_app(|a| a.settings.general.minimize_on_startup && a.tray_enabled).unwrap_or(false);
+        // The original's boot task starts the program with `-clt c -silence`
+        // (`IPlatformService.SystemBootRunArguments`), and `-silence` forces the
+        // minimized-to-tray start (`Startup.Commands`: `IsMinimize = silence`).
+        let silence = std::env::args().any(|arg| arg == "-silence" || arg == "--silence");
+        let minimize = minimize || (silence && with_app(|a| a.tray_enabled).unwrap_or(false));
         if minimize {
             with_app(|a| a.hidden_to_tray = true);
         } else {
@@ -358,6 +363,14 @@ pub fn run(icon: IconData) -> Result<(), String> {
             // The tree's first paint can reset check-state images set while the
             // window was hidden; reapply them as soon as the window is visible.
             wm::PostMessageW(hwnd, WM_APP_INIT_SYNC, 0, 0);
+        }
+        // `ProgramStartupRunProxy`: `ProxyService.Initialize` starts the proxy by
+        // itself after the manifest is loaded, so this happens once the window and
+        // tray exist (a toast can be shown or suppressed either way).
+        let run_on_start =
+            with_app(|a| a.settings.proxy.program_startup_run_proxy).unwrap_or(false);
+        if run_on_start && !with_app(|a| a.proxy.is_running()).unwrap_or(true) {
+            with_app(|a| a.start_accel());
         }
         drain_actions();
 

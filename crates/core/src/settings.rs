@@ -133,25 +133,102 @@ impl Settings {
     }
 }
 
-/// Registry value name for the auto-run entry (HKCU Run key).
-const AUTO_RUN_VALUE: &str = "WattToolkit-Lite";
+/// Registry value name the earlier Lite builds wrote (HKCU Run); removed on the
+/// next toggle so an upgrade cannot leave two auto-start entries behind.
+const LEGACY_RUN_VALUE: &str = "WattToolkit-Lite";
 
-/// Enable or disable auto-run at startup via the HKCU Run key
-/// (mirrors the original startup setting behavior).
-pub fn set_auto_run_on_startup(enable: bool) -> Result<(), String> {
+/// Task name mirrors `ScheduledTaskServiceImpl`: `{name}_{{{user}}}` with the
+/// domain separator replaced, e.g. `WattToolkit-Lite_{DESKTOP-ABC_user}`.
+fn auto_start_task_name(user: &str) -> String {
+    format!("WattToolkit-Lite_{{{}}}", user.replace('\\', "_"))
+}
+
+fn current_user() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    if user.is_empty() {
+        return "User".to_string();
+    }
+    if domain.is_empty() {
+        user
+    } else {
+        format!("{domain}\\{user}")
+    }
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// The logon task the original registers
+/// (`ScheduledTaskServiceImpl.PowerShell.GetScheduledTaskXml`): logon trigger,
+/// interactive token, `HighestAvailable` (the proxy needs elevation for hosts,
+/// WinDivert and the registry), the silent start arguments and no time limit.
+fn boot_task_xml(exe: &std::path::Path, workdir: &std::path::Path, user: &str) -> String {
+    let exe = xml_escape(&exe.display().to_string());
+    let workdir = xml_escape(&workdir.display().to_string());
+    let user = xml_escape(user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>WattToolkit-Lite System Boot Run</Description></RegistrationInfo><Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers><Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>false</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><Duration>PT10M</Duration><WaitTimeout>PT1H</WaitTimeout><StopOnIdleEnd>true</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings><Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>-clt c -silence</Arguments><WorkingDirectory>{workdir}</WorkingDirectory></Exec></Actions></Task>"#
+    )
+}
+
+fn remove_legacy_run_value() {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (run, _) = hkcu
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-        .map_err(|e| e.to_string())?;
+    if let Ok((run, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
+        let _ = run.delete_value(LEGACY_RUN_VALUE);
+    }
+}
+
+/// Enable or disable auto-run at startup through a Task Scheduler logon task,
+/// exactly like the original's `IScheduledTaskService.SetBootAutoStart`: the
+/// task starts elevated at logon with `-clt c -silence`.
+pub fn set_auto_run_on_startup(enable: bool) -> Result<(), String> {
+    let user = current_user();
+    let task = auto_start_task_name(&user);
     if enable {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        run.set_value(AUTO_RUN_VALUE, &format!(r#""{}""#, exe.display()))
-            .map_err(|e| e.to_string())?;
+        let workdir = exe
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let xml = boot_task_xml(&exe, &workdir, &user);
+        // Task Scheduler reads the XML as UTF-16 with a byte-order mark.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path =
+            std::env::temp_dir().join(format!("wtlite-autostart-{}.xml", std::process::id()));
+        std::fs::write(&path, &utf16).map_err(|e| e.to_string())?;
+        let output = std::process::Command::new("schtasks")
+            .args(["/Create", "/TN", &task, "/XML"])
+            .arg(&path)
+            .arg("/F")
+            .output()
+            .map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&path);
+        let output = output?;
+        if !output.status.success() {
+            return Err(format!(
+                "schtasks /Create 失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
     } else {
-        let _ = run.delete_value(AUTO_RUN_VALUE);
+        // Deleting an absent task is an error to schtasks; nothing to clean.
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", &task, "/F"])
+            .output();
     }
+    remove_legacy_run_value();
     Ok(())
 }
 
@@ -199,5 +276,41 @@ mod tests {
         assert_eq!(p.two_level_agent_ip, "127.0.0.1");
         assert_eq!(p.two_level_agent_port, 7890);
         assert!(p.support_proxy_services_status.is_empty());
+    }
+
+    /// The boot task mirrors `ScheduledTaskServiceImpl`'s XML: per-user logon
+    /// trigger, interactive token, highest run level and the silent arguments.
+    #[test]
+    fn the_boot_task_name_and_xml_mirror_the_originals() {
+        assert_eq!(
+            super::auto_start_task_name(r"DESKTOP-ABC\user"),
+            "WattToolkit-Lite_{DESKTOP-ABC_user}"
+        );
+        let xml = super::boot_task_xml(
+            std::path::Path::new(r"C:\apps\wattoolkit-lite.exe"),
+            std::path::Path::new(r"C:\apps"),
+            r"DESKTOP-ABC\user",
+        );
+        assert!(
+            xml.contains("<RunLevel>HighestAvailable</RunLevel>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<LogonType>InteractiveToken</LogonType>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<Arguments>-clt c -silence</Arguments>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r"<Command>C:\apps\wattoolkit-lite.exe</Command>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<LogonTrigger>"), "{xml}");
     }
 }
