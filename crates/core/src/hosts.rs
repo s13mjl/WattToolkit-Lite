@@ -313,6 +313,31 @@ pub fn update_hosts(entries: &[(String, String)]) -> Result<(), String> {
     update_hosts_at(&hosts_file_path(), entries)
 }
 
+/// Whether the file still carries our block with every expected entry.
+///
+/// The original runs a `FileSystemWatcher` while Hosts acceleration is active and
+/// re-applies the block whenever another program rewrites the file; this is the
+/// condition that check answers.
+pub fn block_is_intact(entries: &[(String, String)]) -> bool {
+    block_is_intact_at(&hosts_file_path(), entries)
+}
+
+fn block_is_intact_at(path: &Path, entries: &[(String, String)]) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.contains(MARK_START) && !text.contains(LEGACY_MARK_START) {
+        return false;
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    entries.iter().all(|(host, ip)| {
+        lines
+            .iter()
+            .any(|line| line.eq_ignore_ascii_case(&format!("{ip} {host}")))
+    })
+}
+
 fn remove_hosts_at(path: &Path) -> Result<(), String> {
     let content = read_hosts_at(path).unwrap_or_default();
     let mut main_lines: Vec<String> = Vec::new();
@@ -409,6 +434,26 @@ pub fn reset_file() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The watcher condition: the block and all entries must still be present.
+    #[test]
+    fn an_overwritten_hosts_file_is_detected() {
+        let path = temp_hosts();
+        let entries = vec![
+            ("example.com".to_string(), "127.0.0.1".to_string()),
+            ("example.org".to_string(), "10.0.0.1".to_string()),
+        ];
+        super::update_hosts_at(&path, &entries).unwrap();
+        assert!(super::block_is_intact_at(&path, &entries));
+        std::fs::write(
+            &path,
+            "127.0.0.1 other.test
+",
+        )
+        .unwrap();
+        assert!(!super::block_is_intact_at(&path, &entries));
+        let _ = std::fs::remove_file(&path);
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -383,6 +383,9 @@ struct Inner {
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     tasks: Vec<JoinHandle<()>>,
     windivert_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Stop flag of the Hosts-mode re-apply poller (`HostsFileServiceImpl`'s
+    /// `FileSystemWatcher` equivalent).
+    hosts_watch_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// One stop flag per running loopback port rewrite (`TcpInterceptHostedService`
     /// runs one interceptor per port pair, and they stop with the proxy).
     tcp_redirect_stop: Vec<Arc<std::sync::atomic::AtomicBool>>,
@@ -460,6 +463,7 @@ impl ProxyManager {
                 runtime: None,
                 tasks: Vec::new(),
                 windivert_stop: None,
+                hosts_watch_stop: None,
                 tcp_redirect_stop: Vec::new(),
                 log_tx: None,
                 stats,
@@ -772,6 +776,38 @@ impl ProxyManager {
                         self.stop_inner();
                         return Err(format!("update hosts failed: {e}"));
                     }
+                    // `HostsFileServiceImpl` runs a `FileSystemWatcher` while the
+                    // block is installed and re-applies it when another program
+                    // rewrites the file (debounced). A 2 s polling check is the
+                    // same guarantee without a directory handle; it stops with
+                    // the proxy.
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    {
+                        let mut g = self.inner.lock().unwrap();
+                        g.hosts_watch_stop = Some(stop.clone());
+                    }
+                    let entries = hosts_entries.clone();
+                    std::thread::spawn(move || {
+                        use std::sync::atomic::Ordering;
+                        while !stop.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(2000));
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if !hosts::block_is_intact(&entries) {
+                                match hosts::update_hosts(&entries) {
+                                    Ok(()) => log::info!(
+                                        target: "wtlite_core::proxy",
+                                        "hosts 被外部修改，已重新写入加速条目"
+                                    ),
+                                    Err(e) => log::warn!(
+                                        target: "wtlite_core::proxy",
+                                        "hosts 被外部修改，重写失败: {e}"
+                                    ),
+                                }
+                            }
+                        }
+                    });
                 }
                 // 3. Start the MITM listener on 443 - or, exactly like the original,
                 // on the first free TCP port from there, with the loopback rewrite
@@ -1188,6 +1224,9 @@ impl ProxyManager {
     fn stop_inner(&self) {
         let mut g = self.inner.lock().unwrap();
         if let Some(f) = g.windivert_stop.take() {
+            f.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(f) = g.hosts_watch_stop.take() {
             f.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         for f in g.tcp_redirect_stop.drain(..) {
