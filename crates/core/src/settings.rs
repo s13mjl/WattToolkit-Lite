@@ -54,6 +54,9 @@ pub struct ProxySettings {
     pub enable_tls_decryption: bool,
     pub only_enable_proxy_script: bool,
     pub program_startup_run_proxy: bool,
+    /// Script injection switch. The original defaults it to `false`
+    /// (`IProxySettings.DefaultIsEnableScript`); this program has no script
+    /// source, so only the toggle state is carried.
     pub is_enable_script: bool,
     pub two_level_agent_enable: bool,
     pub two_level_agent_type: ExternalProxyType,
@@ -79,7 +82,7 @@ impl Default for ProxySettings {
             enable_tls_decryption: true,
             only_enable_proxy_script: false,
             program_startup_run_proxy: false,
-            is_enable_script: true,
+            is_enable_script: false,
             two_level_agent_enable: false,
             two_level_agent_type: ExternalProxyType::default(),
             two_level_agent_ip: "127.0.0.1".to_string(),
@@ -171,5 +174,30 @@ mod tests {
         assert!(partial.proxy.enable_tls_decryption);
         // And the same value is what a fresh install (no file) starts from.
         assert!(Settings::default().proxy.enable_tls_decryption);
+    }
+
+    /// The fresh-install defaults mirror `IProxySettings` on Windows, so a new
+    /// install starts from the same state as the original before any toggle.
+    #[test]
+    fn defaults_match_the_originals_proxy_settings() {
+        let p = Settings::default().proxy;
+        assert_eq!(p.proxy_mode, crate::model::ProxyMode::Hosts);
+        assert_eq!(p.system_proxy_ip, "0.0.0.0");
+        assert_eq!(p.system_proxy_port, 26561);
+        assert_eq!(p.proxy_master_dns, "223.5.5.5");
+        assert!(p.use_doh);
+        assert!(p.proxy_before_dns_check);
+        assert!(p.enable_http_proxy_to_https);
+        assert!(!p.only_enable_proxy_script);
+        assert!(!p.program_startup_run_proxy);
+        assert!(!p.is_enable_script, "DefaultIsEnableScript is false");
+        assert!(!p.two_level_agent_enable);
+        assert_eq!(
+            p.two_level_agent_type,
+            crate::model::ExternalProxyType::Socks5
+        );
+        assert_eq!(p.two_level_agent_ip, "127.0.0.1");
+        assert_eq!(p.two_level_agent_port, 7890);
+        assert!(p.support_proxy_services_status.is_empty());
     }
 }
