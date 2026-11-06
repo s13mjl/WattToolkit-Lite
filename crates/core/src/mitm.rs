@@ -1012,7 +1012,11 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
 #[allow(clippy::too_many_arguments)]
 /// The original's guard covers every request whose manifest lookup failed and
 /// whose host is domain-like (`IsDomain`), unless `OnlyEnableProxyScript`
-/// suppresses the whole manifest lookup.
+/// suppresses the whole manifest lookup. A host that is not domain-like (IP
+/// literal, dotless name) skips the guard in the original and then ends in its
+/// `next(context)` 404; this proxy forwards such a host instead, so a
+/// system-proxy user reaches a router or an intranet name normally (recorded
+/// deviation).
 fn pollution_guard_needed(
     accelerated: bool,
     entry_selected: bool,
