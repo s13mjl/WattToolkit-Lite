@@ -142,7 +142,7 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         // Every absolute-form request is forwarded, whatever its method: the
         // original Kestrel/YARP pipeline has no method allowlist, and a proxy that
         // answered PUT/PATCH/DELETE/OPTIONS with 400 would break APIs that use them.
-        let keep_alive = handle_http_body(&mut tcp, req, Some(framing), &rt).await?;
+        let keep_alive = handle_http_body(&mut tcp, req, Some(framing), &rt, http10).await?;
         // Kestrel keeps an HTTP/1.1 connection open for the next request unless
         // the client sent `Connection: close` or the response closed it. The local
         // PAC/302/500 answers carry a length and report true; the 502 does not and
@@ -2191,7 +2191,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let (req, framing, _) = http1::read_request_head(&mut server).await.unwrap();
             assert_eq!(framing, http1::BodyFraming::Length(5));
-            handle_http_body(&mut server, req, Some(framing), &rt)
+            handle_http_body(&mut server, req, Some(framing), &rt, false)
                 .await
                 .unwrap();
         });
@@ -3303,7 +3303,9 @@ async fn handle_http(
     req: http1::HttpRequest,
     rt: &FwdRuntime,
 ) -> Result<(), String> {
-    handle_http_body(tcp, req, None, rt).await.map(|_| ())
+    handle_http_body(tcp, req, None, rt, false)
+        .await
+        .map(|_| ())
 }
 
 /// Absolute-URI HTTP request, forwarded to the origin.
@@ -3316,6 +3318,7 @@ async fn handle_http_body(
     req: http1::HttpRequest,
     framing: Option<http1::BodyFraming>,
     rt: &FwdRuntime,
+    http10: bool,
 ) -> Result<bool, String> {
     // The original's request span begins in `RequestLoggingMiddleware`, i.e.
     // once the request has been parsed; the manifest lookup, the dialling and
@@ -3612,6 +3615,7 @@ async fn handle_http_body(
                     "http",
                     started,
                     framing,
+                    http10,
                 )
                 .await
             }
@@ -3639,6 +3643,7 @@ async fn handle_http_body(
             "http",
             started,
             framing,
+            http10,
         )
         .await
     }
@@ -3680,14 +3685,18 @@ async fn transmit_http<S>(
     scheme: &str,
     started: std::time::Instant,
     framing: Option<http1::BodyFraming>,
+    http10: bool,
 ) -> Result<bool, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (wire, streamed) = match framing {
-        None => (http1::write_request(req2, host, port, false), None),
+        None => (
+            http1::write_request_version(req2, host, port, false, http10),
+            None,
+        ),
         Some(framing) => (
-            http1::write_request_head(req2, host, port, false, Some(framing)),
+            http1::write_request_head_version(req2, host, port, false, Some(framing), http10),
             Some(framing),
         ),
     };

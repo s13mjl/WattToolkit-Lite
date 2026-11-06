@@ -478,7 +478,20 @@ async fn read_n<R: AsyncReadExt + Unpin>(reader: &mut R, n: usize) -> Option<Vec
 
 /// Serialize a request to wire format (origin-form or absolute-form).
 pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -> Vec<u8> {
-    let mut out = write_request_head(req, host, port, absolute, None);
+    write_request_version(req, host, port, absolute, false)
+}
+
+/// Like `write_request`, with the request line carrying the client's own HTTP
+/// version (`GetHttpVersion` in the original): an HTTP/1.0 client reaches the
+/// origin as an HTTP/1.0 request.
+pub fn write_request_version(
+    req: &HttpRequest,
+    host: &str,
+    port: u16,
+    absolute: bool,
+    http10: bool,
+) -> Vec<u8> {
+    let mut out = write_request_head_version(req, host, port, absolute, None, http10);
     out.extend_from_slice(&req.body);
     out
 }
@@ -496,6 +509,18 @@ pub fn write_request_head(
     absolute: bool,
     framing: Option<BodyFraming>,
 ) -> Vec<u8> {
+    write_request_head_version(req, host, port, absolute, framing, false)
+}
+
+/// Version-aware form of `write_request_head`.
+pub fn write_request_head_version(
+    req: &HttpRequest,
+    host: &str,
+    port: u16,
+    absolute: bool,
+    framing: Option<BodyFraming>,
+    http10: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(req.method.as_bytes());
     out.push(b' ');
@@ -505,7 +530,11 @@ pub fn write_request_head(
     } else {
         out.extend_from_slice(req.path.as_bytes());
     }
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    out.extend_from_slice(if http10 {
+        b" HTTP/1.0\r\n" as &[u8]
+    } else {
+        b" HTTP/1.1\r\n"
+    });
     // `ReverseProxyHttpClientHandler.SendAsync` sets
     // `request.Headers.Host = uri.Host` - the URI's host, which never carries a
     // port - so the upstream Host header is always the bare host name, whatever
@@ -1537,6 +1566,23 @@ mod tests {
         assert!(client_wants_close(&req(Some("close")), true));
         assert!(!client_wants_close(&req(Some("Keep-Alive")), true));
         assert!(!client_wants_close(&req(Some("keep-alive, foo")), true));
+    }
+
+    /// `GetHttpVersion`: an HTTP/1.0 client's request reaches the origin as an
+    /// HTTP/1.0 request line; the ordinary writer keeps 1.1.
+    #[test]
+    fn http10_requests_keep_their_version_upstream() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/x".to_string(),
+            headers: vec![("Host".to_string(), "example.com".to_string())],
+            body: Vec::new(),
+        };
+        let wire =
+            String::from_utf8(write_request_version(&req, "example.com", 80, false, true)).unwrap();
+        assert!(wire.starts_with("GET /x HTTP/1.0\r\n"), "{wire}");
+        let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
+        assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
     }
 
     /// HTTP/2 may split cookies over several `cookie` headers; the h1 upstream
