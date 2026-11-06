@@ -950,7 +950,9 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
     for (k, v) in &head.headers {
         let kl = k.to_lowercase();
-        if kl == "transfer-encoding" && !chunked {
+        // A bodyless response never carries chunk framing, even if the origin
+        // advertised it; Kestrel/YARP strip that header and write no body.
+        if kl == "transfer-encoding" && (!chunked || bodyless) {
             continue;
         }
         // Chunked framing wins; forwarding a stale Content-Length next to it
@@ -1816,6 +1818,22 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 205 "), "{text}");
         assert!(!text.to_lowercase().contains("content-length"), "{text}");
         assert!(!text.contains("ignored"), "{text}");
+    }
+
+    /// A bodyless status never carries chunk framing, even if the origin sent a
+    /// `Transfer-Encoding: chunked` header.
+    #[tokio::test]
+    async fn a_bodyless_response_does_not_relay_chunk_framing() {
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let head = response_head(204, &[("Transfer-Encoding", "chunked")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
     }
 
     /// HTTP/2 may split cookies over several `cookie` headers; the h1 upstream
