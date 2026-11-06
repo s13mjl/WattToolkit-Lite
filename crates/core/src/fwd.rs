@@ -693,12 +693,30 @@ pub(crate) fn select_manifest(
 /// it per connect attempt with the address being dialled, while this program's
 /// attempts are per SNI name across all addresses.
 pub(crate) fn expand_sni_template(template: &str, domain: &str) -> String {
-    let ticks = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().to_string())
-        .unwrap_or_default();
+    // `TlsSniPattern.WithRandom` substitutes `Environment.TickCount64` - millis
+    // since the machine booted, not the epoch.
+    let ticks = {
+        #[cfg(windows)]
+        {
+            unsafe { GetTickCount64() }.to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis().to_string())
+                .unwrap_or_default()
+        }
+    };
     let with_domain = replace_ignore_case(template, "@domain", domain);
     replace_ignore_case(&with_domain, "@random", &ticks)
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    /// `Environment.TickCount64`.
+    fn GetTickCount64() -> u64;
 }
 
 /// Rewrite the outgoing request's `User-Agent` from the manifest template,
