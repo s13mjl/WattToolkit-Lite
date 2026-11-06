@@ -2747,4 +2747,76 @@ mod tests {
             "{upstream_head}"
         );
     }
+    /// An upstream that reads a chunked request body verbatim - up to the
+    /// terminating chunk - and reports what it saw.
+    async fn test_tls_upstream_chunked() -> (SocketAddr, tokio::task::JoinHandle<(String, Vec<u8>)>)
+    {
+        let cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut body = Vec::new();
+            let mut buf = [0u8; 4096];
+            while body.len() < 4096 {
+                let n = tls.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n]);
+                if body.ends_with(b"0\r\n\r\n") {
+                    break;
+                }
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            (String::from_utf8_lossy(&head).to_string(), body)
+        });
+        (addr, task)
+    }
+
+    /// A chunked request is forwarded chunked: the framing is relayed as it
+    /// arrives instead of being de-chunked and re-framed with a Content-Length,
+    /// which is what the pump made possible and what YARP does.
+    #[tokio::test]
+    async fn a_chunked_request_is_forwarded_chunked() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream_chunked().await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: upstream.test\r\nTransfer-Encoding: chunked\r\n\r\n\
+              5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        let (head, body) = seen.await.unwrap();
+        let lower = head.to_lowercase();
+        assert!(lower.contains("transfer-encoding: chunked\r\n"), "{head}");
+        assert!(!lower.contains("content-length"), "{head}");
+        assert_eq!(body, b"5\r\nhello\r\n0\r\n\r\n");
+    }
 }
