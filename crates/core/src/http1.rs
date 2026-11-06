@@ -1751,6 +1751,25 @@ pub fn outbound_path(raw_target: &str) -> String {
     }
 }
 
+/// The absolute-form target's outbound path: Kestrel takes `Uri.LocalPath`
+/// (every escape decoded, `%2F` included, fragment dropped, NUL allowed) and
+/// YARP re-encodes it. The query keeps the raw span from `?` to the end, the
+/// fragment included.
+pub fn outbound_path_absolute(raw: &str) -> String {
+    let (path_part, query) = match raw.split_once('?') {
+        Some((path, rest)) => (path.split('#').next().unwrap_or(""), Some(rest)),
+        None => (raw.split('#').next().unwrap_or(""), None),
+    };
+    let mut path = encode_path(&remove_dot_segments(&decode_path_with(path_part, false)));
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    match query {
+        Some(query) => format!("{path}?{}", query.replace('#', "%23")),
+        None => path,
+    }
+}
+
 /// Whether the path (not the query) contains an escape that decodes to NUL:
 /// Kestrel's path decoder rejects that with a 400.
 pub fn path_has_decoded_nul(raw_target: &str) -> bool {
@@ -1784,6 +1803,12 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// `PathNormalizer.DecodePath`: valid escapes are decoded as UTF-8; `%2F`
 /// (either case) and escapes that do not form valid UTF-8 stay as written.
 fn decode_path(path: &str) -> String {
+    decode_path_with(path, true)
+}
+
+/// Like [`decode_path`], but `Uri.LocalPath` (the absolute-form target) decodes
+/// `%2F` into a separator and rejects nothing; only `PathNormalizer` keeps it.
+fn decode_path_with(path: &str, keep_encoded_slash: bool) -> String {
     let bytes = path.as_bytes();
     let mut out = String::new();
     let mut i = 0;
@@ -1794,7 +1819,8 @@ fn decode_path(path: &str) -> String {
                 i += 1;
                 continue;
             };
-            if hi == 2 && (bytes[i + 2] | 0x20) == b'f' {
+            let encoded_slash = hi == 2 && (bytes[i + 2] | 0x20) == b'f';
+            if keep_encoded_slash && encoded_slash {
                 // `%2F` is kept encoded so it never becomes a path separator.
                 out.push_str(&path[i..i + 3]);
                 i += 3;
@@ -1809,7 +1835,7 @@ fn decode_path(path: &str) -> String {
                 else {
                     break;
                 };
-                if hi == 2 && (bytes[i + 2] | 0x20) == b'f' {
+                if keep_encoded_slash && hi == 2 && (bytes[i + 2] | 0x20) == b'f' {
                     break;
                 }
                 raw.push(hi * 16 + lo);
@@ -3336,6 +3362,35 @@ mod tests {
             ("/a/.//b", "/a//b"),
         ] {
             assert_eq!(outbound_path(raw), expected, "raw: {raw:?}");
+        }
+    }
+
+    /// The absolute-form target goes through `Uri.LocalPath`: `%2F` decodes to
+    /// a separator, `%00` is accepted, the fragment is dropped, and the query
+    /// span keeps the fragment text for `ToUriComponent`.
+    #[test]
+    fn the_absolute_outbound_path_follows_uri_and_yarp() {
+        for (raw, expected) in [
+            ("/a/b", "/a/b"),
+            ("/a%2Fb", "/a/b"),
+            ("/a%2fb", "/a/b"),
+            ("/a%00b", "/a%00b"),
+            ("/a%41b", "/aAb"),
+            ("/a/../b", "/b"),
+            ("/a#b", "/a"),
+            ("/a?x=1#f", "/a?x=1%23f"),
+            ("/a?x=%2F", "/a?x=%2F"),
+            ("", "/"),
+            ("?x=1", "/?x=1"),
+            ("//a", "//a"),
+            ("/a/%2E%2E/b", "/b"),
+            ("/a%FFb", "/a%25FFb"),
+            ("/a%20b", "/a%20b"),
+            ("/%2e%2e/x", "/x"),
+            ("/a/.", "/a/"),
+            ("/a/..", "/"),
+        ] {
+            assert_eq!(outbound_path_absolute(raw), expected, "raw: {raw:?}");
         }
     }
 

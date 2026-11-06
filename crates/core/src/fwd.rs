@@ -2565,9 +2565,9 @@ mod tests {
         );
     }
 
-    /// The outbound request line carries YARP's decoded and re-encoded path,
-    /// not the client's raw target: `%2F` is kept by Kestrel's decoder and then
-    /// re-escaped to `%252F`.
+    /// The outbound request line carries YARP's rebuilt absolute-form path:
+    /// `Uri.LocalPath` decodes `%2F` into a separator and dot segments are
+    /// normalized, so `/x/../a%2Fb` reaches the upstream as `/a/b`.
     #[tokio::test]
     async fn the_upstream_path_is_rebuilt_like_yarp() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2618,7 +2618,64 @@ mod tests {
         task.await.unwrap().unwrap();
         let head = seen.await.unwrap();
         assert!(
-            head.starts_with("GET /a%252Fb HTTP/1.1\r\n"),
+            head.starts_with("GET /a/b HTTP/1.1\r\n"),
+            "unexpected head: {head}"
+        );
+    }
+
+    /// An absolute URI with no path still carries its raw query: Kestrel's
+    /// `Uri.LocalPath` is "/" and the span from '?' follows it.
+    #[tokio::test]
+    async fn a_query_only_url_keeps_its_query() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        task.await.unwrap().unwrap();
+        let head = seen.await.unwrap();
+        assert!(
+            head.starts_with("GET /?x=1 HTTP/1.1\r\n"),
             "unexpected head: {head}"
         );
     }
@@ -3862,16 +3919,19 @@ async fn handle_http_body(
             .await;
         return Ok(false);
     };
-    let hostpart = r.split('/').next().unwrap_or("").to_string();
+    let hostpart = r.split(['/', '?', '#']).next().unwrap_or("").to_string();
     // The scheme decides the default port: http://host/path is port 80, and an
     // https:// absolute target is port 443. The old default of 443 made every
     // portless plain-HTTP proxy request dial the TLS port and fail.
     let default_port = if is_plain_http(uri) { 80 } else { 443 };
     let (mut host, mut port) = parse_host_port_default(&hostpart, default_port)
         .unwrap_or_else(|| (hostpart.clone(), default_port));
-    let path = match r.find('/') {
-        Some(i) => r[i..].to_string(),
-        None => "/".to_string(),
+    // `Uri.LocalPath` is "/" when the URL has no path, but its raw query span
+    // still follows it: `http://host?x=1` forwards as `/?x=1`.
+    let path = match (r.find('/'), r.find('?')) {
+        (Some(i), _) => r[i..].to_string(),
+        (None, Some(i)) => format!("/{}", &r[i..]),
+        (None, None) => "/".to_string(),
     };
     let mut req2 = req.clone();
     req2.path = path;
@@ -4478,9 +4538,10 @@ where
 {
     // YARP forwards the URI it rebuilt from Kestrel's decoded path, not the
     // client's raw target; the manifest lookups and logs keep the raw one.
+    // This leg only sees absolute-form targets, whose path comes from Uri.
     let outbound = {
         let mut outbound = req2.clone();
-        outbound.path = http1::outbound_path(&req2.path);
+        outbound.path = http1::outbound_path_absolute(&req2.path);
         outbound
     };
     let (wire, streamed) = match framing {

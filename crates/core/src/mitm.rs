@@ -404,6 +404,12 @@ async fn handle_h2_request(
         .unwrap_or_else(|| "/".to_string());
     let authority = parts.uri.authority().map(|a| a.as_str().to_string());
     let request_port = parts.uri.port_u16().unwrap_or(port);
+    // Kestrel's h2 path decoder rejects an escape that decodes to NUL with
+    // RST_STREAM(PROTOCOL_ERROR); the connection stays.
+    if http1::path_has_decoded_nul(&path) {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut has_host = false;
     for (name, value) in parts.headers.iter() {
@@ -3140,6 +3146,27 @@ mod tests {
         );
         let driver = driver.await.unwrap();
         assert!(driver.is_err(), "the connection must end with the GOAWAY");
+    }
+
+    /// Kestrel's h2 path decoder rejects an escape that decodes to NUL with
+    /// RST_STREAM(PROTOCOL_ERROR); the connection stays usable.
+    #[tokio::test]
+    async fn an_h2_path_with_a_nul_is_reset() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/a%00b")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        assert!(
+            response.await.is_err(),
+            "the stream must be reset with the protocol error"
+        );
     }
 
     /// `Expect: 100-continue` is answered before the body is waited for, and the
