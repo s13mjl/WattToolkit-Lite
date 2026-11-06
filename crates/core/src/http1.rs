@@ -1030,10 +1030,13 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // HTTP/1.0 client keeps the close-delimited shape.
     let framed = response_is_framed(head, request_method);
     let (http10, client_close) = client.unwrap_or((false, false));
+    // HTTP/1.0 has no chunked transfer coding: Kestrel decodes such a body and
+    // close-delimits it (TE stripped, connection closes).
+    let chunked_for_10 = client.is_some() && http10 && chunked;
     let chunk_unframed = client.is_some() && !framed && !http10;
     let keep_alive = match client {
         Some(_) if client_close => false,
-        Some(_) => framed || chunk_unframed,
+        Some(_) => (framed && !chunked_for_10) || chunk_unframed,
         None => framed,
     };
 
@@ -1042,9 +1045,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
     for (k, v) in &head.headers {
         let kl = k.to_lowercase();
-        // A bodyless status never carries chunk framing, even if the origin
-        // advertised it; Kestrel/YARP strip that header and write no body.
-        if kl == "transfer-encoding" && (!chunked || bodyless) {
+        // A bodyless response never carries chunk framing, even if the origin
+        // advertised it; Kestrel/YARP strip that header and write no body. An
+        // HTTP/1.0 client cannot receive chunked coding at all.
+        if kl == "transfer-encoding" && (!chunked || bodyless || chunked_for_10) {
             continue;
         }
         // Chunked framing wins; forwarding a stale Content-Length next to it
@@ -1097,7 +1101,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     }
 
     if chunked {
-        if decode_chunked {
+        if decode_chunked || chunked_for_10 {
             relay_chunked_decoded(&mut reader, &mut writer, trailers.as_deref_mut()).await?;
         } else {
             relay_chunked(&mut reader, &mut writer).await?;
@@ -1928,6 +1932,26 @@ mod tests {
         assert_eq!(connection_header(true, true), Some("close"));
         assert_eq!(connection_header(true, false), Some("keep-alive"));
         assert_eq!(connection_header(false, false), None);
+    }
+
+    /// HTTP/1.0 has no chunked coding: a chunked upstream body reaches the 1.0
+    /// client decoded and close-delimited, with no `Transfer-Encoding` header
+    /// (Kestrel's behavior).
+    #[tokio::test]
+    async fn a_chunked_body_is_decoded_for_an_http10_client() {
+        let body: &[u8] = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        let mut reader = body;
+        let mut writer = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", true, false)
+                .await
+                .unwrap();
+        assert!(!keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+        assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\nWikipedia"), "{text}");
     }
 
     /// Kestrel's connection-close rule depends on the request version:
