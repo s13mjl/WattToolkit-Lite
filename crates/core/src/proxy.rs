@@ -884,6 +884,7 @@ impl ProxyManager {
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
                     mitm: mitm_rt.clone(),
+                    upstream_pool: Arc::default(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -939,6 +940,7 @@ impl ProxyManager {
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
                     mitm: mitm_rt.clone(),
+                    upstream_pool: Arc::default(),
                 };
                 let task = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(listener, rt).await;
@@ -1084,6 +1086,7 @@ impl ProxyManager {
                             stats: stats.clone(),
                             log_tx: log_tx.clone(),
                             mitm: None,
+                            upstream_pool: Arc::default(),
                         };
                         tokio::spawn(async move {
                             let _ = run_steered_tunnel_on(mitm_listener, rt).await;
@@ -1098,6 +1101,7 @@ impl ProxyManager {
                     stats: stats.clone(),
                     log_tx: log_tx.clone(),
                     mitm: mitm_rt.clone(),
+                    upstream_pool: Arc::default(),
                 };
                 let task_fwd = tokio::spawn(async move {
                     let _ = run_forward_proxy_on(fwd_listener, fwd_rt).await;

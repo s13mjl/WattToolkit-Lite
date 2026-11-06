@@ -29,6 +29,78 @@ pub struct FwdRuntime {
     /// User-Agent, Redirect destination, certificate relaxation - because the
     /// original hands the middleware a single `IDomainConfig`.
     pub manifest: Arc<RwLock<Vec<crate::manifest::Node>>>,
+    /// Idle plain-TCP origin connections, the equivalent of the original's
+    /// `SocketsHttpHandler` pool on the forward-proxy leg.
+    pub upstream_pool: Arc<PlainUpstreamPool>,
+}
+
+/// Idle plain-TCP upstream connections keyed by the dialled origin.
+///
+/// The original's `HttpClient` pools keep-alive connections across requests;
+/// the forward-proxy leg here did not. Only plain (non-TLS, non-agent) origins
+/// are pooled, and only idempotent requests may pick a connection up, so a
+/// request whose bytes already left this process is never re-sent.
+pub struct PlainUpstreamPool {
+    idle: Mutex<std::collections::HashMap<(String, u16), Vec<(TcpStream, std::time::Instant)>>>,
+}
+
+const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+const PLAIN_POOL_PER_KEY: usize = 4;
+const PLAIN_POOL_TOTAL: usize = 32;
+
+impl Default for PlainUpstreamPool {
+    fn default() -> Self {
+        Self {
+            idle: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl PlainUpstreamPool {
+    /// Pop a live, idle connection for `host:port`.
+    fn take(&self, host: &str, port: u16) -> Option<TcpStream> {
+        let mut idle = self.idle.lock().unwrap();
+        let key = (host.to_string(), port);
+        let entries = idle.get_mut(&key)?;
+        while let Some((stream, returned)) = entries.pop() {
+            if returned.elapsed() < PLAIN_POOL_IDLE && connection_is_idle(&stream) {
+                if entries.is_empty() {
+                    idle.remove(&key);
+                }
+                return Some(stream);
+            }
+        }
+        idle.remove(&key);
+        None
+    }
+
+    /// Return a connection whose response was fully read and framed, and whose
+    /// upstream did not ask for the connection to close.
+    fn put(&self, host: &str, port: u16, stream: TcpStream) {
+        let mut idle = self.idle.lock().unwrap();
+        idle.retain(|_, entries| {
+            entries.retain(|(_, returned)| returned.elapsed() < PLAIN_POOL_IDLE);
+            !entries.is_empty()
+        });
+        let total: usize = idle.values().map(Vec::len).sum();
+        if total >= PLAIN_POOL_TOTAL {
+            return;
+        }
+        let entries = idle.entry((host.to_string(), port)).or_default();
+        if entries.len() < PLAIN_POOL_PER_KEY {
+            entries.push((stream, std::time::Instant::now()));
+        }
+    }
+}
+
+/// A pooled connection must have no unread bytes and must not be closed;
+/// `WouldBlock` is the healthy idle state.
+fn connection_is_idle(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 1];
+    matches!(
+        stream.try_read(&mut buf),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    )
 }
 
 impl FwdRuntime {
@@ -1485,6 +1557,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
             manifest: Arc::new(RwLock::new(tree)),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1549,6 +1622,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
         };
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -1603,6 +1677,103 @@ mod tests {
             .unwrap()
             .unwrap();
         upstream.await.unwrap();
+    }
+
+    /// The plain leg keeps idle keep-alive connections like the original's
+    /// `HttpClient`: a second client connection to the same origin reuses the
+    /// first one's upstream socket instead of dialling again.
+    #[tokio::test]
+    async fn a_second_request_reuses_the_pooled_upstream_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(Mutex::new(0usize));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let accepted_srv = accepted.clone();
+        let seen_srv = seen.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            *accepted_srv.lock().unwrap() += 1;
+            for body in ["one", "two"] {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while sock.read(&mut byte).await.unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).to_string());
+                sock.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}").as_bytes(),
+                )
+                .await
+                .unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let accept_rt = rt.clone();
+        let accept = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (client, _) = proxy.accept().await.unwrap();
+                let rt = accept_rt.clone();
+                tokio::spawn(async move {
+                    let _ = handle_conn(client, rt).await;
+                });
+            }
+        });
+
+        for (path, expected, name) in [("/a", "one", "/a"), ("/b", "two", "/b")] {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            client
+                .write_all(
+                    format!(
+                        "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        up_addr.port()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut answer = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.read_to_end(&mut answer),
+            )
+            .await
+            .expect("no answer within 5s")
+            .unwrap();
+            let text = String::from_utf8_lossy(&answer);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            assert!(text.ends_with(expected), "{name}: {text}");
+        }
+
+        accept.await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            *accepted.lock().unwrap(),
+            1,
+            "the second request dialled a new upstream"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with("GET /a HTTP/1.1\r\n"), "{}", seen[0]);
+        assert!(seen[1].starts_with("GET /b HTTP/1.1\r\n"), "{}", seen[1]);
     }
 
     #[tokio::test]
@@ -2005,6 +2176,7 @@ mod tests {
             stats: stats.clone(),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
             manifest: Arc::new(RwLock::new(tree)),
         };
         let req = http1::HttpRequest {
@@ -2088,6 +2260,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
             manifest: Arc::new(RwLock::new(tree)),
         };
         let req = http1::HttpRequest {
@@ -2124,6 +2297,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2183,6 +2357,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2301,6 +2476,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
         };
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -2406,6 +2582,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
         };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
@@ -2453,6 +2630,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2709,6 +2887,7 @@ mod tests {
             stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
             log_tx,
             mitm: None,
+            upstream_pool: Arc::default(),
         };
         // The browser end of a loopback pair; the accepted end stands in for the
         // socket `run_steered_tunnel_on` would have handed to the handler.
@@ -3531,8 +3710,32 @@ async fn handle_http_body(
             agent.port
         ));
     }
-    let mut upstream = dial_upstream(&cfg, &addrs, &host, port).await;
-    if upstream.is_none() && !accelerated && addrs.is_empty() && agent_config(&cfg).is_none() {
+    // `SocketsHttpHandler` keeps idle keep-alive connections per origin; reuse
+    // one for an idempotent request when this leg is a direct plain-TCP dial.
+    let agent_on = agent_config(&cfg).is_some();
+    let pool_key: Option<(String, u16)> =
+        (!upstream_tls && !agent_on).then(|| (host.clone(), port));
+    let idempotent = matches!(
+        req.method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "TRACE"
+    );
+    let mut upstream = if idempotent {
+        pool_key.as_ref().and_then(|(pool_host, pool_port)| {
+            let pooled = rt.upstream_pool.take(pool_host, *pool_port);
+            if pooled.is_some() {
+                rt.send_log(format!(
+                    "[HTTP] {pool_host}:{pool_port} reusing pooled upstream"
+                ));
+            }
+            pooled
+        })
+    } else {
+        None
+    };
+    if upstream.is_none() {
+        upstream = dial_upstream(&cfg, &addrs, &host, port).await;
+    }
+    if upstream.is_none() && !accelerated && addrs.is_empty() && !agent_on {
         // The manifest knows nothing about this host. The original
         // `HttpReverseProxyMiddleware` hands such a request to its
         // `defaultDomainConfig` and forwards it anyway, resolving the name through
@@ -3563,7 +3766,7 @@ async fn handle_http_body(
             .await;
         }
     }
-    let upstream = match upstream {
+    let mut upstream = match upstream {
         Some(s) => s,
         None => {
             send_forwarder_error(
@@ -3604,8 +3807,9 @@ async fn handle_http_body(
         .await;
         match handshake {
             Ok(Ok(tls)) => {
-                transmit_http(
-                    tls,
+                let mut tls = tls;
+                let (keep, _) = transmit_http(
+                    &mut tls,
                     tcp,
                     rt,
                     &req2,
@@ -3617,7 +3821,8 @@ async fn handle_http_body(
                     framing,
                     http10,
                 )
-                .await
+                .await?;
+                Ok(keep)
             }
             _ => {
                 rt.send_log(format!("[HTTP] {host}:{port} TLS handshake failed"));
@@ -3632,8 +3837,8 @@ async fn handle_http_body(
             }
         }
     } else {
-        transmit_http(
-            upstream,
+        let (keep, reusable) = transmit_http(
+            &mut upstream,
             tcp,
             rt,
             &req2,
@@ -3645,7 +3850,13 @@ async fn handle_http_body(
             framing,
             http10,
         )
-        .await
+        .await?;
+        if reusable {
+            if let Some((pool_host, pool_port)) = pool_key {
+                rt.upstream_pool.put(&pool_host, pool_port, upstream);
+            }
+        }
+        Ok(keep)
     }
 }
 
@@ -3675,7 +3886,7 @@ async fn send_forwarder_error(
 /// `request.Scheme` is the connection's, not the absolute target's.
 #[allow(clippy::too_many_arguments)]
 async fn transmit_http<S>(
-    mut upstream: S,
+    upstream: &mut S,
     tcp: &mut TcpStream,
     rt: &FwdRuntime,
     req2: &http1::HttpRequest,
@@ -3686,7 +3897,7 @@ async fn transmit_http<S>(
     started: std::time::Instant,
     framing: Option<http1::BodyFraming>,
     http10: bool,
-) -> Result<bool, String>
+) -> Result<(bool, bool), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -3708,63 +3919,70 @@ where
         s.note_domain(host, sent);
     }
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
-        return Ok(false);
+        return Ok((false, false));
     }
     if let Some(framing) = streamed {
         // The body may take minutes; the original sets no per-request body
         // timeout, so only the head above is bounded.
-        if http1::pump_request_body(tcp, &mut upstream, framing)
+        if http1::pump_request_body(tcp, upstream, framing)
             .await
             .is_err()
             || upstream.flush().await.is_err()
         {
-            return Ok(false);
+            return Ok((false, false));
         }
     }
-    let mut head =
-        match http1::read_response_head(&mut upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
-            Some(h) => h,
-            None => {
-                // An upstream that accepts the request but stalls must not leave the
-                // client hanging either: answer 502 and close.
-                rt.send_log(format!("[HTTP] no response from {host}:{port}"));
-                // The failed forward is logged the way the original's middleware does
-                // it: the same responded-line, with the exception appended.
-                rt.send_log(format!(
-                    "{}\nSystem.Net.Http.HttpRequestException: Response ended prematurely",
-                    request_log_line(
-                        method,
-                        scheme,
-                        req2.header("Host").unwrap_or(host),
-                        &req2.path,
-                        502,
-                        started.elapsed(),
-                    ),
-                ));
-                send_forwarder_error(
-                    tcp,
-                    http1::ForwarderError::RequestFailure,
-                    "System.Net.Http.HttpRequestException: Response ended prematurely",
-                    allow_private_network(req2),
-                )
-                .await;
-                return Ok(false);
-            }
-        };
+    let mut head = match http1::read_response_head(upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
+        Some(h) => h,
+        None => {
+            // An upstream that accepts the request but stalls must not leave the
+            // client hanging either: answer 502 and close.
+            rt.send_log(format!("[HTTP] no response from {host}:{port}"));
+            // The failed forward is logged the way the original's middleware does
+            // it: the same responded-line, with the exception appended.
+            rt.send_log(format!(
+                "{}\nSystem.Net.Http.HttpRequestException: Response ended prematurely",
+                request_log_line(
+                    method,
+                    scheme,
+                    req2.header("Host").unwrap_or(host),
+                    &req2.path,
+                    502,
+                    started.elapsed(),
+                ),
+            ));
+            send_forwarder_error(
+                tcp,
+                http1::ForwarderError::RequestFailure,
+                "System.Net.Http.HttpRequestException: Response ended prematurely",
+                allow_private_network(req2),
+            )
+            .await;
+            return Ok((false, false));
+        }
+    };
     apply_private_network_header(&mut head, allow_private_network(req2));
+    // The upstream connection can go back to the pool only when the body has a
+    // length of its own and the origin did not ask to close it.
+    let upstream_close = head.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Connection")
+            && v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+    });
+    let reusable = http1::response_is_framed(&head, method) && !upstream_close;
     if head.status == 101 {
         // WebSocket (or another Upgrade protocol) over the plain proxy: relay
         // the switching headers and then copy both directions. YARP does the
         // same for the original; before this branch the 101 was treated as a
         // bodyless response, which stripped `Upgrade` and closed the socket.
         if crate::mitm::write_upgrade_head(tcp, &head).await.is_err() {
-            return Ok(false);
+            return Ok((false, false));
         }
         rt.send_log(format!(
             "[HTTP] {method} {host} upgraded to {}",
             head.reason
         ));
-        if let Ok((up, down)) = tokio::io::copy_bidirectional(tcp, &mut upstream).await {
+        if let Ok((up, down)) = tokio::io::copy_bidirectional(tcp, upstream).await {
             let now = std::time::Instant::now();
             let mut s = rt.stats.lock().unwrap();
             s.on_flow(crate::proxy::FlowType::Read, up, now);
@@ -3779,9 +3997,9 @@ where
             head.status,
             started.elapsed(),
         ));
-        return Ok(false);
+        return Ok((false, false));
     }
-    let keep = match http1::stream_response_body(&mut upstream, tcp, &head, method).await {
+    let keep = match http1::stream_response_body(upstream, tcp, &head, method).await {
         Ok((keep, moved)) => {
             // Both directions on the client connection, like the original's
             // `FlowAnalyzeStream`: the request line plus headers we relayed
@@ -3802,5 +4020,5 @@ where
         head.status,
         started.elapsed(),
     ));
-    Ok(keep)
+    Ok((keep, reusable))
 }

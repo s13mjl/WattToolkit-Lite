@@ -774,6 +774,25 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
 /// `Content-Length`, and reading one would block until the upstream closes.
 /// Relay the response body, returning whether the connection can be reused and
 /// how many bytes were handed to the client.
+/// Whether the response body carries its own length - `Content-Length`,
+/// chunked, or no body at all - so a relay can know where it ends without the
+/// connection closing. Only such a response may keep the client connection, and
+/// only such an upstream connection may be pooled.
+pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
+    let bodyless = request_method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&head.status)
+        || head.status == 204
+        || head.status == 304;
+    let chunked = head.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
+    });
+    let content_length = head
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Length"));
+    bodyless || chunked || content_length
+}
+
 pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
@@ -832,7 +851,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // close-delimited body ends at EOF, and keeping the connection would leave
     // the client without an end marker. Upstream close therefore never closes
     // the client; an unframed body always does.
-    let framed = bodyless || chunked || content_length.is_some();
+    let framed = response_is_framed(head, request_method);
     let keep_alive = framed;
 
     // Write the response head to the client.
