@@ -1,8 +1,8 @@
-//! Acceleration data service: load the acceleration project groups from the
-//! local cache, falling back to the built-in list. Mirrors the original
-//! AcceleratorService (local cache LOCAL_ACCELERATE first, then API, then
-//! default). The API is unavailable in this secondary development, so the
-//! chain is: local cache -> the original's own cache (read-only) -> built-in.
+//! Acceleration data service: load the acceleration project groups the way
+//! `ProxyService.Initialize` does. The original asks the vendor API first
+//! (`client.All()`), rewrites its `LOCAL_ACCELERATE.json` on success and only
+//! falls back to that cache when the request fails. The chain here is:
+//! vendor API -> local cache -> the original's own cache (read-only) -> built-in.
 
 use crate::data;
 use crate::model::AccelerateProjectGroup;
@@ -56,7 +56,17 @@ impl AccelerateService {
     /// which left the user with the built-in list and no hint about why the
     /// manifest had no effect.
     pub async fn load(&self) -> Result<Vec<AccelerateProjectGroup>, String> {
-        // 1. Local cache.
+        // 1. Vendor API (`client.All()`), on a blocking thread like the DoH
+        //    probes; a failure falls through to the caches.
+        let this = self.clone();
+        let api = tokio::task::spawn_blocking(move || this.load_api())
+            .await
+            .ok()
+            .flatten();
+        if let Some(groups) = api {
+            return Ok(groups);
+        }
+        // 2. Local cache.
         let path = paths::local_accelerate_path();
         if path.exists() {
             match tokio::fs::read(&path).await {
@@ -67,18 +77,18 @@ impl AccelerateService {
                     }
                     Ok(_) => log::warn!(
                         target: "wtlite_core::service",
-                        "加速清单 {} 解析结果为空，改用内置清单",
+                        "加速清单 {} 解析结果为空，改用下一来源",
                         path.display()
                     ),
                     Err(e) => log::warn!(
                         target: "wtlite_core::service",
-                        "加速清单 {} 解析失败（{e}），改用内置清单",
+                        "加速清单 {} 解析失败（{e}），改用下一来源",
                         path.display()
                     ),
                 },
                 Err(e) => log::warn!(
                     target: "wtlite_core::service",
-                    "加速清单 {} 读取失败（{e}），改用内置清单",
+                    "加速清单 {} 读取失败（{e}），改用下一来源",
                     path.display()
                 ),
             }
@@ -96,6 +106,9 @@ impl AccelerateService {
     /// Synchronous variant used by the UI at startup (std::fs read). Logs the
     /// same three failures as [`Self::load`].
     pub fn load_sync(&self) -> Result<Vec<AccelerateProjectGroup>, String> {
+        if let Some(groups) = self.load_api() {
+            return Ok(groups);
+        }
         let path = paths::local_accelerate_path();
         if path.exists() {
             match std::fs::read(&path) {
@@ -106,18 +119,18 @@ impl AccelerateService {
                     }
                     Ok(_) => log::warn!(
                         target: "wtlite_core::service",
-                        "加速清单 {} 解析结果为空，改用内置清单",
+                        "加速清单 {} 解析结果为空，改用下一来源",
                         path.display()
                     ),
                     Err(e) => log::warn!(
                         target: "wtlite_core::service",
-                        "加速清单 {} 解析失败（{e}），改用内置清单",
+                        "加速清单 {} 解析失败（{e}），改用下一来源",
                         path.display()
                     ),
                 },
                 Err(e) => log::warn!(
                     target: "wtlite_core::service",
-                    "加速清单 {} 读取失败（{e}），改用内置清单",
+                    "加速清单 {} 读取失败（{e}），改用下一来源",
                     path.display()
                 ),
             }
@@ -128,6 +141,63 @@ impl AccelerateService {
         let groups = data::built_in_groups();
         self.store(groups.clone(), "built-in");
         Ok(groups)
+    }
+
+    /// Ask the vendor API for the manifest, exactly the request
+    /// `ProxyService.Initialize` makes (`client.All()`), and write the answer to
+    /// this program's JSON cache the way `LoadOrSaveLocalAccelerate` rewrites
+    /// the original's. A failed request logs and returns `None` so the caches
+    /// below answer instead.
+    fn load_api(&self) -> Option<Vec<AccelerateProjectGroup>> {
+        let groups = match crate::manifest_api::fetch() {
+            Ok(groups) if !groups.is_empty() => groups,
+            Ok(_) => {
+                log::warn!(
+                    target: "wtlite_core::service",
+                    "加速清单 API 返回空分组，改用本地缓存"
+                );
+                return None;
+            }
+            Err(e) => {
+                log::warn!(
+                    target: "wtlite_core::service",
+                    "加速清单 API 请求失败（{e}），改用本地缓存"
+                );
+                return None;
+            }
+        };
+        log::info!(
+            target: "wtlite_core::service",
+            "加速清单（API）已加载：{} 个分组",
+            groups.len()
+        );
+        self.store(groups.clone(), "api");
+        self.save_cache(&groups);
+        Some(groups)
+    }
+
+    /// `LoadOrSaveLocalAccelerate`: the successful API answer replaces the
+    /// local cache, so the next offline start still has the newest list.
+    fn save_cache(&self, groups: &[AccelerateProjectGroup]) {
+        let path = paths::local_accelerate_path();
+        match serde_json::to_vec_pretty(groups) {
+            Ok(bytes) => match std::fs::write(&path, bytes) {
+                Ok(()) => log::info!(
+                    target: "wtlite_core::service",
+                    "加速清单已写入本地缓存 {}",
+                    path.display()
+                ),
+                Err(e) => log::warn!(
+                    target: "wtlite_core::service",
+                    "加速清单缓存 {} 写入失败（{e}）",
+                    path.display()
+                ),
+            },
+            Err(e) => log::warn!(
+                target: "wtlite_core::service",
+                "加速清单序列化失败（{e}）"
+            ),
+        }
     }
 
     /// The original's own `LOCAL_ACCELERATE.json` (MessagePack + LZ4), read-only.

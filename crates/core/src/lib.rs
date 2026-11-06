@@ -13,6 +13,7 @@ pub mod fwd;
 pub mod hosts;
 pub mod http1;
 pub mod manifest;
+pub mod manifest_api;
 pub mod manifest_cache;
 pub mod mitm;
 pub mod model;
