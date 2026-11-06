@@ -336,6 +336,20 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
+    // Kestrel's `IsHostHeaderValid` applies to an origin-form request that
+    // carries a Host header (`ValidateNonOriginHostHeader` handles the other
+    // forms, and `AllowEmptyHosts` makes the empty value valid).
+    if target.starts_with(b"/") {
+        if let Some((_, host_value)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
+        {
+            if !is_valid_host_header(host_value) {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
+        }
+    }
     // Kestrel's `ValidateNonOriginHostHeader`: an absolute-form target's
     // authority must equal the Host header (a default port is elided on both
     // sides). The original leaves `AllowHostHeaderOverride` off, so a mismatch
@@ -966,6 +980,47 @@ pub fn connection_header(http10: bool, client_close: bool) -> Option<&'static st
 /// forwarded even when zero.
 pub(crate) fn drops_zero_content_length(status: u16) -> bool {
     (100..200).contains(&status) || status == 204 || status == 205
+}
+
+/// Kestrel's `HttpUtilities.IsHostHeaderValid` (with `AllowEmptyHosts`): either
+/// `[IPv6]` with at least three characters inside and an optional `:port`, or a
+/// run of `!$&'()-._~`/alphanumerics with an optional all-digit port. Empty is
+/// valid.
+fn is_valid_host_header(host: &str) -> bool {
+    const ALLOWED: &[u8] =
+        b"!$&'()-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let bytes = host.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return true;
+    };
+    if first == b'[' {
+        for (i, &byte) in bytes.iter().enumerate().skip(1) {
+            if byte == b']' {
+                if i < 4 {
+                    return false;
+                }
+                return i + 1 == bytes.len() || valid_port_tail(bytes, i + 1);
+            }
+            if !byte.is_ascii_hexdigit() && byte != b':' && byte != b'.' {
+                return false;
+            }
+        }
+        false
+    } else if first == b':' {
+        false
+    } else {
+        match bytes.iter().position(|byte| !ALLOWED.contains(byte)) {
+            None => true,
+            Some(offset) => valid_port_tail(bytes, offset),
+        }
+    }
+}
+
+/// `IsHostPortValid`: a colon followed by at least one digit, nothing else.
+fn valid_port_tail(bytes: &[u8], offset: usize) -> bool {
+    bytes.get(offset) == Some(&b':')
+        && bytes.len() > offset + 1
+        && bytes[offset + 1..].iter().all(|byte| byte.is_ascii_digit())
 }
 
 /// `Uri.Authority` for an absolute-form target: userinfo dropped, host
@@ -2783,6 +2838,57 @@ mod tests {
         expect_400("GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
         expect_400("GET http://example.com/x HTTP/1.1\r\nHost: EXAMPLE.com\r\n\r\n").await;
         expect_400("GET http:// HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+    }
+
+    /// Kestrel's `IsHostHeaderValid` (probe-confirmed): the host character set,
+    /// an optional all-digit port, bracketed IPv6, and the empty value.
+    #[tokio::test]
+    async fn an_origin_form_host_must_be_well_formed() {
+        for host in [
+            "example.com",
+            "example.com:80",
+            "example.com:99999",
+            "a_b",
+            "EXAMPLE.com",
+            "",
+            "!",
+            "a~b",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client
+                .write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(task.await.unwrap().is_some(), "rejected: {host:?}");
+        }
+        for host in [
+            "example.com:",
+            "example.com:80x",
+            "exa mple",
+            "user@host",
+            ":80",
+            "example.com:80:90",
+            "[::]",
+            "[::1]x",
+            "[::1",
+            "[fe80::1%25eth0]",
+            "a+b",
+            "a%b",
+            "a/b",
+        ] {
+            expect_400(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+        }
+        // The asterisk form does not run the host syntax check.
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"OPTIONS * HTTP/1.1\r\nHost: a b\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(task.await.unwrap().is_some());
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.
