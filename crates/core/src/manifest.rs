@@ -47,6 +47,10 @@ pub struct Node {
     children: Vec<Node>,
     /// `ListenDomainNames`, the hosts-file entries of the original's Hosts mode.
     listen: Vec<(String, String)>,
+    /// `ProxyType.ServerAccelerate`: the original forwards through its own
+    /// server; this program has no such backend, so child entries of this type
+    /// are skipped during matching and the parent keeps serving them.
+    server_side_proxy: bool,
 }
 
 impl Node {
@@ -72,6 +76,10 @@ impl Node {
 
     pub fn listen(&self) -> &[(String, String)] {
         &self.listen
+    }
+
+    pub fn is_server_side_proxy(&self) -> bool {
+        self.server_side_proxy
     }
 }
 
@@ -204,6 +212,7 @@ fn node_of(proj: &AccelerateProject, default_ip: &str) -> Node {
         config,
         children,
         listen: listen_of(proj, default_ip),
+        server_side_proxy: proj.proxy_type == ProxyType::ServerAccelerate,
     }
 }
 
@@ -251,7 +260,7 @@ fn collect_toplevel(proj: &AccelerateProject, default_listen_ip: &str, out: &mut
     if proj.proxy_type == ProxyType::ServerAccelerate {
         log::warn!(
             target: "wtlite_core::proxy",
-            "加速项目 {} 使用服务器加速（ServerAccelerate），本程序未实现该后端，按本地直连处理",
+            "加速项目 {} 使用服务器加速（ServerAccelerate），本程序未实现该后端：顶层条目按本地直连处理，子条目在匹配时跳过",
             proj.name
         );
     }
@@ -293,7 +302,16 @@ pub fn select<'a>(tree: &'a [Node], subject: &str, scheme: Option<&str>) -> Opti
             Some(scheme) => format!("{scheme}://{subject}"),
             None => subject.to_string(),
         });
-        let Some(child) = current.children.iter().find(|c| c.matches(url)) else {
+        // Server-accelerated children need the original's own forwarding
+        // server. Without that backend their config carries no usable target,
+        // so they never win: the parent entry (an alias or address that does
+        // work) keeps answering, instead of the path silently degrading to a
+        // direct connection.
+        let Some(child) = current
+            .children
+            .iter()
+            .find(|c| !c.is_server_side_proxy() && c.matches(url))
+        else {
             break;
         };
         current = child;
@@ -448,6 +466,38 @@ mod tests {
         assert_eq!(
             hit.config().fake_server_name.as_deref(),
             Some("parent.example.net")
+        );
+    }
+
+    /// A server-accelerated child cannot be served without the original's own
+    /// backend; it must not shadow the parent's working entry.
+    #[test]
+    fn server_accelerated_children_do_not_shadow_the_parent() {
+        let mut server = project("https://community.example.com/comments", 1, None);
+        server.proxy_type = ProxyType::ServerAccelerate;
+        server.forward_domain_names = Some("https://server.example/".to_string());
+        let local = AccelerateProject {
+            forward_domain_names: Some("cdn.example.net".to_string()),
+            ..project("https://community.example.com/threads", 2, None)
+        };
+        let parent = AccelerateProject {
+            items: vec![server, local],
+            ..project("community.example.com", 0, Some("parent.example.net"))
+        };
+        let tree = build(&[group(vec![parent])], "127.0.0.1");
+
+        let hit = select(&tree, "community.example.com/comments?x=1", Some("https")).unwrap();
+        assert_eq!(
+            hit.config().fake_server_name.as_deref(),
+            Some("parent.example.net"),
+            "the server-accelerated child is skipped and the parent keeps serving"
+        );
+
+        let hit = select(&tree, "community.example.com/threads/1", Some("https")).unwrap();
+        assert_eq!(
+            hit.config().alias.as_deref(),
+            Some("cdn.example.net"),
+            "a child that works still wins"
         );
     }
 
