@@ -326,9 +326,11 @@ impl CertificateManager {
     /// byte, so a stale certificate with the same subject name does not count.
     ///
     /// Windows puts a certificate installed by the app (`certutil -addstore Root`,
-    /// i.e. without `-user`) or by the certificate dialog into the *machine*
-    /// store, so that store is checked first; a certificate placed in the *user*
-    /// store is equally trusted and is accepted as well. Probed once per process:
+    /// i.e. without `-user`) into the *machine* store; that is the store the
+    /// original checks (`X509Store(StoreName.Root, StoreLocation.LocalMachine)`),
+    /// and a user-store copy alone does not count. Expired certificates are not
+    /// installed either (`NotAfter <= DateTime.Now -> false`).
+    /// Probed once per process:
     /// a certificate installed while the app is running is picked up on the next
     /// start, which is the hint the caller logs.
     pub fn is_installed(&self) -> bool {
@@ -339,7 +341,7 @@ impl CertificateManager {
             UNTRUSTED => false,
             _ => {
                 let installed = match self.load() {
-                    Some(rc) => store_has_cert(&rc.der),
+                    Some(rc) => SystemTime::now() < rc.not_after && store_has_cert(&rc.der),
                     None => false,
                 };
                 self.trusted.store(
@@ -385,8 +387,10 @@ const CERT_ENCODING: u32 = crypt::X509_ASN_ENCODING | crypt::PKCS_7_ASN_ENCODING
 /// `CERT_STORE_PROV_SYSTEM_W`).
 const ROOT_STORE_W: [u16; 5] = [b'R' as u16, b'o' as u16, b'o' as u16, b't' as u16, 0];
 
-/// Whether any Windows certificate store holds a certificate whose DER encoding
-/// equals `der`.
+/// Whether the **machine** Windows Root store holds a certificate whose DER
+/// encoding equals `der`. This is the store the original inspects; a copy in
+/// the current user's store alone is not enough (a service or another user
+/// would not see it).
 ///
 /// `CERT_FIND_ANY` walks the store certificate by certificate and every DER is
 /// compared with `der`, so nothing but the exact certificate counts.
@@ -394,15 +398,8 @@ fn store_has_cert(der: &[u8]) -> bool {
     if der.is_empty() {
         return false;
     }
-    for location in [
-        crypt::CERT_SYSTEM_STORE_LOCAL_MACHINE,
-        crypt::CERT_SYSTEM_STORE_CURRENT_USER,
-    ] {
-        if let Some(store) = StoreHandle::open(location) {
-            if store.contains(der) {
-                return true;
-            }
-        }
+    if let Some(store) = StoreHandle::open(crypt::CERT_SYSTEM_STORE_LOCAL_MACHINE) {
+        return store.contains(der);
     }
     false
 }
@@ -589,9 +586,11 @@ mod tests {
     /// to be on the encoding rather than on the subject name.
     #[test]
     fn store_finds_certificates_the_machine_has() {
-        let der = first_cert_der(crypt::CERT_SYSTEM_STORE_LOCAL_MACHINE)
-            .or_else(|| first_cert_der(crypt::CERT_SYSTEM_STORE_CURRENT_USER))
-            .expect("no certificate in the Windows root stores");
+        // A fresh image can have an empty machine root store; the negative
+        // lookups above still hold, and there is nothing positive to check.
+        let Some(der) = first_cert_der(crypt::CERT_SYSTEM_STORE_LOCAL_MACHINE) else {
+            return;
+        };
         assert!(store_has_cert(&der));
         let mut altered = der.clone();
         altered[10] ^= 0xff;
