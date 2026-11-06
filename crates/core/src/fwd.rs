@@ -956,14 +956,23 @@ async fn dial_by_name(host: &str, port: u16) -> Option<TcpStream> {
         .flatten()
 }
 
+/// `ConnectSocks4Proxy` hands the proxy an address, not a name
+/// (`GetIPEndPointsAsync(...).FirstAsync()`: the manifest address, then the
+/// alias answers, then the request host). The caller builds that candidate list
+/// even on the agent path; HTTP and SOCKS5 carry the URI host instead.
+fn socks4_agent_target(cfg: &ProxySettings, addrs: &[SocketAddr]) -> Option<String> {
+    if cfg.two_level_agent_type != ExternalProxyType::Socks4 {
+        return None;
+    }
+    addrs.first().map(|addr| addr.ip().to_string())
+}
+
 /// `dial_upstream`, plus the upstream TLS handshake on top of the tunnel.
 ///
 /// `sni` is the TLS server name; `agent_target` is what the second-level agent is
 /// asked to reach. HTTP and SOCKS5 receive the URI host there, exactly like
-/// `ConnectThroughProxyAsync`'s `context.DnsEndPoint.Host`. SOCKS4 keeps the
-/// SOCKS4a name form: the original resolves that address itself (manifest
-/// address, then the alias), which this dialer never does on the agent path -
-/// see the deviation note in the review report.
+/// `ConnectThroughProxyAsync`'s `context.DnsEndPoint.Host`; SOCKS4 receives the
+/// first resolved candidate address (`socks4_agent_target`).
 /// The certificate check is decided by the **connector the caller passes**:
 /// strict webpki verification by default; an accepting connector when the
 /// second-level agent is on, mirroring the original, which disables verification
@@ -979,7 +988,9 @@ pub(crate) async fn dial_upstream_tls(
     match agent_config(cfg) {
         None => http1::connect_upstream_tls(addrs, sni, connector).await,
         Some(agent) => {
-            let stream = connect_agent(cfg, &agent, agent_target, port).await?;
+            let target =
+                socks4_agent_target(cfg, addrs).unwrap_or_else(|| agent_target.to_string());
+            let stream = connect_agent(cfg, &agent, &target, port).await?;
             let dns_name = rustls::pki_types::ServerName::try_from(sni.to_string()).ok()?;
             // One connect budget for the TLS step as well, so a stalled handshake
             // cannot hold a request open (the original applies no connect budget
@@ -997,8 +1008,9 @@ pub(crate) async fn dial_upstream_tls(
 /// The certificate is still verified - by the connector's custom verifier,
 /// against `verify_host` (the requested domain). `target_host` is what the
 /// second-level agent is asked to connect to - the URI host, the same name
-/// `ConnectThroughProxyAsync` sends for HTTP and SOCKS5; SNI is never sent on the
-/// TLS leg, whether direct or through the agent.
+/// `ConnectThroughProxyAsync` sends for HTTP and SOCKS5, or the first resolved
+/// address for SOCKS4; SNI is never sent on the TLS leg, whether direct or
+/// through the agent.
 pub(crate) async fn dial_upstream_tls_no_sni(
     cfg: &ProxySettings,
     addrs: &[SocketAddr],
@@ -1010,7 +1022,8 @@ pub(crate) async fn dial_upstream_tls_no_sni(
     match agent_config(cfg) {
         None => http1::connect_upstream_tls_no_sni(addrs, connector).await,
         Some(agent) => {
-            let stream = connect_agent(cfg, &agent, target_host, port).await?;
+            let target = socks4_agent_target(cfg, addrs).unwrap_or_else(|| target_host.to_string());
+            let stream = connect_agent(cfg, &agent, &target, port).await?;
             // The agent is a TCP endpoint; an IP ServerName suppresses SNI, and
             // the connector verifies the certificate against `verify_host`.
             let ip = stream.peer_addr().ok()?.ip();
@@ -2899,6 +2912,30 @@ mod tests {
         .await
         .is_none());
     }
+}
+
+/// SOCKS4 carries an address, not a name: the first resolved candidate is sent
+/// (`ConnectSocks4Proxy`'s `GetIPEndPointsAsync(...).FirstAsync()`); HTTP and
+/// SOCKS5 carry the URI host and keep this helper out of their way.
+#[test]
+fn socks4_agent_target_is_the_first_resolved_address() {
+    let mut cfg = ProxySettings {
+        two_level_agent_enable: true,
+        ..Default::default()
+    };
+    let addrs = [
+        std::net::SocketAddr::from(([10, 0, 0, 1], 443)),
+        std::net::SocketAddr::from(([10, 0, 0, 2], 443)),
+    ];
+    cfg.two_level_agent_type = ExternalProxyType::Socks4;
+    assert_eq!(
+        socks4_agent_target(&cfg, &addrs).as_deref(),
+        Some("10.0.0.1")
+    );
+    cfg.two_level_agent_type = ExternalProxyType::Socks5;
+    assert_eq!(socks4_agent_target(&cfg, &addrs), None);
+    cfg.two_level_agent_type = ExternalProxyType::Http;
+    assert_eq!(socks4_agent_target(&cfg, &addrs), None);
 }
 
 /// True when an absolute-URI request targets the PAC endpoint

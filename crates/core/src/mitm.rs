@@ -1198,9 +1198,27 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // `ConnectThroughProxyAsync` before any lookup of its own. Resolving here
     // anyway only costs a wasted query (and its timeout on a name that does not
     // resolve locally).
+    // SOCKS4 carries an address, not a name: `ConnectSocks4Proxy` resolves
+    // `GetIPEndPointsAsync(context.DnsEndPoint).FirstAsync()` itself, so the
+    // candidate list is built on the agent path for it as well (manifest IP,
+    // then the alias answers, then the request host). HTTP and SOCKS5 are handed
+    // the URI host and need no local lookup.
+    let socks4_address_needed =
+        agent_on && cfg.two_level_agent_type == crate::model::ExternalProxyType::Socks4;
+    // Manifest-configured addresses of the requested host (original
+    // `IPAddress`), offered ahead of the alias answers exactly like
+    // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
+    let preferred: Vec<IpAddr> = entry
+        .as_ref()
+        .map(|found| found.ips.clone())
+        .unwrap_or_default();
     let mut ips: Vec<IpAddr> = Vec::new();
-    let addrs: Vec<SocketAddr> = if agent_on {
+    let addrs: Vec<SocketAddr> = if agent_on && !socks4_address_needed {
         vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)]
+    } else if socks4_address_needed && !preferred.is_empty() {
+        // `GetIPEndPointsAsync(...).FirstAsync()` stops at the manifest address;
+        // no name lookup is made for it.
+        http1::candidate_endpoints(&preferred, port, &[])
     } else {
         ips = dns::resolve_a(
             connect_host,
@@ -1219,13 +1237,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         }
-        // Manifest-configured addresses of the requested host (original
-        // `IPAddress`), offered ahead of the alias answers exactly like
-        // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
-        let preferred: Vec<IpAddr> = entry
-            .as_ref()
-            .map(|found| found.ips.clone())
-            .unwrap_or_default();
         http1::candidate_endpoints(&preferred, port, &ips)
     };
     let mut tried_ips: Vec<IpAddr> = ips.clone();
@@ -1234,11 +1245,18 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             tried_ips.push(addr.ip());
         }
     }
+    // The agent dial ignores the endpoint address; SOCKS4 still needs the first
+    // one as its target, and one attempt is what `ConnectThroughProxyAsync` makes.
+    let attempt_addrs: &[SocketAddr] = if agent_on {
+        &addrs[..addrs.len().min(1)]
+    } else {
+        &addrs
+    };
     let outcome = run_attempts(
         &cfg,
         &connector,
         no_sni_tls.as_ref(),
-        &dial_targets(&addrs, &sni_list, no_sni_tls.is_some()),
+        &dial_targets(attempt_addrs, &sni_list, no_sni_tls.is_some()),
         req,
         host,
         port,
@@ -2864,7 +2882,9 @@ mod tests {
             let mut head = [0u8; 8];
             sock.read_exact(&mut head).await.unwrap();
             assert_eq!(&head[..2], &[0x04, 0x01], "SOCKS4 CONNECT");
-            assert_eq!(&head[4..], &[0, 0, 0, 1], "SOCKS4a name marker");
+            // 0.0.0.1 is the SOCKS4a marker followed by a name; any other
+            // address is the plain SOCKS4 form the original sends.
+            let host_is_ip = head[4..] != [0, 0, 0, 1];
             let mut user = Vec::new();
             loop {
                 let mut b = [0u8; 1];
@@ -2875,22 +2895,24 @@ mod tests {
                 user.push(b[0]);
             }
             assert!(user.is_empty(), "no user id is configured");
-            let mut host = Vec::new();
-            loop {
-                let mut b = [0u8; 1];
-                sock.read_exact(&mut b).await.unwrap();
-                if b[0] == 0 {
-                    break;
+            let host = if host_is_ip {
+                format!("{}.{}.{}.{}", head[4], head[5], head[6], head[7])
+            } else {
+                let mut host = Vec::new();
+                loop {
+                    let mut b = [0u8; 1];
+                    sock.read_exact(&mut b).await.unwrap();
+                    if b[0] == 0 {
+                        break;
+                    }
+                    host.push(b[0]);
                 }
-                host.push(b[0]);
-            }
+                String::from_utf8_lossy(&host).to_string()
+            };
             sock.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0])
                 .await
                 .unwrap();
-            let _ = seen_tx.send((
-                String::from_utf8_lossy(&host).to_string(),
-                u16::from_be_bytes([head[2], head[3]]),
-            ));
+            let _ = seen_tx.send((host, u16::from_be_bytes([head[2], head[3]])));
             let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
                 return;
             };
@@ -2914,6 +2936,15 @@ mod tests {
                 (addr, seen, crate::model::ExternalProxyType::Socks4)
             };
             let (rt, _log_rx) = test_mitm_runtime(agent, proxy_type, &root);
+            // SOCKS4 needs an address: the original resolves the manifest
+            // `IPAddress` first (`GetIPEndPointsAsync`), and this entry supplies
+            // one so the test does not depend on real name resolution.
+            let entry: crate::model::AccelerateProject = serde_json::from_str(
+                r#"{"id":"p","name":"p","match_domain_names":"upstream.test",
+                     "ip_address":["127.0.0.1"],"three_state_enable":true}"#,
+            )
+            .unwrap();
+            *rt.manifest.write().unwrap() = crate::manifest::test_tree(vec![entry]);
             let addr = test_mitm_listener(rt, up_addr.port()).await;
             let connector = test_client(&root);
 
@@ -2928,7 +2959,10 @@ mod tests {
                 String::from_utf8_lossy(&answer)
             );
             let (host, port) = seen_agent.await.unwrap();
-            assert_eq!(host, "upstream.test", "socks5={socks5}");
+            // HTTP/SOCKS5 carry the URI host; SOCKS4 carries the first resolved
+            // address, exactly like `ConnectThroughProxyAsync`.
+            let expected_host = if socks5 { "upstream.test" } else { "127.0.0.1" };
+            assert_eq!(host, expected_host, "socks5={socks5}");
             assert_eq!(port, up_addr.port(), "socks5={socks5}");
             let (head, _body) = seen_upstream.await.unwrap();
             assert!(
