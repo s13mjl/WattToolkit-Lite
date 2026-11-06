@@ -217,9 +217,33 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         || path.is_empty()
         || !method.bytes().all(is_token_byte)
         || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
     {
         write_reject(stream, "400 Bad Request").await;
+        return None;
+    }
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        // A syntactically valid but unsupported version is Kestrel's 505; a
+        // malformed version token stays a 400 (both confirmed with a probe).
+        let well_formed = version.strip_prefix("HTTP/").is_some_and(|rest| {
+            let mut parts = rest.split('.');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(major), Some(minor), None)
+                    if !major.is_empty()
+                        && major.bytes().all(|b| b.is_ascii_digit())
+                        && !minor.is_empty()
+                        && minor.bytes().all(|b| b.is_ascii_digit())
+            )
+        });
+        write_reject(
+            stream,
+            if well_formed {
+                "505 HTTP Version Not Supported"
+            } else {
+                "400 Bad Request"
+            },
+        )
+        .await;
         return None;
     }
     let http10 = version == "HTTP/1.0";
@@ -259,6 +283,12 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
+    // HTTP/1.1 requires a Host header (its value may be empty: the original runs
+    // Kestrel with `AllowEmptyHosts`); HTTP/1.0 keeps it optional.
+    if hosts == 0 && !http10 {
+        write_reject(stream, "400 Bad Request").await;
+        return None;
+    }
     // Answer the interim expectation before touching the body. The header is
     // not forwarded upstream (see `write_request`): the body is already in
     // hand by then, so a second exchange would only confuse the response read.
@@ -295,7 +325,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 /// `Date` header, an empty body and a close.
 async fn write_reject<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &str) {
     let response = format!(
-        "HTTP/1.1 {status}\r\nDate: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\n\r\n",
         http_date_now()
     );
     let _ = stream.write_all(response.as_bytes()).await;
@@ -304,9 +334,12 @@ async fn write_reject<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &str) {
 
 /// The framing the client declared for its body.
 ///
-/// `Err` is the shape Kestrel rejects with 400: a `Content-Length` that is not a
-/// number, duplicate lengths that disagree, or chunked coding together with a
-/// length (the request-smuggling shape).
+/// `Err` is the shape Kestrel rejects with 400: a `Content-Length` that is not
+/// a number, or duplicate lengths (Kestrel rejects those even when they agree).
+/// `Transfer-Encoding: chunked` together with a length is *accepted* - the
+/// transfer coding wins and the length is dropped (a Kestrel probe routes such
+/// a request normally; YARP removes the stale `Content-Length` before
+/// forwarding).
 fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
@@ -317,11 +350,7 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
         .map(|(_, v)| v.trim())
         .collect();
     if is_chunked {
-        return if lengths.is_empty() {
-            Ok(BodyFraming::Chunked)
-        } else {
-            Err(())
-        };
+        return Ok(BodyFraming::Chunked);
     }
     match lengths.len() {
         0 => Ok(BodyFraming::None),
@@ -329,14 +358,7 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
             .parse::<u64>()
             .map(BodyFraming::Length)
             .map_err(|_| ()),
-        _ => {
-            let first = lengths[0].parse::<u64>().map_err(|_| ())?;
-            if lengths.iter().all(|v| *v == lengths[0]) {
-                Ok(BodyFraming::Length(first))
-            } else {
-                Err(())
-            }
-        }
+        _ => Err(()),
     }
 }
 
@@ -2286,7 +2308,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            text.contains("\r\nContent-Length: 0\r\nConnection: close\r\n"),
             "{text}"
         );
         assert!(
@@ -2312,21 +2334,70 @@ mod tests {
     async fn malformed_requests_are_answered_400() {
         expect_400("GARBAGE\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nNoColonHere\r\n\r\n").await;
-        expect_400("POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n").await;
-        expect_400("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n")
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n").await;
+        // Kestrel rejects duplicate Content-Length values even when they agree.
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n")
             .await;
-        expect_400("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n").await;
         // The request line must be `method SP target SP version`; Kestrel rejects
-        // HTTP/0.9, unknown versions, doubled spaces and a trailing space.
-        expect_400("GET / HTTP/9.9\r\nHost: example.com\r\n\r\n").await;
+        // HTTP/0.9, a malformed version token, doubled spaces and a trailing space.
         expect_400("GET / \r\nHost: example.com\r\n\r\n").await;
+        expect_400("GET / X\r\nHost: example.com\r\n\r\n").await;
         expect_400("GET  / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+        // HTTP/1.1 requires a Host header (an empty value is allowed).
+        expect_400("GET / HTTP/1.1\r\n\r\n").await;
+        expect_400("GET http://example.com/ HTTP/1.1\r\n\r\n").await;
         // Header names are tokens, values cannot carry control bytes, obs-fold is
         // rejected and only one Host header is allowed.
         expect_400("GET / HTTP/1.1\r\nBad Name: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x01\r\n\r\n").await;
+    }
+
+    /// A syntactically valid but unsupported version is a 505, like Kestrel.
+    #[tokio::test]
+    async fn an_unsupported_http_version_is_answered_505() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/9.9\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_reject(&answer, "505 HTTP Version Not Supported");
+        assert!(task.await.unwrap().is_none());
+    }
+
+    /// `Transfer-Encoding: chunked` alongside a length is accepted and the
+    /// transfer coding wins (a Kestrel probe routes such a request normally).
+    #[tokio::test]
+    async fn te_wins_over_content_length_like_kestrel() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (req, framing, _) = task.await.unwrap().unwrap();
+        assert_eq!(framing, BodyFraming::Chunked);
+        assert_eq!(req.method, "POST");
+    }
+
+    /// An empty Host value is accepted for HTTP/1.1 (`AllowEmptyHosts`); a
+    /// missing Host header is not.
+    #[tokio::test]
+    async fn an_empty_host_value_is_accepted() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: \r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.header("Host"), Some(""));
     }
 
     /// Kestrel's `MaxRequestLineSize` (8 KiB): an over-long request line is answered
