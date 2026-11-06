@@ -239,6 +239,9 @@ impl CertificateManager {
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, sni);
         params.distinguished_name = dn;
+        // `CreateEndCertificate` writes an explicit, critical
+        // `BasicConstraints(CA=false)`; rcgen's default omits the extension.
+        params.is_ca = IsCa::ExplicitNoCa;
         // `CreateEndCertificate`: a null `notBefore` becomes the **issuer's**
         // NotBefore (the leaf is valid from the CA's own start), and null
         // `notAfter` becomes its NotAfter - so both ends copy the CA.
@@ -258,6 +261,9 @@ impl CertificateManager {
             rcgen::KeyUsagePurpose::DigitalSignature,
             rcgen::KeyUsagePurpose::KeyEncipherment,
         ];
+        // The original's leaf carries an Authority Key Identifier built from the
+        // CA's Subject Key Identifier (`CreateEndCertificate`).
+        params.use_authority_key_identifier_extension = true;
         let cert = params
             .signed_by(&leaf_key, &issuer)
             .map_err(|e| e.to_string())?;
@@ -641,5 +647,43 @@ mod tests {
         assert!(
             parsed.validity().not_before.timestamp() < OffsetDateTime::now_utc().unix_timestamp()
         );
+    }
+
+    /// The leaf mirrors `CreateEndCertificate`: CA=false, the two key usages,
+    /// both EKUs, a CA-derived Authority Key Identifier, a Subject Key
+    /// Identifier, and the domain plus machine name plus both loopback
+    /// addresses in the SAN.
+    #[test]
+    fn the_leaf_carries_the_originals_extensions() {
+        let root = test_root();
+        let cm = CertificateManager::with_root(root.clone());
+        let (der, _key, _not_after) = cm.leaf_for("example.com", &root).unwrap();
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+
+        let bc = parsed.basic_constraints().unwrap().unwrap();
+        assert!(!bc.value.ca);
+        let ku = parsed.key_usage().unwrap().unwrap();
+        assert!(ku.value.digital_signature());
+        assert!(ku.value.key_encipherment());
+        assert!(!ku.value.key_cert_sign());
+
+        let eku = parsed.extended_key_usage().unwrap().unwrap();
+        assert!(eku.value.server_auth);
+        assert!(eku.value.client_auth);
+
+        let oids: Vec<String> = parsed
+            .extensions()
+            .iter()
+            .map(|ext| ext.oid.to_string())
+            .collect();
+        assert!(oids.contains(&"2.5.29.35".to_string()), "no AKI: {oids:?}");
+        assert!(oids.contains(&"2.5.29.14".to_string()), "no SKI: {oids:?}");
+
+        let san = parsed.subject_alternative_name().unwrap().unwrap();
+        let names = format!("{:?}", san.value.general_names);
+        assert!(names.contains("example.com"), "{names}");
+        // The debug form of an IP SAN is the raw address array.
+        assert!(names.contains("127, 0, 0, 1"), "{names}");
+        assert!(names.contains("0, 0, 0, 0, 0, 0, 0, 1"), "{names}");
     }
 }
