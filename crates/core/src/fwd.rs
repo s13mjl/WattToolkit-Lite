@@ -133,15 +133,20 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         // it tests neither the path nor the method - while a proxied absolute PAC
         // fetch keeps its own branch below. Everything absolute is forwarded.
         if !is_absolute_http_target(&target) || is_pac_absolute_path(&target) {
-            return serve_pac(&mut tcp, &req, &rt).await;
+            let keep_alive = serve_pac(&mut tcp, &req, &rt).await?;
+            if client_close || !keep_alive {
+                return Ok(());
+            }
+            continue;
         }
         // Every absolute-form request is forwarded, whatever its method: the
         // original Kestrel/YARP pipeline has no method allowlist, and a proxy that
         // answered PUT/PATCH/DELETE/OPTIONS with 400 would break APIs that use them.
         let keep_alive = handle_http_body(&mut tcp, req, Some(framing), &rt).await?;
         // Kestrel keeps an HTTP/1.1 connection open for the next request unless
-        // the client sent `Connection: close` or the response closed it; a local
-        // error/redirect answer carries `Connection: close` and reports false.
+        // the client sent `Connection: close` or the response closed it. The local
+        // PAC/302/500 answers carry a length and report true; the 502 does not and
+        // reports false.
         if client_close || !keep_alive {
             return Ok(());
         }
@@ -2121,7 +2126,7 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let task = tokio::spawn(handle_conn(server, rt));
-        let mut request = format!("{request_line}\r\nHost: 127.0.0.1\r\n");
+        let mut request = format!("{request_line}\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
         for (name, value) in headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -3257,7 +3262,7 @@ async fn serve_pac(
     tcp: &mut TcpStream,
     req: &http1::HttpRequest,
     rt: &FwdRuntime,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
     let host_hdr = req.header("Host").unwrap_or("").trim().to_string();
@@ -3276,7 +3281,7 @@ async fn serve_pac(
         ""
     };
     let head = format!(
-        "HTTP/1.1 200 OK\r\n{pna}Content-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{pna}Content-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     tcp.write_all(head.as_bytes())
@@ -3284,7 +3289,7 @@ async fn serve_pac(
         .map_err(|e| e.to_string())?;
     tcp.write_all(body).await.map_err(|e| e.to_string())?;
     tcp.flush().await.ok();
-    Ok(())
+    Ok(true)
 }
 
 /// Absolute-URI HTTP request whose body is already in `req.body`.
@@ -3384,9 +3389,8 @@ async fn handle_http_body(
         } else {
             ""
         };
-        let head = format!(
-            "HTTP/1.1 302 Found\r\n{pna}Location: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
+        let head =
+            format!("HTTP/1.1 302 Found\r\n{pna}Location: {location}\r\nContent-Length: 0\r\n\r\n");
         tcp.write_all(head.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
@@ -3398,7 +3402,7 @@ async fn handle_http_body(
             302,
             started.elapsed(),
         ));
-        return Ok(false);
+        return Ok(true);
     }
 
     // The one entry the original would forward with. `UserAgent`, the Redirect
@@ -3498,7 +3502,7 @@ async fn handle_http_body(
             };
             let head = format!(
                 "HTTP/1.1 500 Internal Server Error\r\n{pna}Content-Type: text/plain; charset=utf-8\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                 Content-Length: {}\r\n\r\n",
                 body.len()
             );
             tcp.write_all(head.as_bytes())
@@ -3507,7 +3511,7 @@ async fn handle_http_body(
             tcp.write_all(body.as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
-            return Ok(false);
+            return Ok(true);
         }
     }
     // Same rule as the CONNECT tunnel: with the agent on, the candidate sequence
