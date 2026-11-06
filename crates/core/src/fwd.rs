@@ -2565,6 +2565,64 @@ mod tests {
         );
     }
 
+    /// An origin response header above 0x7F cannot be written by Kestrel, which
+    /// replaces the whole response with its own empty 500.
+    #[tokio::test]
+    async fn a_non_ascii_origin_header_becomes_kestrels_500() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                "HTTP/1.1 200 OK\r\nX-Out: café\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("X-Out"), "{text}");
+        assert!(!text.ends_with("ok"), "{text}");
+        task.await.unwrap().unwrap();
+        upstream_task.await.unwrap();
+    }
+
     /// Kestrel's 502 is chunked and keeps the HTTP/1.1 connection, so the next
     /// request is served from the same client connection.
     #[tokio::test]
@@ -4396,6 +4454,26 @@ where
         Some(h) => h,
         None => return Ok(TransmitOutcome::NoResponse),
     };
+    if http1::response_head_has_non_ascii(&head) {
+        // Kestrel refuses the origin's header, drops the whole response and
+        // writes its own empty 500; the upstream leg is not reused.
+        let (answer, keep) = http1::kestrel_internal_error(http10, client_close);
+        if tcp.write_all(&answer).await.is_err() || tcp.flush().await.is_err() {
+            return Ok(TransmitOutcome::ClientBroken);
+        }
+        rt.send_log(request_log_line(
+            method,
+            scheme,
+            req2.header("Host").unwrap_or(host),
+            &req2.path,
+            500,
+            started.elapsed(),
+        ));
+        return Ok(TransmitOutcome::Done {
+            keep,
+            reusable: false,
+        });
+    }
     apply_private_network_header(&mut head, allow_private_network(req2));
     http1::append_server_product(&mut head);
     // The upstream connection can go back to the pool only when the body has a

@@ -1727,6 +1727,31 @@ pub fn forwarder_error_keeps_alive(http10: bool, client_close: bool, bodyless: b
     !http10 && !client_close && bodyless
 }
 
+/// Whether Kestrel would refuse to write this response: the headers YARP
+/// copies are Latin-1 decoded, and a character above 0x7F makes Kestrel
+/// replace the whole response with its own empty 500.
+pub fn response_head_has_non_ascii(head: &ResponseHead) -> bool {
+    head.headers
+        .iter()
+        .any(|(name, value)| !is_excluded_header(name) && value.chars().any(|c| c > '\u{7f}'))
+}
+
+/// Kestrel's fallback when producing the response headers throws: an empty
+/// 500 with only the automatic date (the app's own headers, PNA included, are
+/// lost). The connection follows the client's keep-alive intent.
+pub fn kestrel_internal_error(http10: bool, client_close: bool) -> (Vec<u8>, bool) {
+    let keep = !http10 && !client_close;
+    let connection = if keep { "" } else { "Connection: close\r\n" };
+    (
+        format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
+            http_date_now()
+        )
+        .into_bytes(),
+        keep,
+    )
+}
+
 /// How long an upstream may take to produce the first response bytes after the
 /// request was written. The original never sets `ResponseHeadersTimeout` on its
 /// `SocketsHttpHandler` (`CreateSocketsHttpHandler` L54-L67), so the platform's
@@ -3039,6 +3064,39 @@ mod tests {
         assert!(request_has_non_ascii_header(&req));
         req.headers[2].1 = "plain".to_string();
         assert!(!request_has_non_ascii_header(&req));
+    }
+
+    /// A non-ASCII header from the origin makes Kestrel replace the whole
+    /// response with its own empty 500 (probe-confirmed shape).
+    #[test]
+    fn a_non_ascii_response_header_triggers_kestrels_empty_500() {
+        let head = response_head(200, &[("X-Out", "café")]);
+        assert!(response_head_has_non_ascii(&head));
+        let ascii = response_head(200, &[("X-Out", "plain")]);
+        assert!(!response_head_has_non_ascii(&ascii));
+        let excluded = response_head(200, &[("Connection", "café")]);
+        assert!(!response_head_has_non_ascii(&excluded));
+
+        let (answer, keep) = kestrel_internal_error(false, false);
+        let text = String::from_utf8(answer).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"),
+            "{text}"
+        );
+        assert!(!text.contains("Connection"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Date: ") && line.ends_with(" GMT")),
+            "{text}"
+        );
+        assert!(keep);
+
+        let (answer, keep) = kestrel_internal_error(false, true);
+        let text = String::from_utf8(answer).unwrap();
+        assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
+        assert!(!keep);
+        let (_, keep) = kestrel_internal_error(true, false);
+        assert!(!keep);
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.

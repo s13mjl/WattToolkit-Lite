@@ -1559,6 +1559,21 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             return keep;
         }
     };
+    if http1::response_head_has_non_ascii(&head) {
+        // Kestrel refuses to write the origin's header and replaces the whole
+        // response with its own empty 500; nothing is relayed or pooled.
+        let (answer, keep) = http1::kestrel_internal_error(http10, client_close);
+        let _ = write_half.write_all(&answer).await;
+        rt.send_log(crate::fwd::request_log_line(
+            &req.method,
+            "https",
+            client_host(req, host),
+            &req.path,
+            500,
+            started.elapsed(),
+        ));
+        return keep;
+    }
     // A Private-Network-Access preflight is answered on the way through, then
     // forwarded like any other request (`HttpLocalRequestMiddleware` L39-L43).
     crate::fwd::apply_private_network_header(&mut head, crate::fwd::allow_private_network(req));
@@ -2940,6 +2955,49 @@ mod tests {
             text.contains(&format!("\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
             "{text}"
         );
+    }
+
+    /// An origin response header above 0x7F cannot be written by Kestrel, which
+    /// replaces the response with its own empty 500 instead of relaying it.
+    #[tokio::test]
+    async fn a_non_ascii_origin_header_becomes_kestrels_500() {
+        let server_cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await;
+            tls.write_all(
+                "HTTP/1.1 200 OK\r\nX-Out: café\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        let root = crate::cert::test_root();
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: upstream.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("X-Out"), "{text}");
+        upstream.await.unwrap();
     }
 
     /// `Expect: 100-continue` is answered before the body is waited for, and the
