@@ -1,19 +1,31 @@
-//! One process per executable, mirroring the original's single-instance pipe
-//! (`Startup.SingleInstancePipeline`): a second launch forwards a command to the
-//! first instance and exits. The "show" command is reproduced here - the first
-//! instance is discovered by a named mutex over the executable path and asked to
-//! restore its window through a private message. `-clt proxy ...` / `-clt
-//! shutdown` have no command channel yet (the original sends them over the pipe).
+//! One process per executable plus its command channel, mirroring the original's
+//! `Startup.SingleInstancePipeline`: a second launch forwards a command to the
+//! first instance over a named pipe and exits. The pipe carries the same lines
+//! the original sends - `show`, `shutdown`, `proxy on|off|toggle` - and the
+//! first instance dispatches them on its UI thread through a private message.
 
 use std::hash::{Hash, Hasher};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE,
+    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
+    GENERIC_WRITE, HANDLE, HWND, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+/// Commands carried by `WM_APP_PIPE_COMMAND`'s `wparam`.
+pub const CMD_SHOW: usize = 1;
+pub const CMD_SHUTDOWN: usize = 2;
+pub const CMD_PROXY_ON: usize = 3;
+pub const CMD_PROXY_OFF: usize = 4;
+pub const CMD_PROXY_TOGGLE: usize = 5;
 
 /// Held for the whole process lifetime; the OS releases it at exit even when the
 /// guard is leaked by `std::process::exit`.
@@ -28,17 +40,25 @@ impl Drop for Guard {
 /// `Local\` scopes the name to the session, and the path hash keeps two installs
 /// of the program independent - the original includes a CRC32 of the process
 /// path in its pipe name for the same reason.
-fn mutex_name() -> String {
+fn instance_key() -> u32 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::env::current_exe()
         .unwrap_or_default()
         .to_string_lossy()
         .hash(&mut hasher);
-    format!("Local\\WattToolkit-Lite_{:08X}", hasher.finish() as u32)
+    hasher.finish() as u32
+}
+
+fn mutex_name() -> String {
+    format!("Local\\WattToolkit-Lite_{:08X}", instance_key())
+}
+
+fn pipe_name() -> String {
+    format!("\\\\.\\pipe\\WattToolkit-Lite_{:08X}", instance_key())
 }
 
 /// `Some` for the first instance; `None` when another one already owns the name
-/// (it has been asked to show its window by [`show_existing`]).
+/// (its pipe server answers the forwarded command).
 pub fn acquire() -> Option<Guard> {
     let name = crate::win32::wide(&mutex_name());
     // The "already exists" signal is the last-error value of this call alone.
@@ -55,27 +75,111 @@ pub fn acquire() -> Option<Guard> {
     Some(Guard(handle))
 }
 
-/// Send the original's `key_show` to the running instance. Right after the first
-/// launch its window may not exist yet, so poll briefly.
-pub fn show_existing() {
-    let class = crate::win32::wide("WtliteMain");
-    // 7.7 s is the original's pipe connect timeout; the first instance may still
-    // be fetching its manifest when this runs.
-    for _ in 0..154 {
-        let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
-        if !hwnd.is_null() {
-            unsafe {
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-                ShowWindow(hwnd, SW_SHOW);
-                SetForegroundWindow(hwnd);
-                PostMessageW(hwnd, super::WM_APP_SHOW_INSTANCE, 0, 0);
-            }
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+fn command_id(line: &str) -> Option<usize> {
+    match line {
+        "show" => Some(CMD_SHOW),
+        "shutdown" => Some(CMD_SHUTDOWN),
+        "proxy on" => Some(CMD_PROXY_ON),
+        "proxy off" => Some(CMD_PROXY_OFF),
+        "proxy toggle" => Some(CMD_PROXY_TOGGLE),
+        _ => None,
     }
+}
+
+/// The pipe server of the first instance (`RunSingleInstancePipeServer`): one
+/// line per connection, posted to the UI thread as `WM_APP_PIPE_COMMAND`.
+pub fn start_server(hwnd: HWND) {
+    // A raw window handle is only used as an integer destination for the posted
+    // message; the UI thread owns the window for the whole process lifetime.
+    let hwnd = hwnd as isize;
+    std::thread::spawn(move || {
+        let name = crate::win32::wide(&pipe_name());
+        loop {
+            // `PIPE_ACCESS_INBOUND` is 0x1; the constant is not exported by this
+            // binding. Five instances match the original's server.
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    0x0000_0001,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    5,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                log::error!("single-instance pipe could not be created");
+                return;
+            }
+            let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if connected {
+                let mut buf = [0u8; 64];
+                let mut read = 0u32;
+                let ok = unsafe {
+                    ReadFile(
+                        pipe,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut read,
+                        std::ptr::null_mut(),
+                    )
+                } != 0;
+                if ok && read > 0 {
+                    let text = String::from_utf8_lossy(&buf[..read as usize]);
+                    if let Some(cmd) = command_id(text.trim()) {
+                        unsafe { PostMessageW(hwnd as HWND, super::WM_APP_PIPE_COMMAND, cmd, 0) };
+                    }
+                }
+                unsafe { DisconnectNamedPipe(pipe) };
+            }
+            unsafe { CloseHandle(pipe) };
+        }
+    });
+}
+
+/// Send one command line to the running instance
+/// (`SingleInstancePipeline.SendMessage`). The server may still be starting, so
+/// wait up to the original's 7.7 s connect budget.
+pub fn send_command(command: &str) -> bool {
+    let name = crate::win32::wide(&pipe_name());
+    let open = || unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut handle = open();
+    if handle == INVALID_HANDLE_VALUE {
+        if unsafe { WaitNamedPipeW(name.as_ptr(), 7700) } == 0 {
+            return false;
+        }
+        handle = open();
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+    }
+    let mut line = command.to_string();
+    line.push('\n');
+    let mut written = 0u32;
+    let ok = unsafe {
+        WriteFile(
+            handle,
+            line.as_ptr(),
+            line.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    unsafe { CloseHandle(handle) };
+    ok && written as usize == line.len()
 }
 
 #[cfg(test)]
@@ -91,5 +195,17 @@ mod tests {
         assert!(acquire().is_none(), "the second must not become an owner");
         drop(first);
         assert!(acquire().is_some(), "after release the name is free again");
+    }
+
+    /// The pipe carries the same lines the original's command parser produces.
+    #[test]
+    fn the_pipe_lines_are_the_originals_commands() {
+        assert_eq!(command_id("show"), Some(CMD_SHOW));
+        assert_eq!(command_id("shutdown"), Some(CMD_SHUTDOWN));
+        assert_eq!(command_id("proxy on"), Some(CMD_PROXY_ON));
+        assert_eq!(command_id("proxy off"), Some(CMD_PROXY_OFF));
+        assert_eq!(command_id("proxy toggle"), Some(CMD_PROXY_TOGGLE));
+        assert_eq!(command_id("proxy"), None);
+        assert_eq!(command_id(""), None);
     }
 }

@@ -37,8 +37,9 @@ pub struct IconData {
 }
 
 const WM_APP_INIT_SYNC: u32 = wm::WM_APP + 3;
-/// Another launch asked this instance to come forward (`key_show`).
-const WM_APP_SHOW_INSTANCE: u32 = wm::WM_APP + 5;
+/// A command arrived over the single-instance pipe (`key_show` / `shutdown` /
+/// `proxy …`); `wparam` carries the `single_instance::CMD_*` id.
+const WM_APP_PIPE_COMMAND: u32 = wm::WM_APP + 5;
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
@@ -246,8 +247,23 @@ unsafe extern "system" fn main_proc(
             info.ptMinTrackSize.y = h;
             0
         }
-        WM_APP_SHOW_INSTANCE => {
-            with_app(|app| app.queue(actions::Action::RestoreWindow));
+        WM_APP_PIPE_COMMAND => {
+            match wparam as usize {
+                single_instance::CMD_SHOW => {
+                    with_app(|app| app.queue(actions::Action::RestoreWindow));
+                }
+                single_instance::CMD_SHUTDOWN => request_exit(),
+                single_instance::CMD_PROXY_ON => {
+                    with_app(|app| app.queue(actions::Action::ProxyOn));
+                }
+                single_instance::CMD_PROXY_OFF => {
+                    with_app(|app| app.queue(actions::Action::ProxyOff));
+                }
+                single_instance::CMD_PROXY_TOGGLE => {
+                    with_app(|app| app.queue(actions::Action::ProxyToggle));
+                }
+                _ => {}
+            }
             0
         }
         WM_APP_INIT_SYNC => {
@@ -290,12 +306,40 @@ unsafe extern "system" fn main_proc(
 }
 
 pub fn run(icon: IconData) -> Result<(), String> {
-    // Mirrors the original's single-instance pipe: a second launch forwards
-    // "show" and exits instead of opening a second window.
+    // `-clt` subcommands mirror `Startup.Commands`: `c` (plain client start),
+    // `proxy on|off|toggle` and `shutdown`. A second launch forwards its command
+    // to the first instance over the pipe (`show` when it has none) and exits.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut startup_proxy: Option<&'static str> = None;
+    let mut shutdown = false;
+    if let Some(i) = args.iter().position(|a| a == "-clt") {
+        match args.get(i + 1).map(String::as_str) {
+            Some("proxy") => {
+                startup_proxy = Some(match args.get(i + 2).map(String::as_str) {
+                    Some("on") => "proxy on",
+                    Some("off") => "proxy off",
+                    _ => "proxy toggle",
+                });
+            }
+            Some("shutdown") => shutdown = true,
+            _ => {}
+        }
+    }
     let Some(_instance) = single_instance::acquire() else {
-        single_instance::show_existing();
+        let line = if shutdown {
+            "shutdown"
+        } else {
+            startup_proxy.unwrap_or("show")
+        };
+        if !single_instance::send_command(line) {
+            log::warn!("single-instance command `{line}` was not delivered");
+        }
         return Ok(());
     };
+    if shutdown {
+        // `-clt shutdown` only addresses an existing instance; nothing to end.
+        return Ok(());
+    }
     unsafe {
         let icc = Controls::ICC_WIN95_CLASSES
             | Controls::ICC_TAB_CLASSES
@@ -366,7 +410,8 @@ pub fn run(icon: IconData) -> Result<(), String> {
         // The original's boot task starts the program with `-clt c -silence`
         // (`IPlatformService.SystemBootRunArguments`), and `-silence` forces the
         // minimized-to-tray start (`Startup.Commands`: `IsMinimize = silence`).
-        let silence = std::env::args().any(|arg| arg == "-silence" || arg == "--silence");
+        let silence = std::env::args().any(|arg| arg == "-silence" || arg == "--silence")
+            || startup_proxy.is_some();
         let minimize = minimize || (silence && with_app(|a| a.tray_enabled).unwrap_or(false));
         if minimize {
             with_app(|a| a.hidden_to_tray = true);
@@ -377,13 +422,28 @@ pub fn run(icon: IconData) -> Result<(), String> {
             // window was hidden; reapply them as soon as the window is visible.
             wm::PostMessageW(hwnd, WM_APP_INIT_SYNC, 0, 0);
         }
-        // `ProgramStartupRunProxy`: `ProxyService.Initialize` starts the proxy by
-        // itself after the manifest is loaded, so this happens once the window and
-        // tray exist (a toast can be shown or suppressed either way).
-        let run_on_start =
-            with_app(|a| a.settings.proxy.program_startup_run_proxy).unwrap_or(false);
-        if run_on_start && !with_app(|a| a.proxy.is_running()).unwrap_or(true) {
+        // The pipe server answers later launches; it must exist before the window
+        // is shown so a `-clt proxy` that raced the startup also lands.
+        single_instance::start_server(hwnd);
+        // `-clt proxy …` (or `ProgramStartupRunProxy` without a command):
+        // `ProxyService.Initialize` starts the proxy right after the manifest.
+        if startup_proxy == Some("proxy on") {
             with_app(|a| a.start_accel());
+        } else if startup_proxy == Some("proxy off") {
+            with_app(|a| a.stop_accel());
+        } else if startup_proxy == Some("proxy toggle") {
+            let running = with_app(|a| a.proxy.is_running()).unwrap_or(false);
+            if running {
+                with_app(|a| a.stop_accel());
+            } else {
+                with_app(|a| a.start_accel());
+            }
+        } else {
+            let run_on_start =
+                with_app(|a| a.settings.proxy.program_startup_run_proxy).unwrap_or(false);
+            if run_on_start && !with_app(|a| a.proxy.is_running()).unwrap_or(true) {
+                with_app(|a| a.start_accel());
+            }
         }
         drain_actions();
 

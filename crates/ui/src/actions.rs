@@ -20,6 +20,9 @@ pub enum Action {
     RevealHosts,
     OpenProxyDialog(ProxyDialogData),
     OpenCertDialog(String),
+    ProxyOn,
+    ProxyOff,
+    ProxyToggle,
 }
 
 pub fn execute(action: Action) {
@@ -38,6 +41,22 @@ pub fn execute(action: Action) {
             }
         }
         Action::RestoreWindow => crate::restore_window(),
+        Action::ProxyOn => {
+            with_app(|a| unsafe { a.start_accel() });
+        }
+        Action::ProxyOff => {
+            with_app(|a| unsafe { a.stop_accel() });
+        }
+        Action::ProxyToggle => {
+            let running = with_app(|a| a.proxy.is_running()).unwrap_or(false);
+            with_app(|a| unsafe {
+                if running {
+                    a.stop_accel()
+                } else {
+                    a.start_accel()
+                }
+            });
+        }
         Action::HideToTray => crate::hide_to_tray(),
         Action::Exit => crate::request_exit(),
         Action::CertInstall => {
