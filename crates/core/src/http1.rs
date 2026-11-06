@@ -3771,6 +3771,69 @@ mod tests {
         assert!(wire.contains("\r\nHost: [::1]\r\n"), "{wire}");
     }
 
+    /// HTTP/1.0 keep-alive with a delimited body: Content-Length first, then
+    /// `Connection: keep-alive`, then Date (Kestrel probe). HTTP/1.1 keeps the
+    /// connection without a Connection header; a 1.0 client that did not ask
+    /// gets `Connection: close`.
+    #[tokio::test]
+    async fn http10_keep_alive_headers_match_kestrel() {
+        let head = response_head(200, &[("Content-Length", "2")]);
+        let mut reader: &[u8] = b"ok";
+        let mut writer = Vec::new();
+        let (keep, _) = stream_response_body_inner(
+            &mut reader,
+            &mut writer,
+            &head,
+            "GET",
+            true,
+            None,
+            Some((true, false)),
+        )
+        .await
+        .unwrap();
+        assert!(keep);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("\r\n\r\nok"), "{text}");
+
+        let mut reader: &[u8] = b"ok";
+        let mut writer = Vec::new();
+        let (keep, _) = stream_response_body_inner(
+            &mut reader,
+            &mut writer,
+            &head,
+            "GET",
+            true,
+            None,
+            Some((false, false)),
+        )
+        .await
+        .unwrap();
+        assert!(keep);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(!text.contains("Connection"), "{text}");
+
+        let mut reader: &[u8] = b"ok";
+        let mut writer = Vec::new();
+        let (keep, _) = stream_response_body_inner(
+            &mut reader,
+            &mut writer,
+            &head,
+            "GET",
+            true,
+            None,
+            Some((true, true)),
+        )
+        .await
+        .unwrap();
+        assert!(!keep);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
+    }
+
     #[test]
     fn known_header_names_are_canonicalized() {
         assert_eq!(canonical_header_name("user-agent"), Some("User-Agent"));
