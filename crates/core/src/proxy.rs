@@ -1058,6 +1058,7 @@ impl ProxyManager {
                                 Arc::new(crate::cert::RootCertificate {
                                     der: Vec::new(),
                                     key_pkcs8: Vec::new(),
+                                    not_before: std::time::SystemTime::UNIX_EPOCH,
                                     not_after: std::time::SystemTime::UNIX_EPOCH,
                                 })
                             }),

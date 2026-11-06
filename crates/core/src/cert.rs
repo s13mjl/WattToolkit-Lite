@@ -42,6 +42,9 @@ fn key_path() -> std::path::PathBuf {
 pub struct RootCertificate {
     pub der: Vec<u8>,
     pub key_pkcs8: Vec<u8>,
+    /// The CA's own validity window. Leaves copy both ends (`CreateEndCertificate`
+    /// clamps them to the issuer's), so a long-lived CA keeps old leaves valid.
+    pub not_before: SystemTime,
     pub not_after: SystemTime,
 }
 
@@ -86,6 +89,7 @@ pub fn test_root() -> Arc<RootCertificate> {
     Arc::new(RootCertificate {
         der: cert.der().to_vec(),
         key_pkcs8: key.serialize_der(),
+        not_before: SystemTime::now() - Duration::from_secs(3600),
         not_after: SystemTime::now() + Duration::from_secs(3600),
     })
 }
@@ -138,12 +142,16 @@ impl CertificateManager {
             let cer = std::fs::read(cer_path()).ok()?;
             let key = std::fs::read(key_path()).ok()?;
             if let Ok((_, parsed)) = x509_parser::parse_x509_certificate(&cer) {
-                let dt = parsed.tbs_certificate.validity.not_after.to_datetime();
-                let not_after =
-                    SystemTime::UNIX_EPOCH + Duration::from_secs(dt.unix_timestamp().max(0) as u64);
+                let dt_after = parsed.tbs_certificate.validity.not_after.to_datetime();
+                let not_after = SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(dt_after.unix_timestamp().max(0) as u64);
+                let dt_before = parsed.tbs_certificate.validity.not_before.to_datetime();
+                let not_before = SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(dt_before.unix_timestamp().max(0) as u64);
                 let rc = RootCertificate {
                     der: cer,
                     key_pkcs8: key,
+                    not_before,
                     not_after,
                 };
                 if rc.valid() {
@@ -169,6 +177,7 @@ impl CertificateManager {
         let rc = RootCertificate {
             der: cert.der().to_vec(),
             key_pkcs8: key.serialize_der(),
+            not_before: SystemTime::now() - Duration::from_secs(86400),
             not_after: not_after_sys,
         };
         std::fs::write(cer_path(), &rc.der).map_err(|e| e.to_string())?;
@@ -230,8 +239,10 @@ impl CertificateManager {
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, sni);
         params.distinguished_name = dn;
-        let now = OffsetDateTime::now_utc();
-        params.not_before = now - time::Duration::days(1);
+        // `CreateEndCertificate`: a null `notBefore` becomes the **issuer's**
+        // NotBefore (the leaf is valid from the CA's own start), and null
+        // `notAfter` becomes its NotAfter - so both ends copy the CA.
+        params.not_before = OffsetDateTime::from(rc.not_before);
         // Original: one year clamped to the CA, whose own validity is 300 days.
         // Browsers otherwise reject a cached leaf after 30 days until restart.
         let leaf_not_after_sys = std::cmp::min(

@@ -2196,6 +2196,7 @@ mod tests {
         let root = Arc::new(RootCertificate {
             der: cert.der().to_vec(),
             key_pkcs8: key.serialize_der(),
+            not_before: std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
             not_after: std::time::SystemTime::now() + std::time::Duration::from_secs(86_400),
         });
         let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel();
