@@ -279,14 +279,29 @@ async fn handle_h2_conn(
         .await
         .map_err(|e| format!("h2 server handshake failed: {e}"))?;
     rt.send_log(format!("[MITM] HTTP/2 connection on port {port}"));
-    while let Some(result) = conn.accept().await {
-        let (request, respond) = result.map_err(|e| e.to_string())?;
-        let rt = rt.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_h2_request(request, respond, port, rt).await {
-                log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
+    // A request that violates the connection protocol (a header value that is
+    // not valid UTF-8) makes Kestrel send GOAWAY(PROTOCOL_ERROR) and close the
+    // whole connection, not just the stream.
+    let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    loop {
+        tokio::select! {
+            _ = fatal_rx.recv() => {
+                conn.abrupt_shutdown(h2::Reason::PROTOCOL_ERROR);
+                while conn.accept().await.is_some() {}
+                return Ok(());
             }
-        });
+            accepted = conn.accept() => {
+                let Some(result) = accepted else { break };
+                let (request, respond) = result.map_err(|e| e.to_string())?;
+                let rt = rt.clone();
+                let fatal = fatal_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_h2_request(request, respond, port, rt, fatal).await {
+                        log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
+                    }
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -378,6 +393,7 @@ async fn handle_h2_request(
     mut respond: h2::server::SendResponse<bytes::Bytes>,
     port: u16,
     rt: MitmRuntime,
+    fatal: tokio::sync::mpsc::UnboundedSender<()>,
 ) -> Result<(), String> {
     let (parts, body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
@@ -394,10 +410,13 @@ async fn handle_h2_request(
         if name.as_str().eq_ignore_ascii_case("host") {
             has_host = true;
         }
-        headers.push((
-            name.as_str().to_string(),
-            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-        ));
+        // Kestrel decodes HTTP/2 header values as UTF-8; bytes that are not
+        // valid UTF-8 abort the whole connection with GOAWAY(PROTOCOL_ERROR).
+        let Ok(value) = std::str::from_utf8(value.as_bytes()) else {
+            let _ = fatal.send(());
+            return Err(format!("header {} is not valid UTF-8", name.as_str()));
+        };
+        headers.push((name.as_str().to_string(), value.to_string()));
     }
     if !has_host {
         if let Some(authority) = &authority {
@@ -493,6 +512,12 @@ async fn handle_h2_request(
             return send_h2_error(respond, 502).await;
         }
     };
+    if http1::response_head_has_non_ascii(&head) {
+        // Kestrel's h2 writer rejects the origin's header too and answers with
+        // its own empty 500 on the stream.
+        task.abort();
+        return send_h2_error(respond, 500).await;
+    }
     let interesting: Vec<String> = head
         .headers
         .iter()
@@ -577,6 +602,7 @@ async fn send_h2_error(
 ) -> Result<(), String> {
     let response = http::Response::builder()
         .status(status)
+        .header("date", http1::http_date_now())
         .header("content-length", "0")
         .body(())
         .map_err(|e| e.to_string())?;
@@ -3004,6 +3030,109 @@ mod tests {
         );
         assert!(!text.contains("X-Out"), "{text}");
         upstream.await.unwrap();
+    }
+
+    /// Async helper: connect an h2 client through the MITM listener.
+    async fn test_h2_client(
+        root: &crate::cert::RootCertificate,
+        addr: std::net::SocketAddr,
+    ) -> (
+        h2::client::SendRequest<bytes::Bytes>,
+        tokio::task::JoinHandle<Result<(), h2::Error>>,
+    ) {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (send, conn) = h2::client::handshake(tls).await.unwrap();
+        let driver = tokio::spawn(async move { conn.await });
+        (send, driver)
+    }
+
+    /// Kestrel's h2 writer refuses a non-ASCII response header as well: the
+    /// stream carries its own empty 500 instead of the origin's response.
+    #[tokio::test]
+    async fn an_h2_client_gets_kestrels_500_for_a_non_ascii_origin_header() {
+        let server_cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await;
+            tls.write_all(
+                "HTTP/1.1 200 OK\r\nX-Out: café\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        let root = crate::cert::test_root();
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/hello")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 500);
+        assert_eq!(response.headers().get("content-length").unwrap(), "0");
+        assert!(response.headers().get("date").is_some());
+        assert!(response.headers().get("x-out").is_none());
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert!(data.is_empty());
+        upstream.await.unwrap();
+    }
+
+    /// A header value that is not valid UTF-8 is a protocol error in Kestrel's
+    /// h2 parser: GOAWAY(PROTOCOL_ERROR) and the whole connection closes.
+    #[tokio::test]
+    async fn an_h2_header_that_is_not_utf8_closes_the_connection() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let (mut send, driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/hello")
+            .header("x-test", http::HeaderValue::from_bytes(b"caf\xe9").unwrap())
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        assert!(
+            response.await.is_err(),
+            "the stream must fail with the connection"
+        );
+        let driver = driver.await.unwrap();
+        assert!(driver.is_err(), "the connection must end with the GOAWAY");
     }
 
     /// `Expect: 100-continue` is answered before the body is waited for, and the
