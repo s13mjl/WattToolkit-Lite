@@ -1230,6 +1230,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         &format!(
                             "System.Net.Http.HttpRequestException: {failure:?} on the reused connection"
                         ),
+                        crate::fwd::allow_private_network(req),
                     )
                     .await;
                     return false;
@@ -1413,6 +1414,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 write_half,
                 http1::ForwarderError::RequestFailure,
                 "System.AggregateException: Could not find any IP that can be successfully connected.",
+                crate::fwd::allow_private_network(req),
             )
             .await;
             // The same line the original writes, with the exception it carried
@@ -1944,8 +1946,11 @@ async fn write_forwarder_error<W: tokio::io::AsyncWrite + Unpin>(
     w: &mut W,
     error: http1::ForwarderError,
     message: &str,
+    pna: bool,
 ) {
-    let _ = w.write_all(&http1::forwarder_error(error, message)).await;
+    let _ = w
+        .write_all(&http1::forwarder_error(error, message, pna))
+        .await;
 }
 
 /// The upstream SNI candidates for one request, in the order they are offered.
@@ -2708,6 +2713,7 @@ mod tests {
         let expected = http1::forwarder_error(
             http1::ForwarderError::RequestFailure,
             "System.AggregateException: Could not find any IP that can be successfully connected.",
+            false,
         );
         assert_eq!(answer, expected, "{}", String::from_utf8_lossy(&answer));
     }

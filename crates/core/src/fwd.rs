@@ -3457,6 +3457,7 @@ async fn handle_http_body(
                 tcp,
                 http1::ForwarderError::RequestFailure,
                 "System.AggregateException: Could not find any IP that can be successfully connected.",
+                allow_private_network(&req2),
             )
             .await;
             return Ok(());
@@ -3476,6 +3477,7 @@ async fn handle_http_body(
                     tcp,
                     http1::ForwarderError::RequestFailure,
                     "System.Net.Http.HttpRequestException: The requested URI host is not a valid DNS name.",
+                    allow_private_network(&req2),
                 )
                 .await;
                 return Ok(());
@@ -3509,6 +3511,7 @@ async fn handle_http_body(
                     tcp,
                     http1::ForwarderError::RequestFailure,
                     "System.Security.Authentication.AuthenticationException: The SSL connection could not be established, see inner exception.",
+                    allow_private_network(&req2),
                 )
                 .await;
                 Ok(())
@@ -3533,8 +3536,15 @@ async fn handle_http_body(
 
 /// Answer a request the way a failed forward is answered upstream: the 502 YARP
 /// has already started, plus `HandleErrorAsync`'s `{error}:{message}` body.
-async fn send_forwarder_error(tcp: &mut TcpStream, error: http1::ForwarderError, message: &str) {
-    let _ = tcp.write_all(&http1::forwarder_error(error, message)).await;
+async fn send_forwarder_error(
+    tcp: &mut TcpStream,
+    error: http1::ForwarderError,
+    message: &str,
+    pna: bool,
+) {
+    let _ = tcp
+        .write_all(&http1::forwarder_error(error, message, pna))
+        .await;
 }
 
 /// Write the forwarded request and stream the answer back.
@@ -3616,6 +3626,7 @@ where
                     tcp,
                     http1::ForwarderError::RequestFailure,
                     "System.Net.Http.HttpRequestException: Response ended prematurely",
+                    allow_private_network(req2),
                 )
                 .await;
                 return Ok(());

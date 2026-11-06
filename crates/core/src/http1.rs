@@ -960,8 +960,14 @@ impl std::fmt::Display for ForwarderError {
 /// no `Content-Length`, and the connection then closes, so the client reads to the
 /// end. `message` is the exception text the original would have carried; this
 /// program supplies its own, so only the shape and the name match.
-pub fn forwarder_error(error: ForwarderError, message: &str) -> Vec<u8> {
-    format!("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n{error}:{message}").into_bytes()
+pub fn forwarder_error(error: ForwarderError, message: &str, pna: bool) -> Vec<u8> {
+    let pna = if pna {
+        "Access-Control-Allow-Private-Network: true\r\n"
+    } else {
+        ""
+    };
+    format!("HTTP/1.1 502 Bad Gateway\r\n{pna}Connection: close\r\n\r\n{error}:{message}")
+        .into_bytes()
 }
 
 /// How long an upstream may take to produce the first response bytes after the
@@ -1133,11 +1139,30 @@ mod tests {
         let answer = forwarder_error(
             ForwarderError::RequestFailure,
             "System.AggregateException: Could not find any IP that can be successfully connected.",
+            false,
         );
         let text = String::from_utf8(answer).unwrap();
         assert_eq!(
             text,
             "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nRequestFailure:System.AggregateException: Could not find any IP that can be successfully connected."
+        );
+    }
+
+    /// `HttpLocalRequestMiddleware` sets the PNA header before YARP runs, so the
+    /// 502 it writes for a failed forward carries it too.
+    #[test]
+    fn a_failed_forward_carries_the_private_network_header_when_asked() {
+        let text = String::from_utf8(forwarder_error(
+            ForwarderError::RequestFailure,
+            "boom",
+            true,
+        ))
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Private-Network: true\r\n"
+            ),
+            "{text}"
         );
     }
 
