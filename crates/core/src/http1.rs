@@ -827,6 +827,7 @@ pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
     let bodyless = request_method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&head.status)
         || head.status == 204
+        || head.status == 205
         || head.status == 304;
     let chunked = head.headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
@@ -877,10 +878,13 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         inner: writer,
         moved: 0,
     };
-    let bodyless = request_method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&head.status)
+    // YARP's `IsBodylessStatusCode` (1xx, 204, 205, 304); `HEAD` adds no body
+    // by method. A 205 is terminated by its headers, never by a close.
+    let status_bodyless = (100..200).contains(&head.status)
         || head.status == 204
+        || head.status == 205
         || head.status == 304;
+    let bodyless = request_method.eq_ignore_ascii_case("HEAD") || status_bodyless;
     let content_length: Option<usize> = head
         .headers
         .iter()
@@ -910,6 +914,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         // Chunked framing wins; forwarding a stale Content-Length next to it
         // would contradict the body we relay verbatim.
         if kl == "content-length" && chunked {
+            continue;
+        }
+        // `HttpTransformer`: a bodyless status carries no `Content-Length: 0`.
+        if kl == "content-length" && status_bodyless && v.trim() == "0" {
             continue;
         }
         // YARP's excluded set; chunked framing is re-added by the branch above.
@@ -1669,7 +1677,7 @@ mod tests {
     /// carry a body; reading one would block on a live upstream forever.
     #[tokio::test]
     async fn bodyless_responses_are_not_read_past_the_head() {
-        for (method, status) in [("HEAD", 200u16), ("GET", 204), ("GET", 304)] {
+        for (method, status) in [("HEAD", 200u16), ("GET", 204), ("GET", 205), ("GET", 304)] {
             let mut reader: &[u8] = b"";
             let mut writer: Vec<u8> = Vec::new();
             let head = response_head(status, &[("Content-Length", "1234")]);
@@ -1722,6 +1730,23 @@ mod tests {
         assert!(wire.starts_with("GET /x HTTP/1.0\r\n"), "{wire}");
         let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
+    }
+
+    /// YARP treats 205 as bodyless and drops a `Content-Length: 0` from bodyless
+    /// statuses before Kestrel writes the response.
+    #[tokio::test]
+    async fn a_205_response_is_bodyless_and_drops_a_zero_length() {
+        let mut reader: &[u8] = b"ignored";
+        let mut writer = Vec::new();
+        let head = response_head(205, &[("Content-Length", "0")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 205 "), "{text}");
+        assert!(!text.to_lowercase().contains("content-length"), "{text}");
+        assert!(!text.contains("ignored"), "{text}");
     }
 
     /// HTTP/2 may split cookies over several `cookie` headers; the h1 upstream

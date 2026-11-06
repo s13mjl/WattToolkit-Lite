@@ -563,10 +563,11 @@ async fn send_h2_response_head(
     head: &http1::ResponseHead,
     method: &str,
 ) -> Result<Option<h2::SendStream<bytes::Bytes>>, String> {
-    let bodyless = method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&head.status)
+    let status_bodyless = (100..200).contains(&head.status)
         || head.status == 204
+        || head.status == 205
         || head.status == 304;
+    let bodyless = method.eq_ignore_ascii_case("HEAD") || status_bodyless;
     let mut builder = http::Response::builder().status(head.status);
     let mut content_length: Option<String> = None;
     for (name, value) in &head.headers {
@@ -582,7 +583,11 @@ async fn send_h2_response_head(
     }
     if bodyless {
         if let Some(cl) = content_length {
-            builder = builder.header("content-length", cl);
+            // `HttpTransformer`: drop `Content-Length: 0` from bodyless statuses;
+            // a HEAD response keeps the length it advertises.
+            if method.eq_ignore_ascii_case("HEAD") || !(status_bodyless && cl.trim() == "0") {
+                builder = builder.header("content-length", cl);
+            }
         }
     }
     let response = builder.body(()).map_err(|e| e.to_string())?;
