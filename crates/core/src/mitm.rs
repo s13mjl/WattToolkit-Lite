@@ -1280,17 +1280,30 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // `ForwarderError.Request`; local answers above still win, as they do in the
     // original's middleware.
     if http1::request_has_non_ascii_header(req) {
-        return write_forwarder_error(
+        // YARP fails before reading the body; Kestrel drains it so the 502 can
+        // keep the connection.
+        let keep = write_forwarder_error(
             write_half,
             http1::ForwarderError::Request,
             "Request headers must contain only ASCII characters.",
             crate::fwd::allow_private_network(req),
             http10,
             client_close,
-            bodyless,
+            true,
             req.method.eq_ignore_ascii_case("HEAD"),
         )
         .await;
+        if keep {
+            if let BodySource::Streamed(framing) = &body {
+                if http1::drain_request_body(write_half, Some(*framing))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        return keep;
     }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
     // The original `ConnectCallback` hand-builds the TLS stream and never sets
@@ -1430,18 +1443,31 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 // bytes are gone once anything was written.
                 if !retry_response || !replayable {
                     // A dead reused connection before the response head is the
-                    // same HttpClient failure as any other transport error.
-                    return write_forwarder_error(
+                    // same HttpClient failure as any other transport error; the
+                    // unread streamed body is drained so the 502 can keep the
+                    // connection.
+                    let keep = write_forwarder_error(
                         write_half,
                         http1::ForwarderError::Request,
                         "An error occurred while sending the request.",
                         crate::fwd::allow_private_network(req),
                         http10,
                         client_close,
-                        bodyless,
+                        true,
                         req.method.eq_ignore_ascii_case("HEAD"),
                     )
                     .await;
+                    if keep {
+                        if let BodySource::Streamed(framing) = &body {
+                            if http1::drain_request_body(write_half, Some(*framing))
+                                .await
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    return keep;
                 }
             }
         }
@@ -3313,6 +3339,34 @@ mod tests {
         assert!(
             response.await.is_err(),
             "the stream must be reset with the protocol error"
+        );
+    }
+
+    /// A body-bearing request that fails before the body is forwarded is
+    /// drained, so the decrypted connection serves the next request.
+    #[tokio::test]
+    async fn a_body_bearing_mitm_502_drains_and_keeps_the_connection() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let connector = test_client(&root);
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            "POST / HTTP/1.1\r\nHost: upstream.test\r\nX-Test: café\r\nContent-Length: 5\r\n\r\nhello"
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: upstream.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert_eq!(
+            text.matches("HTTP/1.1 502 Bad Gateway").count(),
+            2,
+            "both requests must be answered: {text}"
         );
     }
 
