@@ -2402,38 +2402,35 @@ mod tests {
         );
     }
 
-    /// End to end through the decrypting leg: a TLS client that trusts the test
-    /// CA, the MITM listener, the manifest lookup, the agent-tunnelled dial and an
-    /// upstream that answers. The POST's body is pumped, not assembled - the leg
-    /// this program changed last.
-    #[tokio::test]
-    async fn a_decrypted_request_and_its_streamed_body_reach_the_upstream() {
-        use tokio::io::AsyncWriteExt;
+    // ---- the decrypted leg's end-to-end harness -----------------------------
+    use tokio::io::AsyncWriteExt;
 
+    /// An upstream the decrypted leg can dial: TLS with its own certificate (the
+    /// agent path makes the leg accept it, as the original's agent does). It reads
+    /// one request head and `body_len` bytes, then answers 200 with `ok`.
+    async fn test_tls_upstream(
+        body_len: usize,
+    ) -> (SocketAddr, tokio::task::JoinHandle<(String, Vec<u8>)>) {
         ensure_crypto_provider();
-        let root = crate::cert::test_root();
-
-        // The upstream: TLS with its own certificate. The agent path is what makes
-        // the upstream leg accept it, exactly as the original's agent does.
-        let up_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let up_cert = rcgen::CertificateParams::new(vec!["upstream.test".to_string()])
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["upstream.test".to_string()])
             .unwrap()
-            .self_signed(&up_key)
+            .self_signed(&key)
             .unwrap();
-        let up_cfg = Arc::new(
+        let cfg = Arc::new(
             rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(
-                    vec![up_cert.der().clone()],
-                    rustls::pki_types::PrivateKeyDer::Pkcs8(up_key.serialize_der().into()),
+                    vec![cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
                 )
                 .unwrap(),
         );
-        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = up_listener.local_addr().unwrap();
-        let seen = tokio::spawn(async move {
-            let (sock, _) = up_listener.accept().await.unwrap();
-            let mut tls = tokio_rustls::TlsAcceptor::from(up_cfg)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(cfg)
                 .accept(sock)
                 .await
                 .unwrap();
@@ -2445,19 +2442,25 @@ mod tests {
                     break;
                 }
             }
-            let mut body = [0u8; 5];
-            tls.read_exact(&mut body).await.unwrap();
+            let mut body = vec![0u8; body_len];
+            if body_len > 0 {
+                tls.read_exact(&mut body).await.unwrap();
+            }
             tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await
                 .unwrap();
             (String::from_utf8_lossy(&head).to_string(), body)
         });
+        (addr, task)
+    }
 
-        // The agent: answers the CONNECT and relays (the real one resolves too).
-        let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let agent_addr = agent_listener.local_addr().unwrap();
+    /// A loopback second-level agent: answers the CONNECT and relays to `target`,
+    /// or closes straight away when there is nothing to relay to.
+    async fn test_agent(target: Option<SocketAddr>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = agent_listener.accept().await {
+            while let Ok((mut sock, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut byte = [0u8; 1];
@@ -2467,25 +2470,35 @@ mod tests {
                             break;
                         }
                     }
-                    let Ok(mut target) = tokio::net::TcpStream::connect(up_addr).await else {
+                    let Some(target) = target else {
+                        return;
+                    };
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
                         return;
                     };
                     let _ = sock
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await;
-                    let _ = tokio::io::copy_bidirectional(&mut sock, &mut target).await;
+                    let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
                 });
             }
         });
+        addr
+    }
 
-        let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel();
+    /// A decrypted-leg runtime with the agent on, backed by the in-memory CA.
+    fn test_mitm_runtime(
+        agent: SocketAddr,
+        root: &Arc<RootCertificate>,
+    ) -> (MitmRuntime, tokio::sync::mpsc::UnboundedReceiver<String>) {
         let settings = ProxySettings {
             two_level_agent_enable: true,
             two_level_agent_type: crate::model::ExternalProxyType::Http,
-            two_level_agent_ip: agent_addr.ip().to_string(),
-            two_level_agent_port: agent_addr.port(),
+            two_level_agent_ip: agent.ip().to_string(),
+            two_level_agent_port: agent.port(),
             ..Default::default()
         };
+        let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt = MitmRuntime {
             cm: Arc::new(crate::cert::CertificateManager::with_root(root.clone())),
             cache: Arc::new(crate::cert::LeafCache::default()),
@@ -2496,37 +2509,40 @@ mod tests {
             domains: Arc::new(RwLock::new(Vec::new())),
             manifest: Arc::new(RwLock::new(Vec::new())),
         };
+        (rt, log_rx)
+    }
 
-        // The client trusts the test CA, so the leaf this program mints for the
-        // name it asks for is accepted - the browser's view of the original.
+    /// A client that trusts the test CA, so a leaf this program mints for the name
+    /// it asks for is accepted - the browser's view of the original.
+    fn test_client(root: &Arc<RootCertificate>) -> tokio_rustls::TlsConnector {
+        ensure_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
             .unwrap();
-        let client_cfg = rustls::ClientConfig::builder()
+        let cfg = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    }
 
+    /// A MITM listener on loopback that handles one connection through the real
+    /// acceptor and request loop.
+    async fn test_mitm_listener(rt: MitmRuntime, port: u16) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let _ = handle_tunnel(sock, up_addr.port(), rt).await;
+            let _ = handle_tunnel(sock, port, rt).await;
         });
-        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut tls = connector
-            .connect(
-                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
-                tcp,
-            )
-            .await
-            .unwrap();
-        tls.write_all(
-            b"POST /upload HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 5\r\n\r\nhello",
-        )
-        .await
-        .unwrap();
+        addr
+    }
+
+    /// Read until the connection closes or `needle` ends the answer.
+    async fn read_until(
+        tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
+        needle: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut answer = Vec::new();
         let mut buf = [0u8; 4096];
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2536,27 +2552,120 @@ mod tests {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(n)) => {
                     answer.extend_from_slice(&buf[..n]);
-                    if answer.ends_with(b"\r\n\r\nok") {
+                    if needle.is_some_and(|needle| answer.ends_with(needle)) {
                         break;
                     }
                 }
             }
         }
-        if !String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n") {
-            let mut logs = String::new();
-            while let Ok(msg) = log_rx.try_recv() {
-                logs.push_str(&msg);
-                logs.push('\n');
-            }
-            panic!(
-                "unexpected answer {:?}\nlogs:\n{logs}",
-                String::from_utf8_lossy(&answer)
-            );
-        }
+        answer
+    }
+
+    async fn connect_test_client(
+        connector: &tokio_rustls::TlsConnector,
+        addr: SocketAddr,
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// End to end through the decrypting leg: a TLS client that trusts the test
+    /// CA, the MITM listener, the manifest lookup, the agent-tunnelled dial and an
+    /// upstream that answers. The POST's body is pumped, not assembled.
+    #[tokio::test]
+    async fn a_decrypted_request_and_its_streamed_body_reach_the_upstream() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream(5).await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+        let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
         let (head, body) = seen.await.unwrap();
         assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
         assert!(head.contains("Content-Length: 5\r\n"), "{head}");
         assert_eq!(&body, b"hello");
-        server.await.unwrap();
+    }
+
+    /// A dial that never completes a handshake is answered with the original's
+    /// 502 shape - `HandleErrorAsync`'s `RequestFailure:{exception}` body - instead
+    /// of a hung or silently closed connection.
+    #[tokio::test]
+    async fn a_failed_decrypted_dial_answers_the_originals_502() {
+        let root = crate::cert::test_root();
+        // An agent that accepts the CONNECT and then closes: the TLS handshake to
+        // the upstream can never complete.
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: upstream.test\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let expected = http1::forwarder_error(
+            http1::ForwarderError::RequestFailure,
+            "System.AggregateException: Could not find any IP that can be successfully connected.",
+        );
+        assert_eq!(answer, expected, "{}", String::from_utf8_lossy(&answer));
+    }
+
+    /// `Expect: 100-continue` is answered before the body is waited for, and the
+    /// body that follows still reaches the upstream - the interim reply belongs to
+    /// the head reader, the body to the pump.
+    #[tokio::test]
+    async fn expect_continue_is_answered_before_the_decrypted_body() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream(5).await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let interim = read_until(&mut tls, Some(b"\r\n\r\n")).await;
+        assert_eq!(
+            interim,
+            b"HTTP/1.1 100 Continue\r\n\r\n",
+            "{}",
+            String::from_utf8_lossy(&interim)
+        );
+        tls.write_all(b"hello").await.unwrap();
+        let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        let (head, body) = seen.await.unwrap();
+        // The interim was answered here, so the expectation itself is not
+        // forwarded - the request body is pumped by this program either way.
+        assert!(!head.to_lowercase().contains("expect"), "{head}");
+        assert_eq!(&body, b"hello");
     }
 }
