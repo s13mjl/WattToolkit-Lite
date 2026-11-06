@@ -117,11 +117,11 @@ pub async fn run_steered_tunnel_on(listener: TcpListener, rt: FwdRuntime) -> Res
 /// retry the PAC fetch forever.
 async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
     loop {
-        let (req, framing) = match http1::read_request_head(&mut tcp).await {
+        let (req, framing, http10) = match http1::read_request_head(&mut tcp).await {
             Some(parts) => parts,
             None => return Ok(()),
         };
-        let client_close = http1::wants_close(&req);
+        let client_close = http1::client_wants_close(&req, http10);
         let method = req.method.clone();
         let target = req.path.clone();
 
@@ -2189,7 +2189,7 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
         let task = tokio::spawn(async move {
-            let (req, framing) = http1::read_request_head(&mut server).await.unwrap();
+            let (req, framing, _) = http1::read_request_head(&mut server).await.unwrap();
             assert_eq!(framing, http1::BodyFraming::Length(5));
             handle_http_body(&mut server, req, Some(framing), &rt)
                 .await

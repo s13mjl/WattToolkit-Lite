@@ -201,7 +201,7 @@ async fn handle_conn(
         // One stream for both directions: `read_request_head` may have to answer
         // `Expect: 100-continue` while reading the head, and the body stays on
         // this stream until it is forwarded.
-        let (req, framing) = match http1::read_request_head(&mut tls).await {
+        let (req, framing, http10) = match http1::read_request_head(&mut tls).await {
             Some(parts) => parts,
             None => break,
         };
@@ -238,7 +238,10 @@ async fn handle_conn(
             BodySource::Streamed(framing),
         )
         .await;
-        if !keep_alive {
+        // The response must be delimited (or upgraded away) and the client must
+        // want another request; HTTP/1.0 defaults to close unless it asked for
+        // keep-alive, HTTP/1.1 the other way round.
+        if !keep_alive || crate::http1::client_wants_close(&req, http10) {
             break;
         }
     }

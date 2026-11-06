@@ -59,16 +59,23 @@ impl HttpRequest {
 }
 
 /// Whether the client asked for the connection to end after this response.
-/// Kestrel's keep-alive only looks at `Connection`; the non-standard
-/// `Proxy-Connection` used by old proxies is not consulted.
-pub(crate) fn wants_close(req: &HttpRequest) -> bool {
-    req.headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("Connection"))
-        .any(|(_, v)| {
-            v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("close"))
-        })
+/// HTTP/1.1 defaults to keep-alive and ends on `Connection: close`; an HTTP/1.0
+/// connection ends by default unless `Connection: keep-alive` was sent
+/// (Kestrel's own rule). The non-standard `Proxy-Connection` used by old proxies
+/// is not consulted.
+pub(crate) fn client_wants_close(req: &HttpRequest, http10: bool) -> bool {
+    let tokens = || {
+        req.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Connection"))
+            .flat_map(|(_, v)| v.split(','))
+            .map(|token| token.trim().to_ascii_lowercase())
+    };
+    if http10 {
+        !tokens().any(|token| token == "keep-alive")
+    } else {
+        tokens().any(|token| token == "close")
+    }
 }
 
 /// RFC 7230 `tchar`, the only bytes Kestrel accepts in a method or header name.
@@ -123,7 +130,7 @@ pub enum BodyFraming {
 /// which left the client with a connection error instead of the status.
 pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
-) -> Option<(HttpRequest, BodyFraming)> {
+) -> Option<(HttpRequest, BodyFraming, bool)> {
     // `MaxRequestLineSize`: the request line, CRLF included, must fit here.
     const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
     // `MaxRequestHeadersTotalSize`: the header section after the request line.
@@ -232,6 +239,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         let _ = stream.flush().await;
         return None;
     }
+    let http10 = version == "HTTP/1.0";
     let (method, path) = (method.to_string(), path.to_string());
     let mut hosts = 0usize;
     let mut headers = Vec::new();
@@ -301,6 +309,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             body: Vec::new(),
         },
         framing,
+        http10,
     ))
 }
 
@@ -347,7 +356,7 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
 pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<HttpRequest> {
-    let (mut req, framing) = read_request_head(stream).await?;
+    let (mut req, framing, _) = read_request_head(stream).await?;
     match framing {
         BodyFraming::None => {}
         BodyFraming::Length(n) => {
@@ -1504,6 +1513,32 @@ mod tests {
         }
     }
 
+    /// Kestrel's connection-close rule depends on the request version:
+    /// HTTP/1.1 keeps by default and closes on `Connection: close`, while
+    /// HTTP/1.0 closes by default and keeps only on `Connection: keep-alive`.
+    #[test]
+    fn the_close_rule_depends_on_the_request_version() {
+        let req = |connection: Option<&str>| {
+            let mut headers = vec![("Host".to_string(), "example.com".to_string())];
+            if let Some(value) = connection {
+                headers.push(("Connection".to_string(), value.to_string()));
+            }
+            HttpRequest {
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                headers,
+                body: Vec::new(),
+            }
+        };
+        assert!(!client_wants_close(&req(None), false));
+        assert!(client_wants_close(&req(Some("close")), false));
+        assert!(!client_wants_close(&req(Some("keep-alive")), false));
+        assert!(client_wants_close(&req(None), true));
+        assert!(client_wants_close(&req(Some("close")), true));
+        assert!(!client_wants_close(&req(Some("Keep-Alive")), true));
+        assert!(!client_wants_close(&req(Some("keep-alive, foo")), true));
+    }
+
     /// HTTP/2 may split cookies over several `cookie` headers; the h1 upstream
     /// must receive a single merged `Cookie` header, otherwise the server sees
     /// only one part of the jar and can treat the client as logged out.
@@ -1592,7 +1627,7 @@ mod tests {
             .write_all(b"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloNEXT")
             .await
             .unwrap();
-        let (req, framing) = read_request_head(&mut server).await.unwrap();
+        let (req, framing, _) = read_request_head(&mut server).await.unwrap();
         assert_eq!(framing, BodyFraming::Length(5));
         assert!(
             req.body.is_empty(),
@@ -1620,7 +1655,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (_, framing) = read_request_head(&mut server).await.unwrap();
+        let (_, framing, _) = read_request_head(&mut server).await.unwrap();
         assert_eq!(framing, BodyFraming::Chunked);
         let mut sink: Vec<u8> = Vec::new();
         pump_request_body(&mut server, &mut sink, framing)
