@@ -1378,6 +1378,59 @@ pub async fn stream_response_body_decoded_with_trailers<
     Ok((keep, moved, trailers))
 }
 
+/// Kestrel's generated response-header bit order (`HttpResponseHeaders`),
+/// starting after Connection/Content-Type/Date/Server. Content-Length and
+/// Connection are written before it; unknown headers follow in insertion order.
+const KNOWN_RESPONSE_ORDER: [&str; 34] = [
+    "accept-ranges",
+    "access-control-allow-credentials",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-allow-origin",
+    "access-control-expose-headers",
+    "access-control-max-age",
+    "age",
+    "allow",
+    "alt-svc",
+    "cache-control",
+    "content-encoding",
+    "content-language",
+    "content-location",
+    "content-md5",
+    "content-range",
+    "etag",
+    "expires",
+    "grpc-encoding",
+    "keep-alive",
+    "last-modified",
+    "location",
+    "pragma",
+    "proxy-authenticate",
+    "proxy-connection",
+    "retry-after",
+    "set-cookie",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "vary",
+    "via",
+    "warning",
+    "www-authenticate",
+];
+
+/// Append every value of one header, one line per value (Kestrel writes
+/// repeated response headers as separate lines). Returns whether any existed.
+fn append_header_values(out: &mut Vec<u8>, head: &ResponseHead, lower: &str, name: &str) -> bool {
+    let mut found = false;
+    for (k, v) in &head.headers {
+        if k.eq_ignore_ascii_case(lower) {
+            out.extend_from_slice(format!("{name}: {v}\r\n").as_bytes());
+            found = true;
+        }
+    }
+    found
+}
+
 async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     mut reader: &mut R,
     writer: &mut W,
@@ -1426,61 +1479,77 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         None => framed,
     };
 
-    // Write the response head to the client.
+    // Write the response head to the client in Kestrel's order: the framing
+    // headers, Content-Type, Date and Server take fixed slots, the known
+    // response headers follow in Kestrel's generated bit order, and unknown
+    // headers keep their insertion order.
     let mut out = Vec::new();
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
-    for (k, v) in &head.headers {
-        let kl = k.to_lowercase();
-        // A bodyless response never carries chunk framing, even if the origin
-        // advertised it; Kestrel/YARP strip that header and write no body. An
-        // HTTP/1.0 client cannot receive chunked coding at all.
-        if kl == "transfer-encoding" && (!chunked || bodyless || chunked_for_10) {
-            continue;
-        }
-        // Chunked framing wins; forwarding a stale Content-Length next to it
-        // would contradict the body we relay verbatim.
-        if kl == "content-length" && chunked {
-            continue;
-        }
-        // YARP's `IsBodylessStatusCode` covers 1xx/204/205 only, and only a
-        // *zero* Content-Length is removed; a 304 keeps its resource length
-        // (zero included).
-        if kl == "content-length" && drops_zero_content_length(head.status) && v.trim() == "0" {
-            continue;
-        }
-        // YARP's excluded set; chunked framing is re-added by the branch above.
-        if is_excluded_header(&kl) && kl != "transfer-encoding" {
-            continue;
-        }
-        let name = canonical_header_name(k).unwrap_or(k.as_str());
-        out.extend_from_slice(format!("{name}: {v}\r\n").as_bytes());
-    }
-    // Kestrel requires `Content-Length: 0` on 205; a zero value was stripped by
-    // the loop above, so it is re-added here (a non-zero length is kept).
-    let zero_or_no_length = head
+    let first_content_length = head
         .headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
-        .is_none_or(|(_, value)| value.trim() == "0");
-    if head.status == 205 && zero_or_no_length {
-        out.extend_from_slice(b"Content-Length: 0\r\n");
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .map(|(_, v)| v.as_str());
+    let zero_or_no_length = first_content_length.is_none_or(|v| v.trim() == "0");
+    let mut keep_content_length: Option<&str> = None;
+    if !chunked {
+        if let Some(value) = first_content_length {
+            if !(drops_zero_content_length(head.status) && value.trim() == "0") {
+                keep_content_length = Some(value);
+            }
+        }
     }
-    // Kestrel adds the response date automatically; a relayed response that
-    // already carries one keeps the origin's value.
-    if !head
-        .headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("Date"))
-    {
+    // Kestrel requires `Content-Length: 0` on 205; a zero value was removed
+    // above (or by the origin not sending one), so it is re-added here.
+    if head.status == 205 && keep_content_length.is_none() && zero_or_no_length {
+        keep_content_length = Some("0");
+    }
+    if let Some(value) = keep_content_length {
+        out.extend_from_slice(format!("Content-Length: {value}\r\n").as_bytes());
+    }
+    let connection = if client.is_some() && http10 && keep_alive {
+        Some("keep-alive")
+    } else if !keep_alive {
+        Some("close")
+    } else {
+        None
+    };
+    if let Some(value) = connection {
+        out.extend_from_slice(format!("Connection: {value}\r\n").as_bytes());
+    }
+    append_header_values(&mut out, head, "content-type", "Content-Type");
+    if !append_header_values(&mut out, head, "date", "Date") {
         out.extend_from_slice(format!("Date: {}\r\n", http_date_now()).as_bytes());
     }
-    if chunk_unframed {
-        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    append_header_values(&mut out, head, "server", "Server");
+    for lower in KNOWN_RESPONSE_ORDER {
+        if lower == "transfer-encoding" {
+            if chunk_unframed {
+                out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+            } else if chunked && !bodyless && !chunked_for_10 {
+                append_header_values(&mut out, head, lower, "Transfer-Encoding");
+            }
+            continue;
+        }
+        if is_excluded_header(lower) {
+            continue;
+        }
+        let name = canonical_header_name(lower).unwrap_or(lower);
+        append_header_values(&mut out, head, lower, name);
     }
-    if client.is_some() && http10 && keep_alive {
-        out.extend_from_slice(b"Connection: keep-alive\r\n");
-    } else if !keep_alive {
-        out.extend_from_slice(b"Connection: close\r\n");
+    for (name, value) in &head.headers {
+        let lower = name.to_lowercase();
+        if is_excluded_header(&lower)
+            || lower == "content-length"
+            || lower == "content-type"
+            || lower == "date"
+            || lower == "server"
+            || KNOWN_RESPONSE_ORDER.contains(&lower.as_str())
+        {
+            continue;
+        }
+        let name = canonical_header_name(name).unwrap_or(name.as_str());
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     out.extend_from_slice(b"\r\n");
     writer.write_all(&out).await.map_err(|_| ())?;
@@ -1565,22 +1634,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedWrite<'_
 /// socket bytes; this is the same message re-measured from what parsing kept, so
 /// a header the parser folded or a transfer-encoding it decoded can differ.
 pub fn request_wire_len(req: &HttpRequest) -> u64 {
-    let mut len = req.method.len() as u64
-        + req.path.len() as u64
-        + " HTTP/1.1
-"
-        .len() as u64;
+    let mut len = req.method.len() as u64 + req.path.len() as u64 + " HTTP/1.1\r\n".len() as u64;
     for (k, v) in &req.headers {
-        len += k.len() as u64
-            + v.len() as u64
-            + ": 
-"
-            .len() as u64;
+        len += k.len() as u64 + v.len() as u64 + ": \r\n".len() as u64;
     }
-    len + "
-"
-    .len() as u64
-        + req.body.len() as u64
+    len + "\r\n".len() as u64 + req.body.len() as u64
 }
 
 /// Relay one chunked request body verbatim, except the trailer section, which
@@ -3550,6 +3608,56 @@ mod tests {
         assert_eq!(canonical_header_name("x-request-id"), Some("X-Request-ID"));
         assert_eq!(canonical_header_name("grpc-status"), Some("grpc-status"));
         assert_eq!(canonical_header_name("x-custom-header"), None);
+    }
+
+    /// Kestrel's response header order: Content-Type/Date/Server slots, the
+    /// known block in bit order (repeated values as separate lines), framing
+    /// headers in their slot, then unknown headers in insertion order.
+    #[tokio::test]
+    async fn response_headers_are_written_in_kestrels_order() {
+        let head = response_head(
+            200,
+            &[
+                ("x-unknown", "u1"),
+                ("transfer-encoding", "chunked"),
+                ("set-cookie", "a=b"),
+                ("cache-control", "no-cache"),
+                ("content-type", "text/plain"),
+                ("set-cookie", "c=d"),
+                ("server", "WattToolkit"),
+            ],
+        );
+        let mut reader: &[u8] = b"5\r\nhello\r\n0\r\n\r\n";
+        let mut writer = Vec::new();
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&writer);
+        let lines: Vec<&str> = text.lines().take_while(|line| !line.is_empty()).collect();
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line.split(':').next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "HTTP/1.1 200 OK",
+                "Content-Type",
+                "Date",
+                "Server",
+                "Cache-Control",
+                "Set-Cookie",
+                "Set-Cookie",
+                "Transfer-Encoding",
+                "x-unknown",
+            ],
+            "{text}"
+        );
+        assert!(
+            text.contains("\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("0\r\n\r\n"), "{text}");
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.
