@@ -392,7 +392,6 @@ pub fn write_request_head(
     // page chunked, so every POST would break). The decoded body is re-framed
     // with a Content-Length instead.
     let mut has_host = false;
-    let mut has_conn = false;
     let mut body_was_framed = false;
     // WebSocket/other protocol upgrades are the one case where the hop-by-hop
     // `Upgrade` header must reach the origin; without it the 101 handshake can
@@ -430,6 +429,7 @@ pub fn write_request_head(
             || kl == "proxy-authorization"
             || kl == "proxy-authenticate"
             || kl == "keep-alive"
+            || kl == "connection"
             || kl == "expect"
             || kl == "te"
             || kl == "trailer"
@@ -451,13 +451,6 @@ pub fn write_request_head(
             out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
             continue;
         }
-        if kl == "connection" {
-            has_conn = true;
-            if upgrade.is_some() {
-                // Re-emitted once below as `Connection: Upgrade`.
-                continue;
-            }
-        }
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
     if !has_host {
@@ -468,10 +461,20 @@ pub fn write_request_head(
         out.extend_from_slice(cookies.join("; ").as_bytes());
         out.extend_from_slice(b"\r\n");
     }
+    // .NET writes `Content-Length: 0` when a method that must carry a body has no
+    // content (`HttpConnection`'s request writer, `HttpMethod.MustHaveRequestBody`),
+    // and YARP always hands the forwarder a content object - a bodyless POST
+    // reaches the origin with an explicit zero length, not with no framing at all.
+    let must_have_body = matches!(
+        req.method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH"
+    );
     match framing {
         None => {
             if body_was_framed {
                 out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
+            } else if must_have_body {
+                out.extend_from_slice(b"Content-Length: 0\r\n");
             }
         }
         Some(BodyFraming::Length(n)) => {
@@ -480,12 +483,14 @@ pub fn write_request_head(
         Some(BodyFraming::Chunked) => {
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
-        Some(BodyFraming::None) => {}
+        Some(BodyFraming::None) => {
+            if must_have_body {
+                out.extend_from_slice(b"Content-Length: 0\r\n");
+            }
+        }
     }
     if upgrade.is_some() {
         out.extend_from_slice(b"Connection: Upgrade\r\n");
-    } else if !has_conn {
-        out.extend_from_slice(b"Connection: keep-alive\r\n");
     }
     out.extend_from_slice(b"\r\n");
     out
@@ -1622,6 +1627,7 @@ mod tests {
                 ("Proxy-Connection".to_string(), "keep-alive".to_string()),
                 ("TE".to_string(), "trailers".to_string()),
                 ("Trailer".to_string(), "X-Checksum".to_string()),
+                ("Connection".to_string(), "keep-alive".to_string()),
             ],
             body: Vec::new(),
         };
@@ -1635,6 +1641,32 @@ mod tests {
         };
         assert!(!has("te"), "{wire}");
         assert!(!has("trailer"), "{wire}");
-        assert!(wire.contains("Connection: keep-alive\r\n"), "{wire}");
+        // .NET writes no Connection header for an HTTP/1.1 request it keeps
+        // alive, and YARP's transformer stripped the client's one already.
+        assert!(!has("connection"), "{wire}");
+    }
+
+    /// A method that must carry a body but has none is forwarded with an explicit
+    /// zero length, exactly as `HttpConnection` writes it; a bodyless GET gets no
+    /// such header.
+    #[test]
+    fn a_bodyless_post_carries_a_zero_length() {
+        let post = HttpRequest {
+            method: "POST".to_string(),
+            path: "/submit".to_string(),
+            headers: vec![("Host".to_string(), "example.com".to_string())],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&post, "example.com", 443, false)).unwrap();
+        assert!(wire.contains("Content-Length: 0\r\n"), "{wire}");
+
+        let get = HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![("Host".to_string(), "example.com".to_string())],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&get, "example.com", 443, false)).unwrap();
+        assert!(!wire.to_lowercase().contains("content-length"), "{wire}");
     }
 }

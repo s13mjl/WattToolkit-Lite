@@ -689,9 +689,11 @@ pub(crate) fn select_manifest(
 /// Expands a manifest `FakeServerName` the way the original's `TlsSniPattern`
 /// does: `@domain` becomes the requested host and `@random` a varying tick, both
 /// replaced case-insensitively (`WithDomain` / `WithRandom`, TlsSniPattern.cs
-/// L58-L94). `@ipaddress` is deliberately not expanded: the original substitutes
-/// it per connect attempt with the address being dialled, while this program's
-/// attempts are per SNI name across all addresses.
+/// L58-L94). `@ipaddress` is deliberately not expanded: the original substitutes it
+/// per connect attempt, producing an IP literal as the SNI
+/// (`WithIPAddress`), and rustls only emits the SNI extension for
+/// `ServerName::DnsName` (client/hs.rs), so an IP-literal SNI cannot be sent
+/// through it at all - such an entry would need a hand-written ClientHello.
 pub(crate) fn expand_sni_template(template: &str, domain: &str) -> String {
     // `TlsSniPattern.WithRandom` substitutes `Environment.TickCount64` - millis
     // since the machine booted, not the epoch.
