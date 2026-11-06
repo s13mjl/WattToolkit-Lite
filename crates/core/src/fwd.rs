@@ -1513,7 +1513,9 @@ mod tests {
 
     /// Kestrel keeps an HTTP/1.1 proxy connection open for the next request;
     /// two absolute-form requests over one client connection must each be
-    /// forwarded, and the response must not say `Connection: close`.
+    /// forwarded. The upstream here answers `Connection: close` with a
+    /// `Content-Length` - that closes the upstream hop, not the client's:
+    /// YARP strips the header and the client response must not carry it.
     #[tokio::test]
     async fn a_plain_proxy_connection_serves_two_requests_in_a_row() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1529,9 +1531,11 @@ mod tests {
                         break;
                     }
                 }
-                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
-                    .await
-                    .unwrap();
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
                 sock.write_all(body).await.unwrap();
                 sock.flush().await.unwrap();
             }

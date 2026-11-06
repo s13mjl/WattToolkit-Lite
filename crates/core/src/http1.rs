@@ -677,7 +677,6 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         .find(|(k, _)| k.eq_ignore_ascii_case("Connection"))
         .map(|(_, v)| v.to_lowercase())
         .unwrap_or_default();
-    let keep_alive = !connection.contains("close");
     let bodyless = request_method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&head.status)
         || head.status == 204
@@ -690,6 +689,13 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     let chunked = head.headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
     });
+    // YARP strips the upstream `Connection` header before the response reaches
+    // the client, and Kestrel keeps the client connection unless the client
+    // asked to close. An upstream close therefore forces a close here only when
+    // the body has no length: close-delimited framing is the one case where EOF
+    // is the only end marker the client can see.
+    let framed = bodyless || chunked || content_length.is_some();
+    let keep_alive = !connection.contains("close") || framed;
 
     // Write the response head to the client.
     let mut out = Vec::new();
