@@ -3544,7 +3544,8 @@ async fn serve_pac(
         ""
     };
     let head = format!(
-        "HTTP/1.1 200 OK\r\n{pna}Content-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{pna}Date: {}\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\n\r\n",
+        http1::http_date_now(),
         body.len()
     );
     tcp.write_all(head.as_bytes())
@@ -3656,7 +3657,10 @@ async fn handle_http_body(
             ""
         };
         let head =
-            format!("HTTP/1.1 302 Found\r\n{pna}Location: {location}\r\nContent-Length: 0\r\n\r\n");
+            format!(
+                "HTTP/1.1 302 Found\r\n{pna}Date: {}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n",
+                http1::http_date_now()
+            );
         tcp.write_all(head.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
@@ -3767,8 +3771,9 @@ async fn handle_http_body(
                 ""
             };
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\n{pna}Content-Type: text/plain; charset=utf-8\r\n\
+                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
                  Content-Length: {}\r\n\r\n",
+                http1::http_date_now(),
                 body.len()
             );
             tcp.write_all(head.as_bytes())

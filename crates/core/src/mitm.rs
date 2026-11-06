@@ -590,6 +590,13 @@ async fn send_h2_response_head(
             }
         }
     }
+    if !head
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("Date"))
+    {
+        builder = builder.header("date", http1::http_date_now());
+    }
     let response = builder.body(()).map_err(|e| e.to_string())?;
     let send = respond
         .send_response(response, bodyless)
@@ -1109,8 +1116,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 ""
             };
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\n{pna}Content-Type: text/plain; charset=utf-8\r\n\
+                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n",
+                http1::http_date_now(),
                 body.len()
             );
             let _ = write_half.write_all(head.as_bytes()).await;
@@ -1553,6 +1561,13 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
             continue;
         }
         out.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
+    }
+    if !head
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("Date"))
+    {
+        out.extend_from_slice(format!("Date: {}\r\n", http1::http_date_now()).as_bytes());
     }
     out.extend_from_slice(b"Connection: Upgrade\r\n\r\n");
     writer.write_all(&out).await.map_err(|_| ())?;
@@ -2769,7 +2784,21 @@ mod tests {
             "System.AggregateException: Could not find any IP that can be successfully connected.",
             false,
         );
-        assert_eq!(answer, expected, "{}", String::from_utf8_lossy(&answer));
+        // The two `Date` values are stamped independently (and may differ by a
+        // second); everything else must match byte for byte.
+        let without_date = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .filter(|line| !line.starts_with("Date: "))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        };
+        assert_eq!(
+            without_date(&answer),
+            without_date(&expected),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
     }
 
     /// `Expect: 100-continue` is answered before the body is waited for, and the

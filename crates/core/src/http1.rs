@@ -770,6 +770,59 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
 /// `Content-Length`, and reading one would block until the upstream closes.
 /// Relay the response body, returning whether the connection can be reused and
 /// how many bytes were handed to the client.
+/// The current time as an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37
+/// GMT`), the format Kestrel writes in its `Date` header.
+pub fn http_date_now() -> String {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    http_date(unix)
+}
+
+/// Format a Unix timestamp as IMF-fixdate (civil-date conversion from the
+/// days-since-epoch algorithm, no external dependency).
+pub fn http_date(unix: u64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (unix / 86_400) as i64;
+    let rem = unix % 86_400;
+    let (hour, minute, second) = (rem / 3_600, (rem / 60) % 60, rem % 60);
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    // 1970-01-01 was a Thursday (`days == 0`).
+    let weekday = ((days % 7) + 4).rem_euclid(7) as usize;
+    format!(
+        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[weekday],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
+    )
+}
+
 /// YARP's `RequestUtilities._headersToExclude`: hop-by-hop and proxy-only
 /// headers that are copied on neither the request nor the response leg.
 pub(crate) fn is_excluded_header(name: &str) -> bool {
@@ -925,6 +978,15 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             continue;
         }
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    // Kestrel adds the response date automatically; a relayed response that
+    // already carries one keeps the origin's value.
+    if !head
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("Date"))
+    {
+        out.extend_from_slice(format!("Date: {}\r\n", http_date_now()).as_bytes());
     }
     if !keep_alive {
         out.extend_from_slice(b"Connection: close\r\n");
@@ -1195,8 +1257,11 @@ pub fn forwarder_error(error: ForwarderError, message: &str, pna: bool) -> Vec<u
     } else {
         ""
     };
-    format!("HTTP/1.1 502 Bad Gateway\r\n{pna}Connection: close\r\n\r\n{error}:{message}")
-        .into_bytes()
+    format!(
+        "HTTP/1.1 502 Bad Gateway\r\n{pna}Date: {}\r\nConnection: close\r\n\r\n{error}:{message}",
+        http_date_now()
+    )
+    .into_bytes()
 }
 
 /// How long an upstream may take to produce the first response bytes after the
@@ -1362,7 +1427,7 @@ mod tests {
 
     /// A failed forward carries YARP's 502 and `HandleErrorAsync`'s
     /// `{ForwarderError}:{exception message}` body - no content type, no
-    /// `Content-Length`, terminated by the connection closing.
+    /// `Content-Length`, a Kestrel `Date`, terminated by the connection closing.
     #[test]
     fn a_failed_forward_carries_the_original_error_body() {
         let answer = forwarder_error(
@@ -1371,9 +1436,16 @@ mod tests {
             false,
         );
         let text = String::from_utf8(answer).unwrap();
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.contains("\r\nConnection: close\r\n\r\n"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Date: ") && line.ends_with(" GMT")),
+            "{text}"
+        );
         assert_eq!(
-            text,
-            "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nRequestFailure:System.AggregateException: Could not find any IP that can be successfully connected."
+            text.rsplit("\r\n\r\n").next().unwrap(),
+            "RequestFailure:System.AggregateException: Could not find any IP that can be successfully connected."
         );
     }
 
@@ -1539,6 +1611,14 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("Server") && v == "nginx, WattToolkit"));
+    }
+
+    /// The Wire `Date` format is IMF-fixdate (Kestrel's `Date` header).
+    #[test]
+    fn dates_are_formatted_as_imf_fixdate() {
+        assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(http_date(1_700_000_000), "Tue, 14 Nov 2023 22:13:20 GMT");
     }
 
     /// YARP's `RequestUtilities._headersToExclude` is the exact set neither leg
