@@ -144,15 +144,6 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // request. Kestrel closes it silently; only a request that began and then
     // stalled earns the 408 above.
     const KEEP_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
-    const URI_TOO_LONG: &[u8] =
-        b"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    const HEADERS_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    const HEADERS_TIMEOUT: &[u8] =
-        b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    // Kestrel's answer to a malformed request line/headers or framing
-    // (`BadHttpRequestException`): an empty body and a close.
-    const BAD_REQUEST: &[u8] =
-        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
     // Read until end of headers.
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
@@ -166,8 +157,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, stream.read(&mut byte)).await {
             Err(_) if head_started => {
-                let _ = stream.write_all(HEADERS_TIMEOUT).await;
-                let _ = stream.flush().await;
+                write_reject(stream, "408 Request Timeout").await;
                 return None;
             }
             // The idle keep-alive window elapsed before a request began: Kestrel
@@ -185,13 +175,11 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                         line_complete = true;
                         line_len = buf.len();
                         if line_len > MAX_REQUEST_LINE_SIZE {
-                            let _ = stream.write_all(URI_TOO_LONG).await;
-                            let _ = stream.flush().await;
+                            write_reject(stream, "414 URI Too Long").await;
                             return None;
                         }
                     } else if buf.len() > MAX_REQUEST_LINE_SIZE {
-                        let _ = stream.write_all(URI_TOO_LONG).await;
-                        let _ = stream.flush().await;
+                        write_reject(stream, "414 URI Too Long").await;
                         return None;
                     }
                 } else if buf.ends_with(b"\r\n\r\n") {
@@ -199,14 +187,12 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 } else if buf.ends_with(b"\r\n") {
                     headers_seen += 1;
                     if headers_seen > MAX_REQUEST_HEADER_COUNT {
-                        let _ = stream.write_all(HEADERS_TOO_LARGE).await;
-                        let _ = stream.flush().await;
+                        write_reject(stream, "431 Request Header Fields Too Large").await;
                         return None;
                     }
                 }
                 if line_complete && buf.len() - line_len > MAX_REQUEST_HEADERS_TOTAL_SIZE {
-                    let _ = stream.write_all(HEADERS_TOO_LARGE).await;
-                    let _ = stream.flush().await;
+                    write_reject(stream, "431 Request Header Fields Too Large").await;
                     return None;
                 }
             }
@@ -215,8 +201,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let header_text = String::from_utf8_lossy(&buf).to_string();
     let mut lines = header_text.lines();
     let Some(request_line) = lines.next() else {
-        let _ = stream.write_all(BAD_REQUEST).await;
-        let _ = stream.flush().await;
+        write_reject(stream, "400 Bad Request").await;
         return None;
     };
     let mut rl = request_line.split(' ');
@@ -225,8 +210,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let (Some(method), Some(path), Some(version), None) =
         (rl.next(), rl.next(), rl.next(), rl.next())
     else {
-        let _ = stream.write_all(BAD_REQUEST).await;
-        let _ = stream.flush().await;
+        write_reject(stream, "400 Bad Request").await;
         return None;
     };
     if method.is_empty()
@@ -235,8 +219,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
     {
-        let _ = stream.write_all(BAD_REQUEST).await;
-        let _ = stream.flush().await;
+        write_reject(stream, "400 Bad Request").await;
         return None;
     }
     let http10 = version == "HTTP/1.0";
@@ -250,13 +233,11 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         // Obs-fold (a header line starting with SP/HTAB) is rejected outright by
         // Kestrel; treating it as a new header would smuggle one past endpoints.
         if line.starts_with(' ') || line.starts_with('\t') {
-            let _ = stream.write_all(BAD_REQUEST).await;
-            let _ = stream.flush().await;
+            write_reject(stream, "400 Bad Request").await;
             return None;
         }
         let Some((name, value)) = line.split_once(':') else {
-            let _ = stream.write_all(BAD_REQUEST).await;
-            let _ = stream.flush().await;
+            write_reject(stream, "400 Bad Request").await;
             return None;
         };
         // No whitespace before the colon, no empty or non-token header names, no
@@ -265,8 +246,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             || !name.bytes().all(is_token_byte)
             || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
         {
-            let _ = stream.write_all(BAD_REQUEST).await;
-            let _ = stream.flush().await;
+            write_reject(stream, "400 Bad Request").await;
             return None;
         }
         if name.eq_ignore_ascii_case("Host") {
@@ -276,8 +256,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
     // Kestrel keeps a single `Host` value; duplicate Host headers are a 400.
     if hosts > 1 {
-        let _ = stream.write_all(BAD_REQUEST).await;
-        let _ = stream.flush().await;
+        write_reject(stream, "400 Bad Request").await;
         return None;
     }
     // Answer the interim expectation before touching the body. The header is
@@ -296,8 +275,7 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let framing = match body_framing(&headers) {
         Ok(framing) => framing,
         Err(()) => {
-            let _ = stream.write_all(BAD_REQUEST).await;
-            let _ = stream.flush().await;
+            write_reject(stream, "400 Bad Request").await;
             return None;
         }
     };
@@ -311,6 +289,17 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         framing,
         http10,
     ))
+}
+
+/// Kestrel's parser-error answer (`BadHttpRequestException`): the status, a
+/// `Date` header, an empty body and a close.
+async fn write_reject<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nDate: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        http_date_now()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
 }
 
 /// The framing the client declared for its body.
@@ -2070,17 +2059,32 @@ mod tests {
 
     /// `read_request` against a malformed head: the answer is Kestrel's 400 and
     /// the parser gives up.
+    /// A parser-error answer: the exact status, a Kestrel `Date`, an empty body
+    /// and a close.
+    fn assert_reject(answer: &[u8], status: &str) {
+        let text = String::from_utf8_lossy(answer);
+        assert!(
+            text.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Date: ") && line.ends_with(" GMT")),
+            "{text}"
+        );
+    }
+
     async fn expect_400(head: &str) {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(async move { read_request(&mut server).await });
         client.write_all(head.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         client.read_to_end(&mut answer).await.unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&answer),
-            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            "{head:?}"
-        );
+        assert_reject(&answer, "400 Bad Request");
         assert!(task.await.unwrap().is_none());
     }
 
@@ -2122,10 +2126,7 @@ mod tests {
             .unwrap();
         let mut answer = Vec::new();
         client.read_to_end(&mut answer).await.unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&answer),
-            "HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
+        assert_reject(&answer, "414 URI Too Long");
         assert!(task.await.unwrap().is_none());
     }
 
@@ -2143,10 +2144,7 @@ mod tests {
         client.write_all(request.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         client.read_to_end(&mut answer).await.unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&answer),
-            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
+        assert_reject(&answer, "431 Request Header Fields Too Large");
         assert!(task.await.unwrap().is_none());
 
         // Few headers, but more than 32 KiB of them.
@@ -2161,10 +2159,7 @@ mod tests {
         client.write_all(request.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         client.read_to_end(&mut answer).await.unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&answer),
-            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
+        assert_reject(&answer, "431 Request Header Fields Too Large");
         assert!(task.await.unwrap().is_none());
     }
     #[tokio::test]
