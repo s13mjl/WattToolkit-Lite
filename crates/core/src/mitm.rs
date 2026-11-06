@@ -2405,19 +2405,17 @@ mod tests {
     // ---- the decrypted leg's end-to-end harness -----------------------------
     use tokio::io::AsyncWriteExt;
 
-    /// An upstream the decrypted leg can dial: TLS with its own certificate (the
-    /// agent path makes the leg accept it, as the original's agent does). It reads
-    /// one request head and `body_len` bytes, then answers 200 with `ok`.
-    async fn test_tls_upstream(
-        body_len: usize,
-    ) -> (SocketAddr, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+    /// A TLS server configuration for the fixtures: a fresh self-signed
+    /// certificate. The agent path makes the decrypted leg accept it, as the
+    /// original's agent does.
+    fn test_tls_server_config() -> Arc<rustls::ServerConfig> {
         ensure_crypto_provider();
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["upstream.test".to_string()])
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        let cfg = Arc::new(
+        Arc::new(
             rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(
@@ -2425,7 +2423,15 @@ mod tests {
                     rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
                 )
                 .unwrap(),
-        );
+        )
+    }
+    /// An upstream the decrypted leg can dial: TLS with its own certificate (the
+    /// agent path makes the leg accept it, as the original's agent does). It reads
+    /// one request head and `body_len` bytes, then answers 200 with `ok`.
+    async fn test_tls_upstream(
+        body_len: usize,
+    ) -> (SocketAddr, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+        let cfg = test_tls_server_config();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -2667,5 +2673,78 @@ mod tests {
         // forwarded - the request body is pumped by this program either way.
         assert!(!head.to_lowercase().contains("expect"), "{head}");
         assert_eq!(&body, b"hello");
+    }
+    /// A `101 Switching Protocols` is relayed with `Connection: Upgrade` (the
+    /// handshake the original's YARP forwarder preserves), and from then on the two
+    /// connections are one pipe: the client's bytes reach the upstream and its
+    /// answer comes back untouched.
+    #[tokio::test]
+    async fn an_upgraded_decrypted_connection_becomes_a_pipe() {
+        let root = crate::cert::test_root();
+        let cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            tls.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut ping = [0u8; 4];
+            tls.read_exact(&mut ping).await.unwrap();
+            tls.write_all(&ping).await.unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"GET /socket HTTP/1.1\r\nHost: upstream.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let head = read_until(&mut tls, Some(b"\r\n\r\n")).await;
+        let head = String::from_utf8_lossy(&head).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{head}"
+        );
+        let lower = head.to_lowercase();
+        assert!(lower.contains("connection: upgrade\r\n"), "{head}");
+        assert!(lower.contains("upgrade: websocket\r\n"), "{head}");
+
+        tls.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        tls.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+
+        let upstream_head = seen.await.unwrap();
+        assert!(
+            upstream_head.starts_with("GET /socket HTTP/1.1\r\n"),
+            "{upstream_head}"
+        );
+        assert!(
+            upstream_head
+                .to_lowercase()
+                .contains("upgrade: websocket\r\n"),
+            "{upstream_head}"
+        );
     }
 }
