@@ -1468,6 +1468,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     // A Private-Network-Access preflight is answered on the way through, then
     // forwarded like any other request (`HttpLocalRequestMiddleware` L39-L43).
     crate::fwd::apply_private_network_header(&mut head, crate::fwd::allow_private_network(req));
+    http1::append_server_product(&mut head);
     // The browser's request has arrived, and everything the upstream sends back
     // will be counted as it is relayed below. The original's `FlowAnalyzeStream`
     // wraps the client transport *before* TLS and numbers every raw byte

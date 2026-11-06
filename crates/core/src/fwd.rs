@@ -4165,6 +4165,7 @@ where
         None => return Ok(TransmitOutcome::NoResponse),
     };
     apply_private_network_header(&mut head, allow_private_network(req2));
+    http1::append_server_product(&mut head);
     // The upstream connection can go back to the pool only when the body has a
     // length of its own and the origin did not ask to close it.
     let upstream_close = head.headers.iter().any(|(k, v)| {

@@ -774,6 +774,28 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
 /// `Content-Length`, and reading one would block until the upstream closes.
 /// Relay the response body, returning whether the connection can be reused and
 /// how many bytes were handed to the client.
+/// `ReverseProxyHttpClient.SendAsync` appends its product name to the `Server`
+/// header of every proxied response (`Constants.HARDCODED_APP_NAME_NEW =
+/// "WattToolkit"`); YARP then forwards the header as usual.
+pub fn append_server_product(head: &mut ResponseHead) {
+    const PRODUCT: &str = "WattToolkit";
+    if let Some((_, value)) = head
+        .headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Server"))
+    {
+        if value.trim().is_empty() {
+            *value = PRODUCT.to_string();
+        } else {
+            value.push_str(", ");
+            value.push_str(PRODUCT);
+        }
+    } else {
+        head.headers
+            .push(("Server".to_string(), PRODUCT.to_string()));
+    }
+}
+
 /// Whether the response body carries its own length - `Content-Length`,
 /// chunked, or no body at all - so a relay can know where it ends without the
 /// connection closing. Only such a response may keep the client connection, and
@@ -1468,6 +1490,24 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         }
+    }
+
+    /// `ReverseProxyHttpClient.SendAsync` appends `WattToolkit` to the `Server`
+    /// header of every proxied response, whether or not the origin sent one.
+    #[test]
+    fn the_forwarder_appends_its_server_product() {
+        let mut head = response_head(200, &[]);
+        append_server_product(&mut head);
+        assert!(head
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Server") && v == "WattToolkit"));
+        let mut head = response_head(200, &[("Server", "nginx")]);
+        append_server_product(&mut head);
+        assert!(head
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Server") && v == "nginx, WattToolkit"));
     }
 
     /// A chunked upstream response must reach the client with the **same**
