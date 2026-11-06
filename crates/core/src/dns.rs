@@ -295,7 +295,10 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
     // the same way through `DomainResolver.isIpv6`, filled once by
     // `CheckIpv6SupportAsync`).
     let v6 = is_support_ipv6().await;
-    let qtype = if v6 { QType::Aaaa } else { QType::A };
+    // The original yields AAAA first and then A (`DomainResolver` with
+    // `isIPv6` on) and keeps both families in the candidate list, so a broken
+    // IPv6 path still falls through to IPv4; the DoH legs ask the same order.
+    let qtypes = qtypes_for(v6);
     if use_doh {
         let doh = if doh_address.trim().is_empty() {
             dns_const::DNSPOD_DOH2
@@ -307,7 +310,10 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
         // endpoint failed" warn, so the ~10 s burned by a dead configured
         // endpoint and the 5 s race were invisible.
         let t0 = Instant::now();
-        let ips = resolve_doh_typed(host, doh, qtype).await;
+        let mut ips = Vec::new();
+        for qtype in qtypes.iter().copied() {
+            ips.extend(resolve_doh_typed(host, doh, qtype).await);
+        }
         if !ips.is_empty() {
             log::info!(
                 "[dns] {host} -> {} addrs via DoH {doh} in {:?}",
@@ -323,7 +329,10 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
         // The configured endpoint did not answer: race the endpoints that have
         // not been tried yet before giving up on DoH entirely.
         let t1 = Instant::now();
-        let ips = race_doh(host, doh, qtype).await;
+        let mut ips = Vec::new();
+        for qtype in qtypes.iter().copied() {
+            ips.extend(race_doh(host, doh, qtype).await);
+        }
         if !ips.is_empty() {
             log::info!(
                 "[dns] {host} -> {} addrs via raced DoH in {:?}",
@@ -343,6 +352,16 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
     let ips = plain_then_system(host, configured, v6).await;
     log::info!("[dns] {host} -> {} addrs via plain DNS", ips.len());
     ips
+}
+
+/// The record types a resolution asks for, in the original's yield order:
+/// AAAA then A on a dual-stack network, A alone otherwise.
+fn qtypes_for(v6: bool) -> &'static [QType] {
+    if v6 {
+        &[QType::Aaaa, QType::A]
+    } else {
+        &[QType::A]
+    }
 }
 
 /// The plain-DNS legs, in the order the original yields them: AAAA first (only
@@ -895,6 +914,14 @@ pub async fn doh_latency(host: &str, doh_address: &str) -> Option<u128> {
 
 #[cfg(test)]
 mod tests {
+    /// AAAA is asked first on a dual-stack network and A always follows; an
+    /// IPv4-only network asks A alone, the original's `isIPv6` split.
+    #[test]
+    fn the_record_types_follow_the_originals_order() {
+        assert_eq!(qtypes_for(false), &[super::QType::A]);
+        assert_eq!(qtypes_for(true), &[super::QType::Aaaa, super::QType::A]);
+    }
+
     use super::*;
 
     /// The probe lists are the original's, in its order: `ProxyDNSs.Skip(1)` for
