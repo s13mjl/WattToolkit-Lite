@@ -850,11 +850,10 @@ pub async fn read_response_head<R: AsyncReadExt + Unpin>(
             .await
             .ok()
             .flatten()?;
-        // Interim responses (100 Continue, 102 Processing, 103 Early Hints) are
-        // not the final answer. They used to be returned as if they were, which
-        // made a `100 Continue` look like an empty final response while the real
-        // response was still in flight.
-        if matches!(head.status, 100 | 102 | 103) {
+        // Every informational response except 101 is interim (HttpClient skips
+        // 100, 102, 103 and any other 1xx alike, probe-confirmed with 104/199);
+        // treating one as final made the real response look like a new one.
+        if (100..200).contains(&head.status) && head.status != 101 {
             continue;
         }
         return Some(head);
@@ -3235,14 +3234,25 @@ mod tests {
     /// Interim responses are skipped until the final response head.
     #[tokio::test]
     async fn interim_responses_are_skipped() {
+        // HttpClient skips every 1xx except 101 (104/199 probe-confirmed).
         let wire: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n\
                              HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n\
+                             HTTP/1.1 104 Custom\r\n\r\n\
+                             HTTP/1.1 199 Weird\r\nX-A: 1\r\n\r\n\
                              HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         let mut reader = wire;
         let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(head.status, 200);
+
+        // 101 is the one informational response that is final.
+        let mut reader: &[u8] =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n";
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(head.status, 101);
     }
 
     /// HTTP/1.0 and a missing reason phrase are valid responses.
