@@ -58,7 +58,22 @@ impl HttpRequest {
     }
 }
 
-/// Read one HTTP/1.1 request from a stream (headers + full body).
+/// How the request body is framed: reported by `read_request_head`, consumed by
+/// `pump_request_body`, advertised by `write_request_head`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyFraming {
+    /// No body at all.
+    None,
+    /// Exactly this many bytes follow.
+    Length(u64),
+    /// `Transfer-Encoding: chunked` follows, forwarded as framed.
+    Chunked,
+}
+
+/// Read the request head and report how its body is framed, **without reading the
+/// body**. The original streams a request body straight to the upstream (YARP
+/// copies it through); holding it in memory costs this program the whole body
+/// size, which one `git push` over HTTPS can make very large.
 ///
 /// The stream must be readable *and* writable because of `Expect:
 /// 100-continue`: a client that sends it waits for an interim response before
@@ -71,9 +86,9 @@ impl HttpRequest {
 /// the status Kestrel answers (`KestrelBadHttpRequestException`: 414, 431, 431,
 /// 408) before the connection closes - an invented 64 KiB cap answered nothing,
 /// which left the client with a connection error instead of the status.
-pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
-) -> Option<HttpRequest> {
+) -> Option<(HttpRequest, BodyFraming)> {
     // `MaxRequestLineSize`: the request line, CRLF included, must fit here.
     const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
     // `MaxRequestHeadersTotalSize`: the header section after the request line.
@@ -177,19 +192,56 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .ok()?;
         stream.flush().await.ok()?;
     }
-    // Determine body length.
-    let content_length = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
+    let framing = body_framing(&headers);
+    Some((
+        HttpRequest {
+            method,
+            path,
+            headers,
+            body: Vec::new(),
+        },
+        framing,
+    ))
+}
+
+/// The framing the client declared for its body.
+fn body_framing(headers: &[(String, String)]) -> BodyFraming {
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
     });
-    let mut body: Vec<u8> = Vec::new();
     if is_chunked {
-        // Read chunks.
-        loop {
+        return BodyFraming::Chunked;
+    }
+    match headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+    {
+        Some(n) => BodyFraming::Length(n),
+        None => BodyFraming::None,
+    }
+}
+
+/// Read one HTTP/1.1 request including its whole body, for the callers that do not
+/// stream it yet (the plain-forward leg) and for the tests.
+pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+) -> Option<HttpRequest> {
+    let (mut req, framing) = read_request_head(stream).await?;
+    match framing {
+        BodyFraming::None => {}
+        BodyFraming::Length(n) => {
+            if n > 0 {
+                let n = usize::try_from(n).ok()?;
+                // No artificial cap: the original runs Kestrel with
+                // `MaxRequestBodySize = null`. `try_reserve` reports allocation
+                // failure instead of aborting.
+                req.body.try_reserve_exact(n).ok()?;
+                req.body.resize(n, 0);
+                stream.read_exact(&mut req.body).await.ok()?;
+            }
+        }
+        BodyFraming::Chunked => loop {
             let size_line = read_line(stream, 4096).await.ok()?;
             let size = parse_chunk_size(&size_line).ok()?;
             if size == 0 {
@@ -205,28 +257,33 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 break;
             }
             let chunk = read_n(stream, size).await?;
-            body.extend_from_slice(&chunk);
+            req.body.extend_from_slice(&chunk);
             let mut crlf = [0u8; 2];
             stream.read_exact(&mut crlf).await.ok()?;
             if crlf != *b"\r\n" {
                 return None;
             }
-        }
-    } else if content_length > 0 {
-        // No artificial cap: the original runs Kestrel with
-        // `MaxRequestBodySize = null` and streams the body, so truncating at
-        // 16 MiB (the previous behavior) silently corrupted large `git push`
-        // packs. `try_reserve` reports allocation failure instead of aborting.
-        body.try_reserve_exact(content_length).ok()?;
-        body.resize(content_length, 0);
-        stream.read_exact(&mut body).await.ok()?;
+        },
     }
-    Some(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Some(req)
+}
+
+/// Forward the request body the client is still sending, without buffering it.
+/// `Length(n)` copies exactly `n` bytes; `Chunked` relays the chunk framing
+/// verbatim (size lines, extensions and trailers, like the response path);
+/// `None` writes nothing.
+pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    framing: BodyFraming,
+) -> Result<(), ()> {
+    match framing {
+        BodyFraming::None => Ok(()),
+        BodyFraming::Length(n) => {
+            stream_exact_n(reader, writer, usize::try_from(n).map_err(|_| ())?).await
+        }
+        BodyFraming::Chunked => relay_chunked(reader, writer).await,
+    }
 }
 
 /// Read exactly `n` bytes into a new vector.
@@ -240,6 +297,24 @@ async fn read_n<R: AsyncReadExt + Unpin>(reader: &mut R, n: usize) -> Option<Vec
 
 /// Serialize a request to wire format (origin-form or absolute-form).
 pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -> Vec<u8> {
+    let mut out = write_request_head(req, host, port, absolute, None);
+    out.extend_from_slice(&req.body);
+    out
+}
+
+/// Write the request line and headers only.
+///
+/// `framing = None` means the body lives in `req.body` (already de-chunked by
+/// `read_request`) and the head advertises its length, exactly as before.
+/// `Some(..)` means the body is still on the client stream and is about to be
+/// forwarded with that framing, so the head must say so - and nothing else.
+pub fn write_request_head(
+    req: &HttpRequest,
+    host: &str,
+    port: u16,
+    absolute: bool,
+    framing: Option<BodyFraming>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(req.method.as_bytes());
     out.push(b' ');
@@ -337,8 +412,19 @@ pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -
         out.extend_from_slice(cookies.join("; ").as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if body_was_framed {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
+    match framing {
+        None => {
+            if body_was_framed {
+                out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
+            }
+        }
+        Some(BodyFraming::Length(n)) => {
+            out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes());
+        }
+        Some(BodyFraming::Chunked) => {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        Some(BodyFraming::None) => {}
     }
     if upgrade.is_some() {
         out.extend_from_slice(b"Connection: Upgrade\r\n");
@@ -346,7 +432,6 @@ pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -
         out.extend_from_slice(b"Connection: keep-alive\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&req.body);
     out
 }
 
@@ -1230,6 +1315,91 @@ mod tests {
         let req = task.await.unwrap().unwrap();
         assert_eq!(req.body, b"hello");
         assert_eq!(req.header("Expect"), Some("100-continue"));
+    }
+
+    /// Splitting the head from the body is what lets a request body be forwarded
+    /// without holding it: the pump copies exactly the declared length, and the
+    /// bytes behind it stay on the stream for the next request.
+    #[tokio::test]
+    async fn a_streamed_body_is_copied_exactly_and_leaves_the_rest() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        client
+            .write_all(b"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloNEXT")
+            .await
+            .unwrap();
+        let (req, framing) = read_request_head(&mut server).await.unwrap();
+        assert_eq!(framing, BodyFraming::Length(5));
+        assert!(
+            req.body.is_empty(),
+            "reading the head must not consume the body"
+        );
+        let mut sink: Vec<u8> = Vec::new();
+        pump_request_body(&mut server, &mut sink, framing)
+            .await
+            .unwrap();
+        assert_eq!(sink, b"hello");
+        let mut rest = [0u8; 4];
+        server.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"NEXT");
+    }
+
+    /// A chunked body is relayed with its framing (size lines, extensions and
+    /// trailers) exactly as the response path relays one.
+    #[tokio::test]
+    async fn a_chunked_body_is_relayed_with_its_framing() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        client
+            .write_all(
+                b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (_, framing) = read_request_head(&mut server).await.unwrap();
+        assert_eq!(framing, BodyFraming::Chunked);
+        let mut sink: Vec<u8> = Vec::new();
+        pump_request_body(&mut server, &mut sink, framing)
+            .await
+            .unwrap();
+        assert_eq!(
+            sink, b"5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
+            "the chunk framing and trailers are forwarded verbatim"
+        );
+    }
+
+    /// The head-only writer advertises exactly the framing the pump is about to
+    /// forward, and writes no body itself.
+    #[test]
+    fn a_streamed_head_advertises_its_framing() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/x".to_string(),
+            headers: vec![("Host".to_string(), "h".to_string())],
+            body: Vec::new(),
+        };
+        let head = String::from_utf8(write_request_head(
+            &req,
+            "h",
+            443,
+            false,
+            Some(BodyFraming::Length(5)),
+        ))
+        .unwrap();
+        assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+        let chunked = String::from_utf8(write_request_head(
+            &req,
+            "h",
+            443,
+            false,
+            Some(BodyFraming::Chunked),
+        ))
+        .unwrap();
+        assert!(
+            chunked.contains("Transfer-Encoding: chunked\r\n"),
+            "{chunked}"
+        );
+        assert!(!chunked.contains("Content-Length"), "{chunked}");
     }
 
     /// Interim responses are skipped until the final response head.
