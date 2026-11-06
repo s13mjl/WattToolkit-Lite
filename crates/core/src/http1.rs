@@ -71,6 +71,28 @@ pub(crate) fn wants_close(req: &HttpRequest) -> bool {
         })
 }
 
+/// RFC 7230 `tchar`, the only bytes Kestrel accepts in a method or header name.
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 /// How the request body is framed: reported by `read_request_head`, consumed by
 /// `pump_request_body`, advertised by `write_request_head`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,25 +212,65 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         let _ = stream.flush().await;
         return None;
     };
-    let mut rl = request_line.split_whitespace();
-    let (Some(method), Some(path)) = (rl.next(), rl.next()) else {
+    let mut rl = request_line.split(' ');
+    // Kestrel's request-line parser wants exactly `method SP target SP version`
+    // with single spaces; HTTP/0.9 and unknown versions are rejected with 400.
+    let (Some(method), Some(path), Some(version), None) =
+        (rl.next(), rl.next(), rl.next(), rl.next())
+    else {
         let _ = stream.write_all(BAD_REQUEST).await;
         let _ = stream.flush().await;
         return None;
     };
+    if method.is_empty()
+        || path.is_empty()
+        || !method.bytes().all(is_token_byte)
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        let _ = stream.write_all(BAD_REQUEST).await;
+        let _ = stream.flush().await;
+        return None;
+    }
     let (method, path) = (method.to_string(), path.to_string());
-    // version = third token (ignored)
+    let mut hosts = 0usize;
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let Some((k, v)) = line.split_once(':') else {
+        // Obs-fold (a header line starting with SP/HTAB) is rejected outright by
+        // Kestrel; treating it as a new header would smuggle one past endpoints.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let _ = stream.write_all(BAD_REQUEST).await;
+            let _ = stream.flush().await;
+            return None;
+        }
+        let Some((name, value)) = line.split_once(':') else {
             let _ = stream.write_all(BAD_REQUEST).await;
             let _ = stream.flush().await;
             return None;
         };
-        headers.push((k.trim().to_string(), v.trim().to_string()));
+        // No whitespace before the colon, no empty or non-token header names, no
+        // control characters in the value (Kestrel's `HttpParser` rejects these).
+        if name.is_empty()
+            || !name.bytes().all(is_token_byte)
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            let _ = stream.write_all(BAD_REQUEST).await;
+            let _ = stream.flush().await;
+            return None;
+        }
+        if name.eq_ignore_ascii_case("Host") {
+            hosts += 1;
+        }
+        headers.push((name.to_string(), value.trim().to_string()));
+    }
+    // Kestrel keeps a single `Host` value; duplicate Host headers are a 400.
+    if hosts > 1 {
+        let _ = stream.write_all(BAD_REQUEST).await;
+        let _ = stream.flush().await;
+        return None;
     }
     // Answer the interim expectation before touching the body. The header is
     // not forwarded upstream (see `write_request`): the body is already in
@@ -1617,6 +1679,17 @@ mod tests {
         expect_400("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n")
             .await;
         expect_400("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n").await;
+        // The request line must be `method SP target SP version`; Kestrel rejects
+        // HTTP/0.9, unknown versions, doubled spaces and a trailing space.
+        expect_400("GET / HTTP/9.9\r\nHost: example.com\r\n\r\n").await;
+        expect_400("GET / \r\nHost: example.com\r\n\r\n").await;
+        expect_400("GET  / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+        // Header names are tokens, values cannot carry control bytes, obs-fold is
+        // rejected and only one Host header is allowed.
+        expect_400("GET / HTTP/1.1\r\nBad Name: x\r\n\r\n").await;
+        expect_400("GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n").await;
+        expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
+        expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x01\r\n\r\n").await;
     }
 
     /// Kestrel's `MaxRequestLineSize` (8 KiB): an over-long request line is answered
