@@ -655,15 +655,22 @@ pub fn write_request_head_version(
     // content (`HttpConnection`'s request writer, `HttpMethod.MustHaveRequestBody`),
     // and YARP always hands the forwarder a content object - a bodyless POST
     // reaches the origin with an explicit zero length, not with no framing at all.
+    // The same happens for any method whose bodyless request carries one of the
+    // content headers: YARP's `AddHeader` creates an empty content object for it.
     let must_have_body = matches!(
         req.method.to_ascii_uppercase().as_str(),
         "POST" | "PUT" | "PATCH"
     );
+    let has_content_header = req
+        .headers
+        .iter()
+        .any(|(name, _)| !name.eq_ignore_ascii_case("content-length") && is_content_header(name));
+    let zero_length = must_have_body || has_content_header;
     match framing {
         None => {
             if body_was_framed {
                 out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
-            } else if must_have_body {
+            } else if zero_length {
                 out.extend_from_slice(b"Content-Length: 0\r\n");
             }
         }
@@ -674,7 +681,7 @@ pub fn write_request_head_version(
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
         Some(BodyFraming::None) => {
-            if must_have_body {
+            if zero_length {
                 out.extend_from_slice(b"Content-Length: 0\r\n");
             }
         }
@@ -881,6 +888,28 @@ pub fn connection_header(http10: bool, client_close: bool) -> Option<&'static st
 /// forwarded even when zero.
 pub(crate) fn drops_zero_content_length(status: u16) -> bool {
     (100..200).contains(&status) || status == 204 || status == 205
+}
+
+/// YARP's `RequestUtilities._contentHeaders`: adding one of these to a
+/// bodyless proxy request makes YARP create an empty content object, so the
+/// origin sees an explicit `Content-Length: 0` next to the header.
+fn is_content_header(name: &str) -> bool {
+    const CONTENT_HEADERS: [&str; 11] = [
+        "allow",
+        "content-disposition",
+        "content-encoding",
+        "content-language",
+        "content-length",
+        "content-location",
+        "content-md5",
+        "content-range",
+        "content-type",
+        "expires",
+        "last-modified",
+    ];
+    CONTENT_HEADERS
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
 }
 
 /// YARP's `RequestUtilities._headersToExclude`: hop-by-hop and proxy-only
@@ -2759,5 +2788,27 @@ mod tests {
         };
         let wire = String::from_utf8(write_request(&get, "example.com", 443, false)).unwrap();
         assert!(!wire.to_lowercase().contains("content-length"), "{wire}");
+    }
+
+    /// YARP's `AddHeader` creates an empty content object when a bodyless
+    /// request carries a content header, so even a GET reaches the origin with
+    /// `Content-Length: 0` next to that header.
+    #[test]
+    fn a_bodyless_request_with_a_content_header_carries_a_zero_length() {
+        let get = HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&get, "example.com", 443, false)).unwrap();
+        assert!(wire.contains("Content-Length: 0\r\n"), "{wire}");
+        assert!(
+            wire.contains("Content-Type: application/json\r\n"),
+            "{wire}"
+        );
     }
 }
