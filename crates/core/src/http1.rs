@@ -335,22 +335,32 @@ async fn write_reject<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &str) {
 /// The framing the client declared for its body.
 ///
 /// `Err` is the shape Kestrel rejects with 400: a `Content-Length` that is not
-/// a number, or duplicate lengths (Kestrel rejects those even when they agree).
-/// `Transfer-Encoding: chunked` together with a length is *accepted* - the
-/// transfer coding wins and the length is dropped (a Kestrel probe routes such
-/// a request normally; YARP removes the stale `Content-Length` before
-/// forwarding).
+/// a number, duplicate lengths (Kestrel rejects those even when they agree), or
+/// a `Transfer-Encoding` whose codings are anything but `chunked` (a Kestrel
+/// probe rejects `gzip`, `identity` and `chunked, gzip`). `chunked` together
+/// with a length is accepted - the transfer coding wins and the length is
+/// dropped (YARP removes the stale `Content-Length` before forwarding).
 fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
-    let is_chunked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
-    });
+    let codings: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(str::trim)
+        .collect();
     let lengths: Vec<&str> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
         .map(|(_, v)| v.trim())
         .collect();
-    if is_chunked {
-        return Ok(BodyFraming::Chunked);
+    if !codings.is_empty() {
+        return if codings
+            .iter()
+            .all(|coding| coding.eq_ignore_ascii_case("chunked"))
+        {
+            Ok(BodyFraming::Chunked)
+        } else {
+            Err(())
+        };
     }
     match lengths.len() {
         0 => Ok(BodyFraming::None),
@@ -2362,6 +2372,11 @@ mod tests {
         // Kestrel rejects duplicate Content-Length values even when they agree.
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n")
             .await;
+        // Only `chunked` is a supported transfer coding.
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0x4\r\n\r\n").await;
         // The request line must be `method SP target SP version`; Kestrel rejects
         // HTTP/0.9, a malformed version token, doubled spaces and a trailing space.
         expect_400("GET / \r\nHost: example.com\r\n\r\n").await;
@@ -2401,7 +2416,7 @@ mod tests {
         let task = tokio::spawn(async move { read_request_head(&mut server).await });
         client
             .write_all(
-                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n0\r\n\r\n",
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: CHUNKED\r\nContent-Length: 3\r\n\r\n0\r\n\r\n",
             )
             .await
             .unwrap();
