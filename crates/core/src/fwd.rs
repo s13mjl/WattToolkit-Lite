@@ -1776,6 +1776,86 @@ mod tests {
         assert!(seen[1].starts_with("GET /b HTTP/1.1\r\n"), "{}", seen[1]);
     }
 
+    /// A pooled connection can die between the liveness check and the write.
+    /// An idempotent request must then redial and succeed once, like
+    /// `SocketsHttpHandler`; the client never sees the stale attempt.
+    #[tokio::test]
+    async fn a_stale_pooled_connection_is_replaced_for_an_idempotent_request() {
+        // The real origin.
+        let real = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real_addr = real.local_addr().unwrap();
+        let real_seen = tokio::spawn(async move {
+            let (mut sock, _) = real.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        // A pooled connection that looks idle until it is written to, then dies.
+        let stale = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stale_addr = stale.local_addr().unwrap();
+        let stale_task = tokio::spawn(async move {
+            let (mut sock, _) = stale.accept().await.unwrap();
+            let mut byte = [0u8; 1];
+            let _ = sock.read(&mut byte).await;
+        });
+        let stale_conn = TcpStream::connect(stale_addr).await.unwrap();
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        // Keyed as if it belonged to the real origin.
+        rt.upstream_pool
+            .put("127.0.0.1", real_addr.port(), stale_conn);
+
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let (server, _) = proxy.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    real_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut answer),
+        )
+        .await
+        .expect("no answer within 5s")
+        .unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.ends_with("ok"), "{text}");
+
+        task.await.unwrap().unwrap();
+        stale_task.await.unwrap();
+        let seen = real_seen.await.unwrap();
+        assert!(seen.starts_with("GET /x HTTP/1.1\r\n"), "{seen}");
+    }
+
     #[tokio::test]
     async fn an_accelerated_plain_http_request_is_redirected_to_https() {
         // The port is dropped and the path + query are kept, like
@@ -3732,39 +3812,19 @@ async fn handle_http_body(
     } else {
         None
     };
+    let from_pool = upstream.is_some();
     if upstream.is_none() {
-        upstream = dial_upstream(&cfg, &addrs, &host, port).await;
-    }
-    if upstream.is_none() && !accelerated && addrs.is_empty() && !agent_on {
-        // The manifest knows nothing about this host. The original
-        // `HttpReverseProxyMiddleware` hands such a request to its
-        // `defaultDomainConfig` and forwards it anyway, resolving the name through
-        // `DomainResolver`. B mirrors its own CONNECT path instead - the gate above
-        // is the one in `handle_connect` - so an unmatched host is dialled by name
-        // rather than answered with 502 (P2-9b).
-        if system_ips.is_empty() {
-            // No system answer in hand: an IP literal or a dotless name, which the
-            // guard never resolves, and `OnlyEnableProxyScript`, which skips it.
-            rt.send_log(format!(
-                "[HTTP] {host}:{port} is not in the manifest, dialling it by name"
-            ));
-            upstream = dial_by_name(&host, port).await;
-        } else {
-            // The guard already resolved this name through the OS resolver, so the
-            // very addresses it judged are the ones dialled: asking the OS again
-            // could yield a different answer, and a name that passed the guard
-            // would then be dialled somewhere the guard never saw.
-            rt.send_log(format!(
-                "[HTTP] {host}:{port} is not in the manifest, dialling the system answer {system_ips:?}"
-            ));
-            upstream = dial_upstream(
-                &cfg,
-                &http1::candidate_endpoints(&system_ips, port, &[]),
-                &host,
-                port,
-            )
-            .await;
-        }
+        upstream = dial_forward_upstream(
+            &cfg,
+            &addrs,
+            &system_ips,
+            accelerated,
+            agent_on,
+            &host,
+            port,
+            rt,
+        )
+        .await;
     }
     let mut upstream = match upstream {
         Some(s) => s,
@@ -3808,7 +3868,7 @@ async fn handle_http_body(
         match handshake {
             Ok(Ok(tls)) => {
                 let mut tls = tls;
-                let (keep, _) = transmit_http(
+                match transmit_http(
                     &mut tls,
                     tcp,
                     rt,
@@ -3821,8 +3881,25 @@ async fn handle_http_body(
                     framing,
                     http10,
                 )
-                .await?;
-                Ok(keep)
+                .await?
+                {
+                    TransmitOutcome::Done { keep, .. } => Ok(keep),
+                    TransmitOutcome::NoResponse => {
+                        answer_no_response(
+                            tcp,
+                            rt,
+                            &req2,
+                            &host,
+                            port,
+                            &req.method,
+                            "http",
+                            started,
+                        )
+                        .await;
+                        Ok(false)
+                    }
+                    TransmitOutcome::ClientBroken => Ok(false),
+                }
             }
             _ => {
                 rt.send_log(format!("[HTTP] {host}:{port} TLS handshake failed"));
@@ -3837,26 +3914,78 @@ async fn handle_http_body(
             }
         }
     } else {
-        let (keep, reusable) = transmit_http(
-            &mut upstream,
-            tcp,
-            rt,
-            &req2,
-            &host,
-            port,
-            &req.method,
-            "http",
-            started,
-            framing,
-            http10,
-        )
-        .await?;
-        if reusable {
-            if let Some((pool_host, pool_port)) = pool_key {
-                rt.upstream_pool.put(&pool_host, pool_port, upstream);
+        let mut attempt = 0;
+        loop {
+            let outcome = transmit_http(
+                &mut upstream,
+                tcp,
+                rt,
+                &req2,
+                &host,
+                port,
+                &req.method,
+                "http",
+                started,
+                framing,
+                http10,
+            )
+            .await?;
+            match outcome {
+                TransmitOutcome::Done { keep, reusable } => {
+                    if reusable {
+                        if let Some((pool_host, pool_port)) = &pool_key {
+                            rt.upstream_pool.put(pool_host, *pool_port, upstream);
+                        }
+                    }
+                    return Ok(keep);
+                }
+                TransmitOutcome::ClientBroken => return Ok(false),
+                TransmitOutcome::NoResponse => {
+                    // `SocketsHttpHandler` retries an idempotent request on a
+                    // fresh connection when the pooled one turns out to be stale.
+                    if attempt == 0 && from_pool && idempotent {
+                        attempt += 1;
+                        rt.send_log(format!(
+                            "[HTTP] {host}:{port} pooled connection failed before a response, redialling"
+                        ));
+                        match dial_forward_upstream(
+                            &cfg,
+                            &addrs,
+                            &system_ips,
+                            accelerated,
+                            agent_on,
+                            &host,
+                            port,
+                            rt,
+                        )
+                        .await
+                        {
+                            Some(fresh) => {
+                                upstream = fresh;
+                                continue;
+                            }
+                            None => {
+                                answer_no_response(
+                                    tcp,
+                                    rt,
+                                    &req2,
+                                    &host,
+                                    port,
+                                    &req.method,
+                                    "http",
+                                    started,
+                                )
+                                .await;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    answer_no_response(tcp, rt, &req2, &host, port, &req.method, "http", started)
+                        .await;
+                    return Ok(false);
+                }
             }
         }
-        Ok(keep)
     }
 }
 
@@ -3871,6 +4000,105 @@ async fn send_forwarder_error(
     let _ = tcp
         .write_all(&http1::forwarder_error(error, message, pna))
         .await;
+}
+
+/// Dial one plain upstream for `host:port`, including the unmatched-host
+/// fallbacks, so a retry after a stale pooled connection follows the same
+/// rules as the first attempt.
+#[allow(clippy::too_many_arguments)]
+async fn dial_forward_upstream(
+    cfg: &ProxySettings,
+    addrs: &[SocketAddr],
+    system_ips: &[IpAddr],
+    accelerated: bool,
+    agent_on: bool,
+    host: &str,
+    port: u16,
+    rt: &FwdRuntime,
+) -> Option<TcpStream> {
+    let mut upstream = dial_upstream(cfg, addrs, host, port).await;
+    if upstream.is_none() && !accelerated && addrs.is_empty() && !agent_on {
+        // The manifest knows nothing about this host. The original
+        // `HttpReverseProxyMiddleware` hands such a request to its
+        // `defaultDomainConfig` and forwards it anyway, resolving the name through
+        // `DomainResolver`. B mirrors its own CONNECT path instead - the gate above
+        // is the one in `handle_connect` - so an unmatched host is dialled by name
+        // rather than answered with 502 (P2-9b).
+        if system_ips.is_empty() {
+            // No system answer in hand: an IP literal or a dotless name, which the
+            // guard never resolves, and `OnlyEnableProxyScript`, which skips it.
+            rt.send_log(format!(
+                "[HTTP] {host}:{port} is not in the manifest, dialling it by name"
+            ));
+            upstream = dial_by_name(host, port).await;
+        } else {
+            // The guard already resolved this name through the OS resolver, so the
+            // very addresses it judged are the ones dialled: asking the OS again
+            // could yield a different answer, and a name that passed the guard
+            // would then be dialled somewhere the guard never saw.
+            rt.send_log(format!(
+                "[HTTP] {host}:{port} is not in the manifest, dialling the system answer {system_ips:?}"
+            ));
+            upstream = dial_upstream(
+                cfg,
+                &http1::candidate_endpoints(system_ips, port, &[]),
+                host,
+                port,
+            )
+            .await;
+        }
+    }
+    upstream
+}
+
+/// The 502 YARP answers with when the upstream never produced a response head,
+/// plus `HandleErrorAsync`'s body (shared by every forward attempt).
+#[allow(clippy::too_many_arguments)]
+async fn answer_no_response(
+    tcp: &mut TcpStream,
+    rt: &FwdRuntime,
+    req2: &http1::HttpRequest,
+    host: &str,
+    port: u16,
+    method: &str,
+    scheme: &str,
+    started: std::time::Instant,
+) {
+    // An upstream that accepts the request but stalls must not leave the client
+    // hanging either: answer 502 and close.
+    rt.send_log(format!("[HTTP] no response from {host}:{port}"));
+    // The failed forward is logged the way the original's middleware does it:
+    // the same responded-line, with the exception appended.
+    rt.send_log(format!(
+        "{}\nSystem.Net.Http.HttpRequestException: Response ended prematurely",
+        request_log_line(
+            method,
+            scheme,
+            req2.header("Host").unwrap_or(host),
+            &req2.path,
+            502,
+            started.elapsed(),
+        ),
+    ));
+    send_forwarder_error(
+        tcp,
+        http1::ForwarderError::RequestFailure,
+        "System.Net.Http.HttpRequestException: Response ended prematurely",
+        allow_private_network(req2),
+    )
+    .await;
+}
+
+/// Result of one upstream attempt.
+enum TransmitOutcome {
+    /// A response was read and relayed to the client.
+    Done { keep: bool, reusable: bool },
+    /// The upstream failed before a response head; nothing has been written to
+    /// the client yet, so a replayable request may be retried on a fresh
+    /// connection (what `SocketsHttpHandler` does for a stale pooled one).
+    NoResponse,
+    /// The client's body could not be pumped; the client leg is unusable.
+    ClientBroken,
 }
 
 /// Write the forwarded request and stream the answer back.
@@ -3897,7 +4125,7 @@ async fn transmit_http<S>(
     started: std::time::Instant,
     framing: Option<http1::BodyFraming>,
     http10: bool,
-) -> Result<(bool, bool), String>
+) -> Result<TransmitOutcome, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -3919,7 +4147,7 @@ where
         s.note_domain(host, sent);
     }
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
-        return Ok((false, false));
+        return Ok(TransmitOutcome::NoResponse);
     }
     if let Some(framing) = streamed {
         // The body may take minutes; the original sets no per-request body
@@ -3929,37 +4157,12 @@ where
             .is_err()
             || upstream.flush().await.is_err()
         {
-            return Ok((false, false));
+            return Ok(TransmitOutcome::ClientBroken);
         }
     }
     let mut head = match http1::read_response_head(upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
         Some(h) => h,
-        None => {
-            // An upstream that accepts the request but stalls must not leave the
-            // client hanging either: answer 502 and close.
-            rt.send_log(format!("[HTTP] no response from {host}:{port}"));
-            // The failed forward is logged the way the original's middleware does
-            // it: the same responded-line, with the exception appended.
-            rt.send_log(format!(
-                "{}\nSystem.Net.Http.HttpRequestException: Response ended prematurely",
-                request_log_line(
-                    method,
-                    scheme,
-                    req2.header("Host").unwrap_or(host),
-                    &req2.path,
-                    502,
-                    started.elapsed(),
-                ),
-            ));
-            send_forwarder_error(
-                tcp,
-                http1::ForwarderError::RequestFailure,
-                "System.Net.Http.HttpRequestException: Response ended prematurely",
-                allow_private_network(req2),
-            )
-            .await;
-            return Ok((false, false));
-        }
+        None => return Ok(TransmitOutcome::NoResponse),
     };
     apply_private_network_header(&mut head, allow_private_network(req2));
     // The upstream connection can go back to the pool only when the body has a
@@ -3976,7 +4179,7 @@ where
         // same for the original; before this branch the 101 was treated as a
         // bodyless response, which stripped `Upgrade` and closed the socket.
         if crate::mitm::write_upgrade_head(tcp, &head).await.is_err() {
-            return Ok((false, false));
+            return Ok(TransmitOutcome::ClientBroken);
         }
         rt.send_log(format!(
             "[HTTP] {method} {host} upgraded to {}",
@@ -3997,7 +4200,10 @@ where
             head.status,
             started.elapsed(),
         ));
-        return Ok((false, false));
+        return Ok(TransmitOutcome::Done {
+            keep: false,
+            reusable: false,
+        });
     }
     let keep = match http1::stream_response_body(upstream, tcp, &head, method).await {
         Ok((keep, moved)) => {
@@ -4020,5 +4226,5 @@ where
         head.status,
         started.elapsed(),
     ));
-    Ok((keep, reusable))
+    Ok(TransmitOutcome::Done { keep, reusable })
 }
