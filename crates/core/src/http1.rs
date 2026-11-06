@@ -64,25 +64,91 @@ impl HttpRequest {
 /// 100-continue`: a client that sends it waits for an interim response before
 /// transmitting the body (`git push` over HTTPS does this for large packs), so
 /// reading the body first would deadlock.
+///
+/// The head is bounded exactly as Kestrel bounds it (`KestrelServerLimits`,
+/// ASP.NET Core 8): request line 8 KiB, header section 32 KiB, 100 headers, and
+/// 30 s for the whole head. A request that breaks one of those is answered with
+/// the status Kestrel answers (`KestrelBadHttpRequestException`: 414, 431, 431,
+/// 408) before the connection closes - an invented 64 KiB cap answered nothing,
+/// which left the client with a connection error instead of the status.
 pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<HttpRequest> {
+    // `MaxRequestLineSize`: the request line, CRLF included, must fit here.
+    const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
+    // `MaxRequestHeadersTotalSize`: the header section after the request line.
+    const MAX_REQUEST_HEADERS_TOTAL_SIZE: usize = 32 * 1024;
+    // `MaxRequestHeaderCount`.
+    const MAX_REQUEST_HEADER_COUNT: usize = 100;
+    // `RequestHeadersTimeout`, covering the request line and every header - it
+    // starts at the request's first byte, not before.
+    const REQUEST_HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    // `KeepAliveTimeout`: how long an idle kept-alive connection waits for the next
+    // request. Kestrel closes it silently; only a request that began and then
+    // stalled earns the 408 above.
+    const KEEP_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
+    const URI_TOO_LONG: &[u8] =
+        b"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const HEADERS_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const HEADERS_TIMEOUT: &[u8] =
+        b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
     // Read until end of headers.
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut byte = [0u8; 1];
+    let mut deadline = tokio::time::Instant::now() + KEEP_ALIVE_TIMEOUT;
+    let mut head_started = false;
+    let mut line_complete = false;
+    let mut line_len = 0usize;
+    let mut headers_seen = 0usize;
     loop {
-        match stream.read(&mut byte).await {
-            Ok(0) => return None,
-            Ok(_) => {
-                buf.push(byte[0]);
-                if buf.ends_with(b"\r\n\r\n") {
-                    break;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, stream.read(&mut byte)).await {
+            Err(_) if head_started => {
+                let _ = stream.write_all(HEADERS_TIMEOUT).await;
+                let _ = stream.flush().await;
+                return None;
+            }
+            // The idle keep-alive window elapsed before a request began: Kestrel
+            // closes such a connection without answering it.
+            Err(_) => return None,
+            Ok(Ok(0)) | Ok(Err(_)) => return None,
+            Ok(Ok(_)) => {
+                if !head_started {
+                    head_started = true;
+                    deadline = tokio::time::Instant::now() + REQUEST_HEADERS_TIMEOUT;
                 }
-                if buf.len() > 65536 {
+                buf.push(byte[0]);
+                if !line_complete {
+                    if buf.ends_with(b"\r\n") {
+                        line_complete = true;
+                        line_len = buf.len();
+                        if line_len > MAX_REQUEST_LINE_SIZE {
+                            let _ = stream.write_all(URI_TOO_LONG).await;
+                            let _ = stream.flush().await;
+                            return None;
+                        }
+                    } else if buf.len() > MAX_REQUEST_LINE_SIZE {
+                        let _ = stream.write_all(URI_TOO_LONG).await;
+                        let _ = stream.flush().await;
+                        return None;
+                    }
+                } else if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                } else if buf.ends_with(b"\r\n") {
+                    headers_seen += 1;
+                    if headers_seen > MAX_REQUEST_HEADER_COUNT {
+                        let _ = stream.write_all(HEADERS_TOO_LARGE).await;
+                        let _ = stream.flush().await;
+                        return None;
+                    }
+                }
+                if line_complete && buf.len() - line_len > MAX_REQUEST_HEADERS_TOTAL_SIZE {
+                    let _ = stream.write_all(HEADERS_TOO_LARGE).await;
+                    let _ = stream.flush().await;
                     return None;
                 }
             }
-            Err(_) => return None,
         }
     }
     let header_text = String::from_utf8_lossy(&buf).to_string();
@@ -1179,6 +1245,66 @@ mod tests {
         assert_eq!(head.status, 200);
     }
 
+    /// Kestrel's `MaxRequestLineSize` (8 KiB): an over-long request line is answered
+    /// 414 and the connection closes, rather than the client being left with a bare
+    /// connection error. `KestrelBadHttpRequestException` maps
+    /// `RequestLineTooLong` to `StatusCodes.Status414UriTooLong`.
+    #[tokio::test]
+    async fn an_overlong_request_line_is_answered_414() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        let path = "a".repeat(9000);
+        client
+            .write_all(format!("GET /{path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            "HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        assert!(task.await.unwrap().is_none());
+    }
+
+    /// `MaxRequestHeaderCount` (100) and `MaxRequestHeadersTotalSize` (32 KiB) both
+    /// answer 431 (`Status431RequestHeaderFieldsTooLarge`), like Kestrel.
+    #[tokio::test]
+    async fn a_header_section_over_the_limits_is_answered_431() {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        let mut request = String::from("GET / HTTP/1.1\r\nHost: example.com\r\n");
+        for i in 0..101 {
+            request.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        request.push_str("\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        assert!(task.await.unwrap().is_none());
+
+        // Few headers, but more than 32 KiB of them.
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        let value = "v".repeat(600);
+        let mut request = String::from("GET / HTTP/1.1\r\nHost: example.com\r\n");
+        for i in 0..60 {
+            request.push_str(&format!("X-Long{i}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        assert!(task.await.unwrap().is_none());
+    }
     #[tokio::test]
     async fn a_silent_upstream_is_abandoned_after_the_head_timeout() {
         // An upstream that accepts the connection and then never sends a byte
