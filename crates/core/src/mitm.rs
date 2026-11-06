@@ -1715,7 +1715,8 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
         if http1::is_excluded_header(key) && !key.eq_ignore_ascii_case("upgrade") {
             continue;
         }
-        out.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
+        let name = http1::canonical_header_name(key).unwrap_or(key.as_str());
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     if !head
         .headers

@@ -2680,6 +2680,67 @@ mod tests {
         );
     }
 
+    /// .NET canonicalizes known header names in both directions; unknown names
+    /// keep the casing they arrived with.
+    #[tokio::test]
+    async fn known_header_names_are_canonicalized_on_the_wire() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\netag: \"x\"\r\nx-custom: v\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nuser-agent: vv\r\nx-custom: vv\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("\r\nContent-Type: text/plain\r\n"), "{text}");
+        assert!(text.contains("\r\nETag: \"x\"\r\n"), "{text}");
+        assert!(text.contains("\r\nx-custom: v\r\n"), "{text}");
+        task.await.unwrap().unwrap();
+        let head = seen.await.unwrap();
+        assert!(head.contains("\r\nUser-Agent: vv\r\n"), "{head}");
+        assert!(head.contains("\r\nx-custom: vv\r\n"), "{head}");
+    }
+
     /// An origin response header above 0x7F cannot be written by Kestrel, which
     /// replaces the whole response with its own empty 500.
     #[tokio::test]

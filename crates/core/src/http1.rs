@@ -704,7 +704,8 @@ pub fn write_request_head_version(
         let kl = k.to_lowercase();
         if kl == "upgrade" {
             if upgrade.is_some() {
-                out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+                let name = canonical_header_name(k).unwrap_or(k.as_str());
+                out.extend_from_slice(format!("{name}: {v}\r\n").as_bytes());
             }
             continue;
         }
@@ -744,7 +745,8 @@ pub fn write_request_head_version(
             out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
             continue;
         }
-        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        let name = canonical_header_name(k).unwrap_or(k.as_str());
+        out.extend_from_slice(format!("{name}: {v}\r\n").as_bytes());
     }
     if !has_host {
         out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
@@ -1116,6 +1118,109 @@ pub fn request_has_non_ascii_header(req: &HttpRequest) -> bool {
     })
 }
 
+/// .NET's `KnownHeaders` spellings: any casing of a known header is stored and
+/// re-serialized under this name (HttpClient canonicalizes both what it parses
+/// and what YARP hands it); unknown headers keep the casing they arrived with.
+pub fn canonical_header_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "accept" => "Accept",
+        "accept-charset" => "Accept-Charset",
+        "accept-encoding" => "Accept-Encoding",
+        "accept-language" => "Accept-Language",
+        "accept-patch" => "Accept-Patch",
+        "accept-ranges" => "Accept-Ranges",
+        "access-control-allow-credentials" => "Access-Control-Allow-Credentials",
+        "access-control-allow-headers" => "Access-Control-Allow-Headers",
+        "access-control-allow-methods" => "Access-Control-Allow-Methods",
+        "access-control-allow-origin" => "Access-Control-Allow-Origin",
+        "access-control-expose-headers" => "Access-Control-Expose-Headers",
+        "access-control-max-age" => "Access-Control-Max-Age",
+        "age" => "Age",
+        "allow" => "Allow",
+        "alt-svc" => "Alt-Svc",
+        "alt-used" => "Alt-Used",
+        "authorization" => "Authorization",
+        "cache-control" => "Cache-Control",
+        "connection" => "Connection",
+        "content-disposition" => "Content-Disposition",
+        "content-encoding" => "Content-Encoding",
+        "content-language" => "Content-Language",
+        "content-length" => "Content-Length",
+        "content-location" => "Content-Location",
+        "content-md5" => "Content-MD5",
+        "content-range" => "Content-Range",
+        "content-security-policy" => "Content-Security-Policy",
+        "content-type" => "Content-Type",
+        "cookie" => "Cookie",
+        "cookie2" => "Cookie2",
+        "date" => "Date",
+        "etag" => "ETag",
+        "expect" => "Expect",
+        "expect-ct" => "Expect-CT",
+        "expires" => "Expires",
+        "from" => "From",
+        "grpc-encoding" => "grpc-encoding",
+        "grpc-message" => "grpc-message",
+        "grpc-status" => "grpc-status",
+        "host" => "Host",
+        "if-match" => "If-Match",
+        "if-modified-since" => "If-Modified-Since",
+        "if-none-match" => "If-None-Match",
+        "if-range" => "If-Range",
+        "if-unmodified-since" => "If-Unmodified-Since",
+        "keep-alive" => "Keep-Alive",
+        "last-modified" => "Last-Modified",
+        "link" => "Link",
+        "location" => "Location",
+        "max-forwards" => "Max-Forwards",
+        "origin" => "Origin",
+        "p3p" => "P3P",
+        "pragma" => "Pragma",
+        "proxy-authenticate" => "Proxy-Authenticate",
+        "proxy-authorization" => "Proxy-Authorization",
+        "proxy-connection" => "Proxy-Connection",
+        "proxy-support" => "Proxy-Support",
+        "range" => "Range",
+        "referer" => "Referer",
+        "referrer-policy" => "Referrer-Policy",
+        "refresh" => "Refresh",
+        "retry-after" => "Retry-After",
+        "sec-websocket-accept" => "Sec-WebSocket-Accept",
+        "sec-websocket-extensions" => "Sec-WebSocket-Extensions",
+        "sec-websocket-key" => "Sec-WebSocket-Key",
+        "sec-websocket-protocol" => "Sec-WebSocket-Protocol",
+        "sec-websocket-version" => "Sec-WebSocket-Version",
+        "server" => "Server",
+        "server-timing" => "Server-Timing",
+        "set-cookie" => "Set-Cookie",
+        "set-cookie2" => "Set-Cookie2",
+        "strict-transport-security" => "Strict-Transport-Security",
+        "te" => "TE",
+        "trailer" => "Trailer",
+        "transfer-encoding" => "Transfer-Encoding",
+        "tsv" => "TSV",
+        "upgrade" => "Upgrade",
+        "upgrade-insecure-requests" => "Upgrade-Insecure-Requests",
+        "user-agent" => "User-Agent",
+        "vary" => "Vary",
+        "via" => "Via",
+        "warning" => "Warning",
+        "www-authenticate" => "WWW-Authenticate",
+        "x-aspnet-version" => "X-AspNet-Version",
+        "x-cache" => "X-Cache",
+        "x-content-duration" => "X-Content-Duration",
+        "x-content-type-options" => "X-Content-Type-Options",
+        "x-frame-options" => "X-Frame-Options",
+        "x-msedge-ref" => "X-MSEdge-Ref",
+        "x-powered-by" => "X-Powered-By",
+        "x-request-id" => "X-Request-ID",
+        "x-ua-compatible" => "X-UA-Compatible",
+        "x-xss-protection" => "X-XSS-Protection",
+        _ => return None,
+    })
+}
+
 /// YARP's `RequestUtilities._headersToExclude`: hop-by-hop and proxy-only
 /// headers that are copied on neither the request nor the response leg.
 pub(crate) fn is_excluded_header(name: &str) -> bool {
@@ -1335,7 +1440,8 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if is_excluded_header(&kl) && kl != "transfer-encoding" {
             continue;
         }
-        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        let name = canonical_header_name(k).unwrap_or(k.as_str());
+        out.extend_from_slice(format!("{name}: {v}\r\n").as_bytes());
     }
     // Kestrel requires `Content-Length: 0` on 205; a zero value was stripped by
     // the loop above, so it is re-added here (a non-zero length is kept).
@@ -3392,6 +3498,16 @@ mod tests {
         ] {
             assert_eq!(outbound_path_absolute(raw), expected, "raw: {raw:?}");
         }
+    }
+
+    #[test]
+    fn known_header_names_are_canonicalized() {
+        assert_eq!(canonical_header_name("user-agent"), Some("User-Agent"));
+        assert_eq!(canonical_header_name("USER-AGENT"), Some("User-Agent"));
+        assert_eq!(canonical_header_name("etag"), Some("ETag"));
+        assert_eq!(canonical_header_name("x-request-id"), Some("X-Request-ID"));
+        assert_eq!(canonical_header_name("grpc-status"), Some("grpc-status"));
+        assert_eq!(canonical_header_name("x-custom-header"), None);
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.
