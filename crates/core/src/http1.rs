@@ -1632,23 +1632,22 @@ async fn stream_exact_n<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
 /// like the original `ConnectCallback`.
 pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The error name the original writes into a failed forward, the subset of YARP's
-/// `ForwarderError` this program can reach. `ExceptionUtilities.GetForwarderError`
-/// classifies an exception thrown before any response started as
-/// `RequestFailure` - which is every dial, handshake and no-answer case here,
-/// because the original dials inside `ConnectCallback` and `HttpClient.SendAsync`
-/// is what surfaces those failures.
+/// The error name the original writes into a failed forward, from YARP's own
+/// `ForwarderError` enum. A failure before any response started is
+/// `ForwarderError.Request` (502); a failure while copying the response head is
+/// `ForwarderError.ResponseHeaders` (502 as well). The middleware writes
+/// `{error}:{exception.Message}` onto the status YARP already set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwarderError {
-    RequestFailure,
-    ResponseFailure,
+    Request,
+    ResponseHeaders,
 }
 
 impl std::fmt::Display for ForwarderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            ForwarderError::RequestFailure => "RequestFailure",
-            ForwarderError::ResponseFailure => "ResponseFailure",
+            ForwarderError::Request => "Request",
+            ForwarderError::ResponseHeaders => "ResponseHeaders",
         })
     }
 }
@@ -1657,8 +1656,11 @@ impl std::fmt::Display for ForwarderError {
 /// on the response, and `HttpReverseProxyMiddleware.HandleErrorAsync` (L252-L255)
 /// writes `$"{ForwarderError}:{exception message}"` as the body - no content type,
 /// no `Content-Length`, and the connection then closes, so the client reads to the
-/// end. `message` is the exception text the original would have carried; this
-/// program supplies its own, so only the shape and the name match.
+/// end. `message` is the `Exception.Message` SocketsHttpHandler would have
+/// carried: a connect exhaustion appends the destination authority, an SSL
+/// failure uses its own text, and a connection that dies before the response
+/// head is the generic send failure. A few Lite-only causes have no original
+/// counterpart and use the nearest equivalent.
 pub fn forwarder_error(error: ForwarderError, message: &str, pna: bool) -> Vec<u8> {
     let pna = if pna {
         "Access-Control-Allow-Private-Network: true\r\n"
@@ -1839,8 +1841,8 @@ mod tests {
     #[test]
     fn a_failed_forward_carries_the_original_error_body() {
         let answer = forwarder_error(
-            ForwarderError::RequestFailure,
-            "System.AggregateException: Could not find any IP that can be successfully connected.",
+            ForwarderError::Request,
+            "Could not find any IP that can be successfully connected. (example.test:443)",
             false,
         );
         let text = String::from_utf8(answer).unwrap();
@@ -1853,7 +1855,7 @@ mod tests {
         );
         assert_eq!(
             text.rsplit("\r\n\r\n").next().unwrap(),
-            "RequestFailure:System.AggregateException: Could not find any IP that can be successfully connected."
+            "Request:Could not find any IP that can be successfully connected. (example.test:443)"
         );
     }
 
@@ -1861,12 +1863,8 @@ mod tests {
     /// 502 it writes for a failed forward carries it too.
     #[test]
     fn a_failed_forward_carries_the_private_network_header_when_asked() {
-        let text = String::from_utf8(forwarder_error(
-            ForwarderError::RequestFailure,
-            "boom",
-            true,
-        ))
-        .unwrap();
+        let text =
+            String::from_utf8(forwarder_error(ForwarderError::Request, "boom", true)).unwrap();
         assert!(
             text.starts_with(
                 "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Private-Network: true\r\n"

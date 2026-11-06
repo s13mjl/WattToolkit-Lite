@@ -1307,12 +1307,12 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 // A streamed body cannot be handed to a second connection: the
                 // bytes are gone once anything was written.
                 if !retry_response || !replayable {
+                    // A dead reused connection before the response head is the
+                    // same HttpClient failure as any other transport error.
                     write_forwarder_error(
                         write_half,
-                        http1::ForwarderError::RequestFailure,
-                        &format!(
-                            "System.Net.Http.HttpRequestException: {failure:?} on the reused connection"
-                        ),
+                        http1::ForwarderError::Request,
+                        "An error occurred while sending the request.",
                         crate::fwd::allow_private_network(req),
                     )
                     .await;
@@ -1503,17 +1503,22 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         Err(_) => {
             // The specific cause was logged where it was detected; what matters
             // for the client is an explicit 502 instead of a hung connection.
+            // HttpClient surfaces the ConnectCallback's aggregate with the
+            // destination authority appended: `{message} ({host}:{port})`.
+            let message = format!(
+                "Could not find any IP that can be successfully connected. ({host}:{port})"
+            );
             write_forwarder_error(
                 write_half,
-                http1::ForwarderError::RequestFailure,
-                "System.AggregateException: Could not find any IP that can be successfully connected.",
+                http1::ForwarderError::Request,
+                &message,
                 crate::fwd::allow_private_network(req),
             )
             .await;
             // The same line the original writes, with the exception it carried
             // appended (`RequestLoggingMiddleware` L53/L57).
             rt.send_log(format!(
-                "{}\nSystem.AggregateException: Could not find any IP that can be successfully connected.",
+                "{}\n{message}",
                 crate::fwd::request_log_line(
                     &req.method,
                     "https",
@@ -2827,7 +2832,7 @@ mod tests {
     }
 
     /// A dial that never completes a handshake is answered with the original's
-    /// 502 shape - `HandleErrorAsync`'s `RequestFailure:{exception}` body - instead
+    /// 502 shape - `HandleErrorAsync`'s `Request:{exception.Message}` body - instead
     /// of a hung or silently closed connection.
     #[tokio::test]
     async fn a_failed_decrypted_dial_answers_the_originals_502() {
@@ -2845,8 +2850,8 @@ mod tests {
             .unwrap();
         let answer = read_until(&mut tls, None).await;
         let expected = http1::forwarder_error(
-            http1::ForwarderError::RequestFailure,
-            "System.AggregateException: Could not find any IP that can be successfully connected.",
+            http1::ForwarderError::Request,
+            "Could not find any IP that can be successfully connected. (upstream.test:443)",
             false,
         );
         // The two `Date` values are stamped independently (and may differ by a

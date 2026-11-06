@@ -3121,11 +3121,12 @@ mod tests {
             answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
             "unexpected answer: {answer}"
         );
-        // The body is the original's `{ForwarderError}:{exception message}`.
+        // The body is the original's `{ForwarderError}:{exception message}`; the
+        // HttpClient-wrapped connect failure carries the destination authority.
         assert!(
-            answer.ends_with(
-                "RequestFailure:System.AggregateException: Could not find any IP that can be successfully connected."
-            ),
+            answer.ends_with(&format!(
+                "Request:Could not find any IP that can be successfully connected. (127.0.0.2:{upstream_port})"
+            )),
             "unexpected answer: {answer}"
         );
     }
@@ -3874,10 +3875,14 @@ async fn handle_http_body(
     let mut upstream = match upstream {
         Some(s) => s,
         None => {
+            // HttpClient surfaces the ConnectCallback's aggregate with the
+            // destination authority appended: `{message} ({host}:{port})`.
             send_forwarder_error(
                 tcp,
-                http1::ForwarderError::RequestFailure,
-                "System.AggregateException: Could not find any IP that can be successfully connected.",
+                http1::ForwarderError::Request,
+                &format!(
+                    "Could not find any IP that can be successfully connected. ({host}:{port})"
+                ),
                 allow_private_network(&req2),
             )
             .await;
@@ -3896,8 +3901,8 @@ async fn handle_http_body(
             Err(_) => {
                 send_forwarder_error(
                     tcp,
-                    http1::ForwarderError::RequestFailure,
-                    "System.Net.Http.HttpRequestException: The requested URI host is not a valid DNS name.",
+                    http1::ForwarderError::Request,
+                    "The requested URI host is not a valid DNS name.",
                     allow_private_network(&req2),
                 )
                 .await;
@@ -3951,8 +3956,8 @@ async fn handle_http_body(
                 rt.send_log(format!("[HTTP] {host}:{port} TLS handshake failed"));
                 send_forwarder_error(
                     tcp,
-                    http1::ForwarderError::RequestFailure,
-                    "System.Security.Authentication.AuthenticationException: The SSL connection could not be established, see inner exception.",
+                    http1::ForwarderError::Request,
+                    "The SSL connection could not be established, see inner exception.",
                     allow_private_network(&req2),
                 )
                 .await;
@@ -4116,8 +4121,10 @@ async fn answer_no_response(
     rt.send_log(format!("[HTTP] no response from {host}:{port}"));
     // The failed forward is logged the way the original's middleware does it:
     // the same responded-line, with the exception appended.
+    // HttpClient wraps a connection that dies before the response head in
+    // `HttpRequestException("An error occurred while sending the request.")`.
     rt.send_log(format!(
-        "{}\nSystem.Net.Http.HttpRequestException: Response ended prematurely",
+        "{}\nAn error occurred while sending the request.",
         request_log_line(
             method,
             scheme,
@@ -4129,8 +4136,8 @@ async fn answer_no_response(
     ));
     send_forwarder_error(
         tcp,
-        http1::ForwarderError::RequestFailure,
-        "System.Net.Http.HttpRequestException: Response ended prematurely",
+        http1::ForwarderError::Request,
+        "An error occurred while sending the request.",
         allow_private_network(req2),
     )
     .await;
