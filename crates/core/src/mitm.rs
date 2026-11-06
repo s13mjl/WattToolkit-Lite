@@ -611,13 +611,12 @@ async fn send_h2_response_head(
         }
         builder = builder.header(name.as_str(), value.as_str());
     }
-    if bodyless {
-        if let Some(cl) = content_length {
-            // `HttpTransformer`: drop `Content-Length: 0` from bodyless statuses;
-            // a HEAD response keeps the length it advertises.
-            if method.eq_ignore_ascii_case("HEAD") || !(status_bodyless && cl.trim() == "0") {
-                builder = builder.header("content-length", cl);
-            }
+    if let Some(cl) = content_length {
+        // `HttpTransformer`: copy the origin's `Content-Length`, dropping only a
+        // zero length on 1xx/204/205. A 304 keeps its resource length, and a
+        // HEAD response keeps the length it advertises.
+        if !(http1::drops_zero_content_length(head.status) && cl.trim() == "0") {
+            builder = builder.header("content-length", cl);
         }
     }
     if !head
@@ -3372,6 +3371,14 @@ mod tests {
         let (response, _) = send.send_request(request, true).unwrap();
         let response = response.await.unwrap();
         assert_eq!(response.status(), 200);
+        // YARP copies the origin's Content-Length onto the downstream response.
+        assert_eq!(
+            response
+                .headers()
+                .get("content-length")
+                .map(|v| v.to_str().unwrap()),
+            Some("2")
+        );
         let mut body = response.into_body();
         let mut data = Vec::new();
         while let Some(chunk) = body.data().await {

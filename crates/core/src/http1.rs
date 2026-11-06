@@ -873,6 +873,14 @@ pub fn connection_header(http10: bool, client_close: bool) -> Option<&'static st
     }
 }
 
+/// YARP's `HttpTransformer.IsBodylessStatusCode`, i.e. the statuses whose
+/// `Content-Length: 0` is removed from the forwarded response: 1xx, 204 and
+/// 205. A 304 is deliberately absent - its length is resource metadata and is
+/// forwarded even when zero.
+pub(crate) fn drops_zero_content_length(status: u16) -> bool {
+    (100..200).contains(&status) || status == 204 || status == 205
+}
+
 /// YARP's `RequestUtilities._headersToExclude`: hop-by-hop and proxy-only
 /// headers that are copied on neither the request nor the response leg.
 pub(crate) fn is_excluded_header(name: &str) -> bool {
@@ -1082,9 +1090,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if kl == "content-length" && chunked {
             continue;
         }
-        // YARP removes only a *zero* Content-Length from a bodyless status; a
-        // non-zero one (a 304's resource length, for example) is forwarded.
-        if kl == "content-length" && status_bodyless && v.trim() == "0" {
+        // YARP's `IsBodylessStatusCode` covers 1xx/204/205 only, and only a
+        // *zero* Content-Length is removed; a 304 keeps its resource length
+        // (zero included).
+        if kl == "content-length" && drops_zero_content_length(head.status) && v.trim() == "0" {
             continue;
         }
         // YARP's excluded set; chunked framing is re-added by the branch above.
@@ -2032,9 +2041,8 @@ mod tests {
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
     }
 
-    /// YARP strips only a zero `Content-Length` from bodyless statuses; a 304
-    /// keeps the resource length the origin advertised (Kestrel probe: 304 with
-    /// `Content-Length: 5` is sent as-is).
+    /// A 304 keeps the resource length the origin advertised (Kestrel probe:
+    /// 304 with `Content-Length: 5` is sent as-is).
     #[tokio::test]
     async fn a_304_response_keeps_a_nonzero_content_length() {
         let mut reader: &[u8] = b"";
@@ -2046,6 +2054,22 @@ mod tests {
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
         assert!(text.contains("\r\nContent-Length: 5\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+    }
+
+    /// 304 is not in `IsBodylessStatusCode`, so even a zero length is the
+    /// resource's metadata and stays on the forwarded response.
+    #[tokio::test]
+    async fn a_304_response_keeps_a_zero_content_length() {
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let head = response_head(304, &[("Content-Length", "0")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
         assert!(text.ends_with("\r\n\r\n"), "{text}");
     }
 
