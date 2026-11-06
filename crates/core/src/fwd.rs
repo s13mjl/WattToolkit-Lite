@@ -2853,6 +2853,65 @@ mod tests {
         upstream_task.await.unwrap();
     }
 
+    /// An HTTP/1.0 client's chunked body cannot be forwarded chunked: .NET
+    /// buffers the content and sends it with a Content-Length.
+    #[tokio::test]
+    async fn an_http10_chunked_body_is_forwarded_with_a_length() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut body = [0u8; 5];
+            sock.read_exact(&mut body).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            (String::from_utf8_lossy(&head).to_string(), body)
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{}/x HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        task.await.unwrap().unwrap();
+        let (head, body) = seen.await.unwrap();
+        assert!(head.starts_with("POST /x HTTP/1.0\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Length: 5\r\n"), "{head}");
+        assert!(!head.to_lowercase().contains("transfer-encoding"), "{head}");
+        assert_eq!(&body, b"hello");
+    }
+
     /// An origin response header above 0x7F cannot be written by Kestrel, which
     /// replaces the whole response with its own empty 500.
     #[tokio::test]
@@ -4711,7 +4770,7 @@ async fn transmit_http<S>(
     method: &str,
     scheme: &str,
     started: std::time::Instant,
-    framing: Option<http1::BodyFraming>,
+    mut framing: Option<http1::BodyFraming>,
     http10: bool,
     client_close: bool,
 ) -> Result<TransmitOutcome, String>
@@ -4726,6 +4785,17 @@ where
         outbound.path = http1::outbound_path_absolute(&req2.path);
         outbound
     };
+    // HTTP/1.0 cannot carry chunked coding: SocketsHttpHandler buffers the
+    // content and sends it with a Content-Length instead.
+    let mut prebuffered: Option<Vec<u8>> = None;
+    if http10 && framing == Some(http1::BodyFraming::Chunked) {
+        let bytes = match http1::read_chunked_body(tcp).await {
+            Ok(bytes) => bytes,
+            Err(()) => return Ok(TransmitOutcome::ClientBroken),
+        };
+        framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
+        prebuffered = Some(bytes);
+    }
     let (wire, streamed) = match framing {
         None => (
             http1::write_request_version(&outbound, host, port, false, http10, false),
@@ -4754,7 +4824,13 @@ where
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
         return Ok(TransmitOutcome::NoResponse);
     }
-    if let Some(framing) = streamed {
+    if let Some(bytes) = prebuffered {
+        // The request body was read from the client before the head; it goes
+        // out as one length-delimited write.
+        if upstream.write_all(&bytes).await.is_err() || upstream.flush().await.is_err() {
+            return Ok(TransmitOutcome::NoResponse);
+        }
+    } else if let Some(framing) = streamed {
         // The body may take minutes; the original sets no per-request body
         // timeout, so only the head above is bounded.
         if http1::pump_request_body(tcp, upstream, framing)

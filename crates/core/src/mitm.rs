@@ -913,7 +913,18 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         outbound.path = http1::outbound_origin_path(&req.path);
         outbound
     };
-    let head_wire = match body.framing() {
+    // HTTP/1.0 cannot carry chunked coding: SocketsHttpHandler buffers the
+    // content and sends it with a Content-Length instead.
+    let mut framing = body.framing();
+    let mut prebuffered: Option<Vec<u8>> = None;
+    if http10 && matches!(&body, BodySource::Streamed(http1::BodyFraming::Chunked)) {
+        let bytes = http1::read_chunked_body(client)
+            .await
+            .map_err(|_| AttemptFailure::Write)?;
+        framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
+        prebuffered = Some(bytes);
+    }
+    let head_wire = match framing {
         None => http1::write_request_version(&outbound, host, port, false, http10, te_trailers),
         Some(framing) => http1::write_request_head_version(
             &outbound,
@@ -940,10 +951,20 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     }
     // No deadline on the body itself: an upload may legitimately take minutes,
     // and the original sets no per-request body timeout either.
-    let pumped = match body {
-        BodySource::Buffered => Ok(()),
-        BodySource::Streamed(framing) => http1::pump_request_body(client, stream, framing).await,
-        BodySource::H2 { mode, reader } => http1::pump_stream_body(reader, stream, mode).await,
+    let pumped = match prebuffered {
+        Some(bytes) => stream
+            .write_all(&bytes)
+            .await
+            .map_err(|_| AttemptFailure::Write),
+        None => match body {
+            BodySource::Buffered => Ok(()),
+            BodySource::Streamed(framing) => http1::pump_request_body(client, stream, framing)
+                .await
+                .map_err(|_| AttemptFailure::Write),
+            BodySource::H2 { mode, reader } => http1::pump_stream_body(reader, stream, mode)
+                .await
+                .map_err(|_| AttemptFailure::Write),
+        },
     };
     if pumped.is_err() || stream.flush().await.is_err() {
         return Err(AttemptFailure::Write);

@@ -542,6 +542,15 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
+/// Buffer a chunked body completely: .NET cannot chunk over HTTP/1.0, so
+/// SocketsHttpHandler reads the whole content and sends a `Content-Length`.
+#[allow(clippy::result_unit_err)]
+pub async fn read_chunked_body<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
+    let mut body = Vec::new();
+    relay_chunked_decoded(reader, &mut body, None).await?;
+    Ok(body)
+}
+
 /// How a body that arrives unframed (HTTP/2 DATA frames) is written to an
 /// HTTP/1.1 upstream: with the declared length when the client sent one, otherwise
 /// chunked - what YARP does when it forwards an HTTP/2 request to an HTTP/1.1
