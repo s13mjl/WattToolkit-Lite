@@ -274,6 +274,25 @@ mod tests {
         assert_eq!(back[0].three_state_enable, Some(false));
     }
 
+    /// The live manifest must also survive `manifest::build`, the path the proxy
+    /// runs at startup. Ignored for the same offline-suite reason.
+    #[test]
+    #[ignore = "network"]
+    fn the_live_manifest_builds_a_tree() {
+        let groups = fetch().unwrap();
+        let tree = crate::manifest::build(&groups, "127.0.0.1");
+        assert!(!tree.is_empty(), "the API manifest built an empty tree");
+        assert!(
+            tree.iter().all(|node| !node.patterns().is_empty()),
+            "a top-level node without patterns"
+        );
+        assert!(
+            tree.iter()
+                .any(|node| node.config().alias.is_some() || !node.config().ips.is_empty()),
+            "no local entry with an address or alias"
+        );
+    }
+
     /// Live check of the real endpoint and the `ureq` call path; ignored so the
     /// suite never depends on the network. Run with
     /// `cargo test -p wtlite-core -- --ignored`.

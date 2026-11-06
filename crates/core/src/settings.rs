@@ -338,5 +338,20 @@ mod tests {
             "{xml}"
         );
         assert!(xml.contains("<LogonTrigger>"), "{xml}");
+
+        // Values that would break the document are escaped.
+        let escaped = super::boot_task_xml(
+            std::path::Path::new(r"C:\a&b\x.exe"),
+            std::path::Path::new(r"C:\a&b"),
+            r"DOM<AIN\user",
+        );
+        assert!(
+            escaped.contains(r"<Command>C:\a&amp;b\x.exe</Command>"),
+            "{escaped}"
+        );
+        assert!(
+            escaped.contains(r"<UserId>DOM&lt;AIN\user</UserId>"),
+            "{escaped}"
+        );
     }
 }
