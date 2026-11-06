@@ -1594,6 +1594,20 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 te_trailers,
             )
             .await;
+            // A dial that never adopted a connection left a streamed body
+            // unread; drain it so the 502 can keep the connection. A NoResponse
+            // body was pumped already and must not be read again.
+            let body_drained = match &outcome {
+                Ok(_) | Err(UpstreamFailure::NoResponse) => true,
+                Err(UpstreamFailure::Connect) => match &body {
+                    BodySource::Streamed(framing) => {
+                        http1::drain_request_body(write_half, Some(*framing))
+                            .await
+                            .is_ok()
+                    }
+                    _ => true,
+                },
+            };
             return finish_response(
                 write_half,
                 req,
@@ -1606,11 +1620,23 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 outcome,
                 http10,
                 client_close,
-                bodyless,
+                body_drained,
             )
             .await;
         }
     }
+    // A dial that never adopted a connection left a streamed body unread;
+    // drain it so the 502 can keep the connection. A NoResponse body was
+    // pumped already and must not be read again.
+    let body_drained = match &outcome {
+        Ok(_) | Err(UpstreamFailure::NoResponse) => true,
+        Err(UpstreamFailure::Connect) => match &body {
+            BodySource::Streamed(framing) => http1::drain_request_body(write_half, Some(*framing))
+                .await
+                .is_ok(),
+            _ => true,
+        },
+    };
     finish_response(
         write_half,
         req,
@@ -1623,7 +1649,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         outcome,
         http10,
         client_close,
-        bodyless,
+        body_drained,
     )
     .await
 }
@@ -2709,9 +2735,13 @@ mod tests {
         };
         let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
         let mut tls = connector.connect(name, client).await.unwrap();
-        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
+        // The 502 now keeps an HTTP/1.1 connection open (bodies are drained like
+        // Kestrel drains them); ask for a close so the helper's task ends.
+        tls.write_all(
+            format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
         // Read the response head. rustls reports the server's plain close as
         // `UnexpectedEof` (no `close_notify`), so both ends of a read are treated as
         // "nothing more to read": what the test needs is the status line it already
