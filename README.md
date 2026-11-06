@@ -27,7 +27,7 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
 - **网络检测**：NAT、DoH 延迟（阿里云 / DNSPod / Google）、IPv6、默认域名连接测试（绿/橙/红 三级）
 - **设置**：通用（开机自启、启动时最小化、显示托盘图标、GPU）/ 加速（默认模式、二级代理等）/ 关于
 - **系统托盘**：点击窗口关闭按钮隐藏到托盘（加速继续运行），托盘单击 / 双击 / 菜单均可恢复窗口；关闭“显示托盘图标”后关闭窗口将直接退出
-- 代理日志、流量统计
+- 代理日志、流量统计、加速时长（状态栏）
 
 ## 与原项目的差异（按需求裁剪）
 
@@ -41,11 +41,11 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
 | 平台 | 仅 Windows |
 | 根证书密钥 | ECDSA P-256（原为 RSA 2048；浏览器同样信任） |
 | HTTP 版本 | 客户端到本地 MITM 支持 HTTP/2（ALPN h2，HTTP/1.1 回退）；上游为 HTTP/1.1 —— 原版 `ConnectCallback` 的 `SslClientAuthenticationOptions` 不设置 `ApplicationProtocols`（不发 ALPN），`EnableMultipleHttp2Connections` 实际不生效，上游同为 h1；HTTP/3 未复现（原版也不提供 h3 接入） |
-| 加速项目数据 | 离线内置（原为服务器 API + 登录）；优先读取本地缓存 LOCAL_ACCELERATE.json，缺失时使用内置清单 |
+| 加速项目数据 | 优先请求官方 API（匿名），成功即写入本地缓存；随后回退本地缓存、原版 `LOCAL_ACCELERATE.json`（只读）与内置清单；登录仍不实现 |
 | DNS 拦截驱动 | 缺失 WinDivert 时该模式提示不可用，其余三种模式正常（优雅降级） |
 | 界面框架 | 原生 Win32 公共控件 + GDI（原为 Avalonia，上一版为 eframe/egui）；无 GPU / WebView / UI 框架运行时，release 实测工作集约 16 MB、私有内存约 3 MB |
 | GPU 设置 | 设置项保留，但原生 GDI 渲染不使用 GPU |
-| 程序启动时自动运行加速 | 设置项保留，但不会在启动时自动开启（避免登录时意外改动 hosts / 系统代理） |
+| 程序启动时自动运行加速 | 已实现：登录自启使用计划任务（`-clt c -silence`）；设置开启后，程序启动时自动开始加速。默认关闭 |
 
 ## 构建
 
