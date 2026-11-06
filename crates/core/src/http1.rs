@@ -812,6 +812,19 @@ pub fn http_date(unix: u64) -> String {
     )
 }
 
+/// Kestrel's connection header for a locally generated response: an explicit
+/// close wins, an HTTP/1.0 client that asked for keep-alive gets the header,
+/// and an HTTP/1.1 client gets none.
+pub fn connection_header(http10: bool, client_close: bool) -> Option<&'static str> {
+    if client_close {
+        Some("close")
+    } else if http10 {
+        Some("keep-alive")
+    } else {
+        None
+    }
+}
+
 /// YARP's `RequestUtilities._headersToExclude`: hop-by-hop and proxy-only
 /// headers that are copied on neither the request nor the response leg.
 pub(crate) fn is_excluded_header(name: &str) -> bool {
@@ -1884,6 +1897,15 @@ mod tests {
             assert!(keep.0, "{method} {status}");
             assert!(writer.ends_with(b"\r\n\r\n"), "{method} {status}");
         }
+    }
+
+    /// Local responses follow the same connection-intent rule as Kestrel.
+    #[test]
+    fn the_local_connection_header_follows_the_client() {
+        assert_eq!(connection_header(false, true), Some("close"));
+        assert_eq!(connection_header(true, true), Some("close"));
+        assert_eq!(connection_header(true, false), Some("keep-alive"));
+        assert_eq!(connection_header(false, false), None);
     }
 
     /// Kestrel's connection-close rule depends on the request version:

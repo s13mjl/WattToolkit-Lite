@@ -205,7 +205,7 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         // it tests neither the path nor the method - while a proxied absolute PAC
         // fetch keeps its own branch below. Everything absolute is forwarded.
         if !is_absolute_http_target(&target) || is_pac_absolute_path(&target) {
-            let keep_alive = serve_pac(&mut tcp, &req, &rt).await?;
+            let keep_alive = serve_pac(&mut tcp, &req, &rt, http10, client_close).await?;
             if client_close || !keep_alive {
                 return Ok(());
             }
@@ -1877,6 +1877,10 @@ mod tests {
             answer.contains("\r\nLocation: https://store.steampowered.com/foo?x=1\r\n"),
             "unexpected answer: {answer}"
         );
+        assert!(
+            answer.contains("\r\nConnection: close\r\n"),
+            "unexpected answer: {answer}"
+        );
     }
 
     #[tokio::test]
@@ -2496,6 +2500,10 @@ mod tests {
             assert!(
                 answer.contains("FindProxyForURL"),
                 "unexpected answer for {line}: {answer}"
+            );
+            assert!(
+                answer.contains("\r\nConnection: close\r\n"),
+                "the client asked to close: {answer}"
             );
         }
     }
@@ -3526,6 +3534,8 @@ async fn serve_pac(
     tcp: &mut TcpStream,
     req: &http1::HttpRequest,
     rt: &FwdRuntime,
+    http10: bool,
+    client_close: bool,
 ) -> Result<bool, String> {
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
@@ -3544,8 +3554,11 @@ async fn serve_pac(
     } else {
         ""
     };
+    let connection = http1::connection_header(http10, client_close)
+        .map(|value| format!("Connection: {value}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 200 OK\r\n{pna}Date: {}\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{pna}Date: {}\r\n{connection}Content-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\n\r\n",
         http1::http_date_now(),
         body.len()
     );
@@ -3554,7 +3567,7 @@ async fn serve_pac(
         .map_err(|e| e.to_string())?;
     tcp.write_all(body).await.map_err(|e| e.to_string())?;
     tcp.flush().await.ok();
-    Ok(true)
+    Ok(!client_close)
 }
 
 /// Absolute-URI HTTP request whose body is already in `req.body`.
@@ -3658,9 +3671,12 @@ async fn handle_http_body(
         } else {
             ""
         };
+        let connection = http1::connection_header(http10, client_close)
+            .map(|value| format!("Connection: {value}\r\n"))
+            .unwrap_or_default();
         let head =
             format!(
-                "HTTP/1.1 302 Found\r\n{pna}Date: {}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 302 Found\r\n{pna}Date: {}\r\n{connection}Location: {location}\r\nContent-Length: 0\r\n\r\n",
                 http1::http_date_now()
             );
         tcp.write_all(head.as_bytes())
@@ -3772,8 +3788,11 @@ async fn handle_http_body(
             } else {
                 ""
             };
+            let connection = http1::connection_header(http10, client_close)
+                .map(|value| format!("Connection: {value}\r\n"))
+                .unwrap_or_default();
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\n{connection}Content-Type: text/plain; charset=utf-8\r\n\
                  Content-Length: {}\r\n\r\n",
                 http1::http_date_now(),
                 body.len()

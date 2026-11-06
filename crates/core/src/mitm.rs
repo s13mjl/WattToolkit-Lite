@@ -1137,15 +1137,20 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             } else {
                 ""
             };
+            let connection = http1::connection_header(http10, client_close)
+                .map(|value| format!("Connection: {value}\r\n"))
+                .unwrap_or_default();
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\n{connection}Content-Type: text/plain; charset=utf-8\r\n\
+                 Content-Length: {}\r\n\r\n",
                 http1::http_date_now(),
                 body.len()
             );
             let _ = write_half.write_all(head.as_bytes()).await;
             let _ = write_half.write_all(body.as_bytes()).await;
-            return false;
+            // The refusal carries a length, so Kestrel keeps the connection
+            // unless the client asked to close it.
+            return !client_close;
         }
     }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
@@ -3204,7 +3209,7 @@ mod tests {
             )
             .await
             .unwrap();
-        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost.\r\n\r\n")
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost.\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let answer = read_until(&mut tls, None).await;
