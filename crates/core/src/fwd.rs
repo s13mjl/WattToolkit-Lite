@@ -2154,6 +2154,101 @@ mod tests {
         assert!(answer.contains("FindProxyForURL"), "{answer}");
     }
 
+    /// The plain proxy leg relays a protocol upgrade (WebSocket): the 101 keeps
+    /// `Upgrade`/`Connection: Upgrade`, and from then on the two connections
+    /// are one pipe, exactly like YARP's handling on the original.
+    #[tokio::test]
+    async fn an_upgraded_plain_proxy_connection_becomes_a_pipe() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).await.unwrap();
+            sock.write_all(&buf).await.unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+        };
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let (server, _) = proxy.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        let request = format!(
+            "GET http://127.0.0.1:{}/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            up_addr.port()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut byte))
+                    .await
+                    .expect("no upgrade answer within 5s")
+                    .unwrap();
+            if read == 0 {
+                break;
+            }
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&head).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("Upgrade: websocket\r\n"), "{text}");
+        assert!(text.contains("Connection: Upgrade\r\n"), "{text}");
+
+        client.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut echo),
+        )
+        .await
+        .expect("the pipe did not carry the echo within 5s")
+        .unwrap();
+        assert_eq!(&echo, b"ping");
+
+        // The pipe ends when either side closes; the client is dropped first so
+        // the proxy task can observe EOF instead of waiting on this test.
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the upgraded leg did not finish within 5s")
+            .unwrap()
+            .unwrap();
+        let seen = seen.await.unwrap();
+        assert!(seen.contains("Upgrade: websocket\r\n"), "{seen}");
+        assert!(seen.contains("Connection: Upgrade\r\n"), "{seen}");
+    }
+
     #[tokio::test]
     async fn an_https_absolute_target_is_forwarded_instead_of_being_closed() {
         // An absolute-URI target is forwarded whatever its scheme: the redirect
@@ -3527,6 +3622,35 @@ where
             }
         };
     apply_private_network_header(&mut head, allow_private_network(req2));
+    if head.status == 101 {
+        // WebSocket (or another Upgrade protocol) over the plain proxy: relay
+        // the switching headers and then copy both directions. YARP does the
+        // same for the original; before this branch the 101 was treated as a
+        // bodyless response, which stripped `Upgrade` and closed the socket.
+        if crate::mitm::write_upgrade_head(tcp, &head).await.is_err() {
+            return Ok(());
+        }
+        rt.send_log(format!(
+            "[HTTP] {method} {host} upgraded to {}",
+            head.reason
+        ));
+        if let Ok((up, down)) = tokio::io::copy_bidirectional(tcp, &mut upstream).await {
+            let now = std::time::Instant::now();
+            let mut s = rt.stats.lock().unwrap();
+            s.on_flow(crate::proxy::FlowType::Read, up, now);
+            s.on_flow(crate::proxy::FlowType::Write, down, now);
+            s.note_domain(host, up + down);
+        }
+        rt.send_log(request_log_line(
+            method,
+            scheme,
+            req2.header("Host").unwrap_or(host),
+            &req2.path,
+            head.status,
+            started.elapsed(),
+        ));
+        return Ok(());
+    }
     let _keep = match http1::stream_response_body(&mut upstream, tcp, &head, method).await {
         Ok((keep, moved)) => {
             // Both directions on the client connection, like the original's

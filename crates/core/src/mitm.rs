@@ -1510,7 +1510,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
 /// Forward a 101 response head, keeping the `Upgrade` header and rewriting the
 /// hop-by-hop `Connection` value to `Upgrade` (the original YARP forwarder
 /// preserves the protocol switch).
-async fn write_upgrade_head<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
     writer: &mut W,
     head: &http1::ResponseHead,
 ) -> Result<(), ()> {
