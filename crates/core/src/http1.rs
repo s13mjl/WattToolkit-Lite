@@ -878,14 +878,15 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
     }
     let reason = sl.next().unwrap_or("").to_string();
     let mut headers = Vec::new();
-    let mut content_lengths: Vec<&str> = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        // Obs-fold, a colonless line, a non-token header name, a control byte in
-        // the value and conflicting lengths are all invalid responses for
-        // SocketsHttpHandler.
+        // Obs-fold, a colonless line, a non-token header name and a control
+        // byte in the value are invalid responses for SocketsHttpHandler. A
+        // malformed or duplicated Content-Length is *accepted* here because
+        // HttpClient accepts it too; YARP's copy into Kestrel rejects it later
+        // with the `ResponseHeaders` 502 (`invalid_content_length`).
         if line.starts_with(' ') || line.starts_with('\t') {
             return None;
         }
@@ -896,21 +897,7 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
         {
             return None;
         }
-        if name.eq_ignore_ascii_case("Content-Length") {
-            let length = value.trim();
-            if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            content_lengths.push(length);
-        }
         headers.push((name.to_string(), value.trim().to_string()));
-    }
-    if content_lengths.len() > 1
-        && !content_lengths
-            .windows(2)
-            .all(|window| window[0] == window[1])
-    {
-        return None;
     }
     Some(ResponseHead {
         status,
@@ -2102,6 +2089,29 @@ pub fn forwarder_error_keeps_alive(http10: bool, client_close: bool, bodyless: b
     !http10 && !client_close && bodyless
 }
 
+/// Kestrel's `Content-Length` setter (`ParseContentLength`) takes the joined
+/// `StringValues` and requires one non-negative integer, so duplicate or
+/// non-numeric lengths make YARP's header copy throw `ResponseHeaders`.
+pub fn invalid_content_length(head: &ResponseHead) -> Option<String> {
+    let values: Vec<&str> = head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    let joined = values.join(", ");
+    let digits = !joined.is_empty() && joined.bytes().all(|b| b.is_ascii_digit());
+    if values.len() == 1 && digits {
+        return None;
+    }
+    Some(format!(
+        "Invalid Content-Length: \"{joined}\". Value must be a positive integral number."
+    ))
+}
+
 /// Whether Kestrel would refuse to write this response: the headers YARP
 /// copies are Latin-1 decoded, and a character above 0x7F makes Kestrel
 /// replace the whole response with its own empty 500.
@@ -3218,14 +3228,13 @@ mod tests {
     /// relayed to the client (`read_response_head` yields nothing).
     #[tokio::test]
     async fn a_malformed_response_head_is_rejected() {
-        let cases: [&[u8]; 7] = [
+        let cases: [&[u8]; 6] = [
             b"HTTP/9.9 200 OK\r\n\r\n",
             b"HTTP/1.1 20 OK\r\n\r\n",
             b"HTTP/1.1 099 Nope\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nNoColonHere\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nX-Fold: 1\r\n continuation: x\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
         ];
         for wire in cases {
             let mut reader = wire;
@@ -3236,6 +3245,14 @@ mod tests {
                 "{wire:?}"
             );
         }
+        // A duplicated Content-Length parses (HttpClient accepts it too); the
+        // Kestrel header copy rejects it later.
+        let mut reader: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(invalid_content_length(&head).is_some());
     }
 
     /// `read_request` against a malformed head: the answer is Kestrel's 400 and
@@ -3621,6 +3638,30 @@ mod tests {
     fn an_asterisk_target_forwards_as_a_root_path() {
         assert_eq!(outbound_origin_path("*"), "/");
         assert_eq!(outbound_origin_path("/a%2Fb"), "/a%252Fb");
+    }
+
+    /// Kestrel's Content-Length setter takes the joined values and rejects
+    /// anything but one non-negative integer.
+    #[test]
+    fn invalid_content_length_values_are_rejected() {
+        let ok = response_head(200, &[("Content-Length", "5")]);
+        assert_eq!(invalid_content_length(&ok), None);
+        let zero = response_head(200, &[("Content-Length", "0")]);
+        assert_eq!(invalid_content_length(&zero), None);
+        let none = response_head(200, &[]);
+        assert_eq!(invalid_content_length(&none), None);
+        let abc = response_head(200, &[("Content-Length", "abc")]);
+        assert_eq!(
+            invalid_content_length(&abc).as_deref(),
+            Some("Invalid Content-Length: \"abc\". Value must be a positive integral number.")
+        );
+        let dup = response_head(200, &[("Content-Length", "5"), ("Content-Length", "6")]);
+        assert_eq!(
+            invalid_content_length(&dup).as_deref(),
+            Some("Invalid Content-Length: \"5, 6\". Value must be a positive integral number.")
+        );
+        let same = response_head(200, &[("Content-Length", "5"), ("Content-Length", "5")]);
+        assert!(invalid_content_length(&same).is_some());
     }
 
     #[test]

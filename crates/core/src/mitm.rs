@@ -1601,6 +1601,30 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             return keep;
         }
     };
+    if let Some(message) = http1::invalid_content_length(&head) {
+        // Kestrel's Content-Length setter rejects duplicate or non-numeric
+        // values while YARP copies the headers: a 502 before anything starts.
+        let keep = write_forwarder_error(
+            write_half,
+            http1::ForwarderError::ResponseHeaders,
+            &message,
+            crate::fwd::allow_private_network(req),
+            http10,
+            client_close,
+            bodyless,
+            req.method.eq_ignore_ascii_case("HEAD"),
+        )
+        .await;
+        rt.send_log(crate::fwd::request_log_line(
+            &req.method,
+            "https",
+            client_host(req, host),
+            &req.path,
+            502,
+            started.elapsed(),
+        ));
+        return keep;
+    }
     if http1::response_head_has_non_ascii(&head) {
         // Kestrel refuses to write the origin's header and replaces the whole
         // response with its own empty 500; nothing is relayed or pooled.
