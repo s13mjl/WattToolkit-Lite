@@ -2089,6 +2089,16 @@ pub fn forwarder_error_keeps_alive(http10: bool, client_close: bool, bodyless: b
     !http10 && !client_close && bodyless
 }
 
+/// Kestrel's HTTP/2 `:path` rules: origin-form only, except `*` for OPTIONS;
+/// CONNECT (extended CONNECT is off) and absolute/authority forms reset the
+/// stream with PROTOCOL_ERROR.
+pub fn h2_path_rejected(method: &str, path: &str) -> bool {
+    let asterisk = path == "*";
+    method == "CONNECT"
+        || (asterisk && method != "OPTIONS")
+        || (!asterisk && !path.starts_with('/'))
+}
+
 /// Kestrel's `Content-Length` setter (`ParseContentLength`) takes the joined
 /// `StringValues` and requires one non-negative integer, so duplicate or
 /// non-numeric lengths make YARP's header copy throw `ResponseHeaders`.
@@ -3662,6 +3672,20 @@ mod tests {
         );
         let same = response_head(200, &[("Content-Length", "5"), ("Content-Length", "5")]);
         assert!(invalid_content_length(&same).is_some());
+    }
+
+    /// Kestrel's h2 `:path` rules (probe): origin-form only, `*` for OPTIONS,
+    /// CONNECT/absolute/authority reset the stream.
+    #[test]
+    fn h2_path_forms_follow_kestrel() {
+        assert!(!h2_path_rejected("GET", "/a"));
+        assert!(!h2_path_rejected("OPTIONS", "*"));
+        assert!(h2_path_rejected("GET", "*"));
+        assert!(!h2_path_rejected("OPTIONS", "/a"));
+        assert!(h2_path_rejected("GET", "http://example.com/x"));
+        assert!(h2_path_rejected("GET", "foo"));
+        assert!(h2_path_rejected("CONNECT", "foo:443"));
+        assert!(h2_path_rejected("CONNECT", "/a"));
     }
 
     #[test]

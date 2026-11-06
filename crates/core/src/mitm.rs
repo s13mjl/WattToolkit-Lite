@@ -404,6 +404,12 @@ async fn handle_h2_request(
         .unwrap_or_else(|| "/".to_string());
     let authority = parts.uri.authority().map(|a| a.as_str().to_string());
     let request_port = parts.uri.port_u16().unwrap_or(port);
+    // Kestrel's h2 `:path` rules (probe-confirmed): origin-form only, `*` just
+    // for OPTIONS, CONNECT unsupported - anything else resets the stream.
+    if http1::h2_path_rejected(&method, &path) {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
     // Kestrel's h2 path decoder rejects an escape that decodes to NUL with
     // RST_STREAM(PROTOCOL_ERROR); the connection stays.
     if http1::path_has_decoded_nul(&path) {
