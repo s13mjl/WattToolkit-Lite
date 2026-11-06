@@ -420,8 +420,10 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 /// Forward the request body the client is still sending, without buffering it.
 /// `Length(n)` copies exactly `n` bytes; `Chunked` relays the chunk framing
-/// verbatim (size lines, extensions and trailers, like the response path);
-/// `None` writes nothing.
+/// verbatim (size lines and extensions) but not the client's trailer section:
+/// YARP's proxy request never carries request trailers (its transformer copies
+/// headers only and `StreamCopyHttpContent` has no trailer support), so the
+/// origin sees a plain chunked body. `None` writes nothing.
 #[allow(clippy::result_unit_err)]
 pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
@@ -433,7 +435,7 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         BodyFraming::Length(n) => {
             stream_exact_n(reader, writer, usize::try_from(n).map_err(|_| ())?).await
         }
-        BodyFraming::Chunked => relay_chunked(reader, writer).await,
+        BodyFraming::Chunked => relay_chunked_request(reader, writer).await,
     }
 }
 
@@ -1230,6 +1232,33 @@ pub fn request_wire_len(req: &HttpRequest) -> u64 {
         + req.body.len() as u64
 }
 
+/// Relay one chunked request body verbatim, except the trailer section, which
+/// is consumed and dropped: YARP never forwards request trailers.
+async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), ()> {
+    loop {
+        let size_line = read_line(reader, 4096).await?;
+        let size = parse_chunk_size(&size_line)?;
+        writer.write_all(&size_line).await.map_err(|_| ())?;
+        if size == 0 {
+            loop {
+                let line = read_line(reader, 8192).await?;
+                if line == b"\r\n" {
+                    break;
+                }
+            }
+            writer.write_all(b"\r\n").await.map_err(|_| ())?;
+            return Ok(());
+        }
+        stream_exact_n(reader, writer, size).await?;
+        let mut crlf = [0u8; 2];
+        read_full(reader, &mut crlf).await?;
+        writer.write_all(&crlf).await.map_err(|_| ())?;
+    }
+}
+
 /// Relay one chunked body verbatim, including chunk extensions and trailers.
 async fn relay_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
@@ -1257,7 +1286,6 @@ async fn relay_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     }
 }
 
-/// Relay one chunked body as decoded entity bytes: chunk sizes, CRLFs and
 /// Re-frame a close-delimited body as HTTP/1.1 chunked, which is what Kestrel
 /// does when the response has no length of its own.
 async fn relay_chunked_encode<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
@@ -1280,7 +1308,9 @@ async fn relay_chunked_encode<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>
     writer.write_all(b"0\r\n\r\n").await.map_err(|_| ())
 }
 
-/// trailers are consumed but not forwarded.
+/// Relay one chunked body as decoded entity bytes: chunk sizes, CRLFs and the
+/// trailer section are consumed, not forwarded. Trailer fields are collected
+/// into `trailers` when a sink is given.
 async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
@@ -2326,10 +2356,11 @@ mod tests {
         assert_eq!(&rest, b"NEXT");
     }
 
-    /// A chunked body is relayed with its framing (size lines, extensions and
-    /// trailers) exactly as the response path relays one.
+    /// A chunked request is relayed with its framing (size lines and
+    /// extensions), but its trailer section is dropped: YARP copies the request
+    /// body through `StreamCopyHttpContent`, which has no trailer support.
     #[tokio::test]
-    async fn a_chunked_body_is_relayed_with_its_framing() {
+    async fn a_chunked_request_body_keeps_its_framing_but_not_its_trailers() {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         client
             .write_all(
@@ -2345,8 +2376,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            sink, b"5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
-            "the chunk framing and trailers are forwarded verbatim"
+            sink, b"5\r\nhello\r\n0\r\n\r\n",
+            "chunk framing is kept; the client's trailers are not forwarded"
         );
     }
 
