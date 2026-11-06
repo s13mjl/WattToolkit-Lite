@@ -19,8 +19,13 @@ use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use windows_sys::Win32::Security::Cryptography as crypt;
 
-/// Root certificate name (mirrors original "SteamTools Certificate").
-pub const ROOT_CERT_NAME: &str = "WattToolkit-Lite Certificate";
+/// Root certificate name: the original hard-codes `CertificateConstants.RootCertificateName`
+/// as `"SteamTools Certificate"` with the note 硬编码不可改动，确保兼容性 - its own
+/// removal searches the store by that subject name, so a different name would leave
+/// the entry behind (and a user alternating between the two builds would end up with
+/// two roots). The key material is still this program's own, and trust is detected
+/// by the certificate itself, not by the name.
+pub const ROOT_CERT_NAME: &str = "SteamTools Certificate";
 
 /// Root certificate validity in days (mirrors original CertificateConstants).
 pub const CERT_VALID_DAYS: i64 = 300;
@@ -37,6 +42,38 @@ pub struct RootCertificate {
     pub der: Vec<u8>,
     pub key_pkcs8: Vec<u8>,
     pub not_after: SystemTime,
+}
+
+/// The root CA's parameters - the original's `CertGenerator.CreateCACertificate`
+/// plus the validity window `CertificateManagerImpl` passes it: subject
+/// `C=CN, O=BeyondDimension, OU=Technical Department, CN={name}` with the same SAN,
+/// `CA=true, pathLenConstraint=1`, `DigitalSignature|CrlSign|KeyCertSign` and the
+/// server+client EKUs. Only the key algorithm differs: the original builds the CA
+/// from a fresh RSA-2048 key, this program from an ECDSA P-256 key (rcgen cannot
+/// generate RSA; Windows and every browser this proxy serves accept either).
+fn root_params() -> CertificateParams {
+    let mut params = CertificateParams::new(vec![ROOT_CERT_NAME.to_string()])
+        .expect("the root SAN name is a valid DNS name");
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CountryName, "CN");
+    dn.push(DnType::OrganizationName, "BeyondDimension");
+    dn.push(DnType::OrganizationalUnitName, "Technical Department");
+    dn.push(DnType::CommonName, ROOT_CERT_NAME);
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    params.extended_key_usages = vec![
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let now = OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(CERT_VALID_DAYS);
+    params
 }
 
 impl RootCertificate {
@@ -98,17 +135,7 @@ impl CertificateManager {
     /// Generate the root certificate (mirrors GenerateCertificate).
     pub fn generate(&self) -> Result<Arc<RootCertificate>, String> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
-        let mut params =
-            CertificateParams::new(vec![ROOT_CERT_NAME.to_string()]).map_err(|e| e.to_string())?;
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, ROOT_CERT_NAME);
-        params.distinguished_name = dn;
-        // The original CA sets pathLenConstraint=1 and starts one day early so
-        // a client clock slightly behind the issuer still validates the chain.
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
-        let now = OffsetDateTime::now_utc();
-        params.not_before = now - time::Duration::days(1);
-        params.not_after = now + time::Duration::days(CERT_VALID_DAYS);
+        let params = root_params();
         let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
 
         let not_after_sys =
@@ -521,5 +548,43 @@ mod tests {
             assert!(store_has_cert(&der));
             assert!(!store_has_cert(&[0x30, 0x00]));
         }
+    }
+
+    /// The root the system is asked to trust carries the original's identity -
+    /// the subject `CertificateConstants` hard-codes ("确保兼容性"), the same CA
+    /// constraints and the same key usages. Built without touching the files this
+    /// program keeps in its data directory.
+    #[test]
+    fn the_root_carries_the_originals_identity() {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = root_params().self_signed(&key).unwrap();
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert.der()).unwrap();
+
+        let subject = parsed.subject().to_string();
+        assert!(subject.contains("CN=SteamTools Certificate"), "{subject}");
+        assert!(subject.contains("O=BeyondDimension"), "{subject}");
+        assert!(subject.contains("OU=Technical Department"), "{subject}");
+        assert!(subject.contains("C=CN"), "{subject}");
+
+        let bc = parsed.basic_constraints().unwrap().unwrap();
+        assert!(bc.value.ca);
+        assert_eq!(bc.value.path_len_constraint, Some(1));
+
+        let ku = parsed.key_usage().unwrap().unwrap();
+        assert!(ku.value.digital_signature());
+        assert!(ku.value.key_cert_sign());
+        assert!(ku.value.crl_sign());
+
+        // The original also puts the name into the SAN, and the certificate is
+        // issued with the one-day back-dating the chain check needs.
+        let san = parsed.subject_alternative_name().unwrap().unwrap();
+        assert!(
+            format!("{:?}", san.value.general_names).contains("SteamTools Certificate"),
+            "{:?}",
+            san.value.general_names
+        );
+        assert!(
+            parsed.validity().not_before.timestamp() < OffsetDateTime::now_utc().unix_timestamp()
+        );
     }
 }
