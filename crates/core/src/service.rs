@@ -263,3 +263,36 @@ impl Default for AccelerateService {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole startup chain against the live API, with the cache written into
+    /// a temporary app-data directory. Ignored (network) and must run alone: it
+    /// swaps `LOCALAPPDATA`, which other tests also resolve their paths from.
+    /// Run with `cargo test -p wtlite-core --lib -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore = "network"]
+    fn the_startup_chain_fetches_and_caches_the_manifest() {
+        let dir = std::env::temp_dir().join(format!("wtlite-api-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LOCALAPPDATA", &dir);
+
+        let service = AccelerateService::new();
+        let groups = service
+            .load_sync()
+            .expect("the API answered and the chain returned groups");
+        assert!(!groups.is_empty());
+        assert_eq!(service.source(), "api");
+
+        let cache = paths::local_accelerate_path();
+        assert!(cache.exists(), "{} was not written", cache.display());
+        let saved: Vec<AccelerateProjectGroup> =
+            serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(saved.len(), groups.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
