@@ -197,10 +197,11 @@ async fn handle_conn(
     let pool = upstream_pool();
 
     loop {
-        // One stream for both directions: `read_request` may have to answer
-        // `Expect: 100-continue` while reading the head.
-        let req = match http1::read_request(&mut tls).await {
-            Some(r) => r,
+        // One stream for both directions: `read_request_head` may have to answer
+        // `Expect: 100-continue` while reading the head, and the body stays on
+        // this stream until it is forwarded.
+        let (req, framing) = match http1::read_request_head(&mut tls).await {
+            Some(parts) => parts,
             None => break,
         };
         let host = match req.host() {
@@ -224,7 +225,17 @@ async fn handle_conn(
             .unwrap_or_else(|| host.clone())
         };
         rt.send_log(format!("[MITM] {} {host} -> {connect_host}", req.method));
-        let keep_alive = forward_one(&mut tls, &req, &host, &connect_host, port, &rt, &pool).await;
+        let keep_alive = forward_one(
+            &mut tls,
+            &req,
+            &host,
+            &connect_host,
+            port,
+            &rt,
+            &pool,
+            Some(framing),
+        )
+        .await;
         if !keep_alive {
             break;
         }
@@ -429,6 +440,8 @@ async fn handle_h2_request(
             request_port,
             &task_rt,
             &pool,
+            // The HTTP/2 leg hands over a body it already assembled.
+            None,
         )
         .await
     });
@@ -683,20 +696,56 @@ type UpstreamAnswer = (
     bool,
 );
 
+/// Where a request's body comes from while it is handed to the upstream.
+///
+/// `Buffered` is the HTTP/2 leg, which assembles the body before forwarding.
+/// `Streamed` is the HTTP/1.1 leg: the bytes are still on the client connection
+/// and are pumped straight to the upstream - the original pipes them through
+/// (YARP), so a large `git push` never sits in memory here either.
+#[derive(Clone, Copy)]
+enum BodySource {
+    Buffered,
+    Streamed(http1::BodyFraming),
+}
+
+impl BodySource {
+    /// Whether the request can be handed to a second connection after a failed
+    /// attempt. A buffered body can be written again; a streamed one cannot once
+    /// anything was taken from the client, because those bytes are gone.
+    fn replayable(self) -> bool {
+        match self {
+            BodySource::Buffered => true,
+            BodySource::Streamed(framing) => matches!(
+                framing,
+                http1::BodyFraming::None | http1::BodyFraming::Length(0)
+            ),
+        }
+    }
+}
+
 /// Send the request on an established TLS stream and read the response head.
 ///
 /// The head budget is the one the original's `SocketsHttpHandler` applies
 /// (`ResponseHeadersTimeout`, left at its 100 s default): this function is the
 /// handler's side of the connection, and it has no next endpoint to move on to.
-async fn exchange(
+#[allow(clippy::too_many_arguments)]
+async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
     req: &http1::HttpRequest,
     host: &str,
     port: u16,
+    client: &mut W,
+    body: BodySource,
 ) -> Result<http1::ResponseHead, AttemptFailure> {
-    let wire = http1::write_request(req, host, port, false);
+    let (head_wire, streamed) = match body {
+        BodySource::Buffered => (http1::write_request(req, host, port, false), None),
+        BodySource::Streamed(framing) => (
+            http1::write_request_head(req, host, port, false, Some(framing)),
+            Some(framing),
+        ),
+    };
     let write = async {
-        stream.write_all(&wire).await.ok()?;
+        stream.write_all(&head_wire).await.ok()?;
         stream.flush().await.ok()?;
         Some(())
     };
@@ -707,6 +756,19 @@ async fn exchange(
         .is_none()
     {
         return Err(AttemptFailure::Write);
+    }
+    if let Some(framing) = streamed {
+        // No deadline on the body itself: an upload may legitimately take
+        // minutes, and the original sets no per-request body timeout either.
+        if http1::pump_request_body(client, stream, framing)
+            .await
+            .is_err()
+        {
+            return Err(AttemptFailure::Write);
+        }
+        if stream.flush().await.is_err() {
+            return Err(AttemptFailure::Write);
+        }
     }
     match http1::read_response_head(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
         Some(head) => Ok(head),
@@ -817,7 +879,7 @@ async fn dial_endpoint(
 /// duplicated authenticated requests, and it replaced the origin's own answer with a
 /// re-tried request somewhere else.
 #[allow(clippy::too_many_arguments)]
-async fn run_attempts(
+async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     cfg: &ProxySettings,
     connector: &tokio_rustls::TlsConnector,
     no_sni_tls: Option<&tokio_rustls::TlsConnector>,
@@ -828,6 +890,8 @@ async fn run_attempts(
     port: u16,
     agent_on: bool,
     rt: &MitmRuntime,
+    client: &mut W,
+    body: BodySource,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
         let via = if agent_on {
@@ -848,7 +912,7 @@ async fn run_attempts(
             TlsMode::NoSni => (String::new(), true),
             TlsMode::Sni(sni) => (sni.clone(), false),
         };
-        match exchange(&mut stream, req, host, port).await {
+        match exchange(&mut stream, req, host, port, client, body).await {
             Ok(head) => return Ok((stream, head, target.addr, sni, no_sni)),
             Err(failure) => {
                 rt.send_log(format!(
@@ -870,6 +934,7 @@ async fn run_attempts(
 /// a 502 instead of re-sending it to another edge, and a handshake that succeeds
 /// against a certificate Lite rejects is the only reason a second endpoint is
 /// dialled for one request.
+#[allow(clippy::too_many_arguments)]
 async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
@@ -878,11 +943,19 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     port: u16,
     rt: &MitmRuntime,
     pool: &UpstreamPool,
+    framing: Option<http1::BodyFraming>,
 ) -> bool {
     // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
     // so the time it reports covers the manifest lookup, the dialling and the
     // body copy - everything below.
     let started = std::time::Instant::now();
+    // `Some(..)` means the body is still on the client stream; `None` means it
+    // was already assembled into `req.body` (the HTTP/2 leg).
+    let body = match framing {
+        Some(framing) => BodySource::Streamed(framing),
+        None => BodySource::Buffered,
+    };
+    let replayable = body.replayable();
     let cfg = rt.config.read().unwrap().clone();
     // The manifest's own patterns are matched against the request URL -
     // `TryGetDomainConfig` receives `host[:port]/path?query`
@@ -1007,7 +1080,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 &previous.sni
             }
         ));
-        match exchange(&mut stream, req, host, port).await {
+        match exchange(&mut stream, req, host, port, write_half, body).await {
             Ok(head) => {
                 return finish_response(
                     write_half,
@@ -1026,7 +1099,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 rt.send_log(format!(
                     "[MITM] reused upstream for {host} failed: {failure:?}; dialling again"
                 ));
-                if !retry_response {
+                // A streamed body cannot be handed to a second connection: the
+                // bytes are gone once anything was written.
+                if !retry_response || !replayable {
                     write_forwarder_error(
                         write_half,
                         http1::ForwarderError::RequestFailure,
@@ -1095,6 +1170,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         port,
         agent_on,
         rt,
+        write_half,
+        body,
     )
     .await;
     if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on && connect_host != host {
@@ -1131,6 +1208,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 port,
                 agent_on,
                 rt,
+                write_half,
+                body,
             )
             .await;
             return finish_response(
