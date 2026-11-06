@@ -3014,4 +3014,64 @@ mod tests {
             "an alias dial keeps the requested Host: {head}"
         );
     }
+
+    /// The multiplexed leg: an HTTP/2 client (ALPN "h2") through the MITM
+    /// listener is parsed and forwarded upstream over this program's HTTP/1.1
+    /// forwarding, and the response body comes back on the h2 stream.
+    #[tokio::test]
+    async fn an_h2_client_is_forwarded_to_the_upstream() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream(0).await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_ref()));
+
+        let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/hello")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert_eq!(&data, b"ok");
+
+        let (head, _body) = seen.await.unwrap();
+        assert!(head.starts_with("GET /hello HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("Host: upstream.test:{}\r\n", up_addr.port())),
+            "{head}"
+        );
+    }
 }
