@@ -145,27 +145,31 @@ pub fn start_server(hwnd: HWND) {
 /// wait up to the original's 7.7 s connect budget.
 pub fn send_command(command: &str) -> bool {
     let name = crate::win32::wide(&pipe_name());
-    let open = || unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        )
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(7700);
+    let handle = loop {
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            break handle;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        // `WaitNamedPipeW` only waits for an instance of a server that already
+        // created its pipe; a server still starting up returns immediately, so
+        // the short sleep also paces that case.
+        unsafe { WaitNamedPipeW(name.as_ptr(), 250) };
+        std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    let mut handle = open();
-    if handle == INVALID_HANDLE_VALUE {
-        if unsafe { WaitNamedPipeW(name.as_ptr(), 7700) } == 0 {
-            return false;
-        }
-        handle = open();
-        if handle == INVALID_HANDLE_VALUE {
-            return false;
-        }
-    }
     let mut line = command.to_string();
     line.push('\n');
     let mut written = 0u32;
@@ -195,6 +199,71 @@ mod tests {
         assert!(acquire().is_none(), "the second must not become an owner");
         drop(first);
         assert!(acquire().is_some(), "after release the name is free again");
+    }
+
+    /// The pipe itself works: a line written by the client reaches the server
+    /// thread and comes back as `WM_APP_PIPE_COMMAND` on the window.
+    #[test]
+    fn a_sent_command_reaches_the_server() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+        };
+
+        unsafe extern "system" fn proc_(
+            hwnd: HWND,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            if msg == super::super::WM_APP_PIPE_COMMAND {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let class = crate::win32::wide("WtlitePipeTest");
+            assert!(crate::win32::register_class(
+                class.as_ptr(),
+                Some(proc_),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ));
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                crate::win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "message-only window");
+            start_server(hwnd);
+            assert!(
+                send_command("proxy toggle"),
+                "the client must reach the server"
+            );
+            let mut msg: MSG = std::mem::zeroed();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut got = 0usize;
+            while std::time::Instant::now() < deadline && got == 0 {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == super::super::WM_APP_PIPE_COMMAND {
+                        got = msg.wParam;
+                    }
+                }
+                if got == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            assert_eq!(got, CMD_PROXY_TOGGLE);
+        }
     }
 
     /// The pipe carries the same lines the original's command parser produces.
