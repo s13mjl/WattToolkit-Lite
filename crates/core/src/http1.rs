@@ -887,7 +887,7 @@ pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Un
     head: &ResponseHead,
     request_method: &str,
 ) -> Result<(bool, u64), ()> {
-    stream_response_body_inner(reader, writer, head, request_method, false).await
+    stream_response_body_inner(reader, writer, head, request_method, false, None).await
 }
 
 /// Like `stream_response_body`, but a chunked body is **decoded**: only the
@@ -903,7 +903,32 @@ pub async fn stream_response_body_decoded<R: AsyncReadExt + Unpin, W: AsyncWrite
     head: &ResponseHead,
     request_method: &str,
 ) -> Result<(bool, u64), ()> {
-    stream_response_body_inner(reader, writer, head, request_method, true).await
+    stream_response_body_inner(reader, writer, head, request_method, true, None).await
+}
+
+/// Like `stream_response_body_decoded`, but also returns the chunked trailer
+/// section, so an HTTP/2 downstream can send it as trailing headers.
+#[allow(clippy::result_unit_err)]
+pub async fn stream_response_body_decoded_with_trailers<
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+>(
+    reader: &mut R,
+    writer: &mut W,
+    head: &ResponseHead,
+    request_method: &str,
+) -> Result<(bool, u64, Vec<(String, String)>), ()> {
+    let mut trailers = Vec::new();
+    let (keep, moved) = stream_response_body_inner(
+        reader,
+        writer,
+        head,
+        request_method,
+        true,
+        Some(&mut trailers),
+    )
+    .await?;
+    Ok((keep, moved, trailers))
 }
 
 async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
@@ -912,6 +937,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     head: &ResponseHead,
     request_method: &str,
     decode_chunked: bool,
+    mut trailers: Option<&mut Vec<(String, String)>>,
 ) -> Result<(bool, u64), ()> {
     // Every byte this function hands to the client is traffic, exactly what the
     // original's `FlowAnalyzeStream` counts on the connection; the counter is the
@@ -992,7 +1018,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
 
     if chunked {
         if decode_chunked {
-            relay_chunked_decoded(&mut reader, &mut writer).await?;
+            relay_chunked_decoded(&mut reader, &mut writer, trailers.as_deref_mut()).await?;
         } else {
             relay_chunked(&mut reader, &mut writer).await?;
         }
@@ -1113,6 +1139,7 @@ async fn relay_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
 async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
+    mut trailers: Option<&mut Vec<(String, String)>>,
 ) -> Result<(), ()> {
     loop {
         let size_line = read_line(reader, 4096).await?;
@@ -1123,6 +1150,13 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
                 let line = read_line(reader, 8192).await?;
                 if line == b"\r\n" {
                     return Ok(());
+                }
+                if let Some(sink) = trailers.as_deref_mut() {
+                    if let Ok(text) = std::str::from_utf8(&line) {
+                        if let Some((name, value)) = text.trim_end().split_once(':') {
+                            sink.push((name.trim().to_string(), value.trim().to_string()));
+                        }
+                    }
                 }
             }
         }
@@ -1712,6 +1746,29 @@ mod tests {
         assert!(text.ends_with("Wikipedia"), "{text}");
         assert!(!text.contains("4\r\nWiki"), "{text}");
         assert!(!text.contains("X-Trailer"), "{text}");
+    }
+
+    /// `TransformResponseTrailersAsync` copies response trailers; the h2 leg
+    /// consumes the decoded body but forwards the trailer section separately.
+    #[tokio::test]
+    async fn decoded_trailers_are_returned_to_the_h2_leg() {
+        let body: &[u8] = b"4\r\nWiki\r\n0\r\nX-Trailer: yes\r\nX-Two: 2\r\n\r\n";
+        let mut reader = body;
+        let mut writer = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let (keep, moved, trailers) =
+            stream_response_body_decoded_with_trailers(&mut reader, &mut writer, &head, "GET")
+                .await
+                .unwrap();
+        assert!(keep);
+        assert_eq!(moved, writer.len() as u64);
+        assert_eq!(
+            trailers,
+            vec![
+                ("X-Trailer".to_string(), "yes".to_string()),
+                ("X-Two".to_string(), "2".to_string())
+            ]
+        );
     }
 
     /// A plain `Content-Length` body is copied byte for byte.

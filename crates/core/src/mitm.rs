@@ -513,7 +513,7 @@ async fn handle_h2_request(
             head_skipped: false,
             send,
         };
-        match http1::stream_response_body_decoded(
+        match http1::stream_response_body_decoded_with_trailers(
             &mut response_reader,
             &mut writer,
             &head,
@@ -523,13 +523,31 @@ async fn handle_h2_request(
         {
             // The h2 leg relays a decoded body, so the download count is the bytes
             // written to the client stream.
-            Ok((_, moved)) => {
+            Ok((_, moved, trailers)) => {
                 let now = std::time::Instant::now();
                 let mut s = rt.stats.lock().unwrap();
                 s.on_flow(crate::proxy::FlowType::Write, moved, now);
                 s.note_domain(&host, moved);
                 drop(s);
-                writer.finish();
+                if trailers.is_empty() {
+                    writer.finish();
+                } else {
+                    // `HttpTransformer.TransformResponseTrailersAsync` copies the
+                    // response trailers; h2 carries them as a trailing HEADERS frame.
+                    let mut map = http::HeaderMap::new();
+                    for (name, value) in &trailers {
+                        if let (Ok(name), Ok(value)) = (
+                            http::header::HeaderName::from_bytes(name.as_bytes()),
+                            http::header::HeaderValue::from_str(value),
+                        ) {
+                            map.append(name, value);
+                        }
+                    }
+                    if let Err(e) = writer.send.send_trailers(map) {
+                        rt.send_log(format!("[MITM:h2] trailers failed for {host}: {e}"));
+                        writer.reset();
+                    }
+                }
             }
             Err(_) => {
                 rt.send_log(format!("[MITM:h2] body stream failed for {host}"));
@@ -3317,5 +3335,76 @@ mod tests {
         let (head, _body) = seen.await.unwrap();
         assert!(head.starts_with("GET /hello HTTP/1.1\r\n"), "{head}");
         assert!(head.contains("Host: upstream.test\r\n"), "{head}");
+    }
+
+    /// `HttpTransformer.TransformResponseTrailersAsync` copies response trailers;
+    /// an h2 client must receive them as a trailing HEADERS frame.
+    #[tokio::test]
+    async fn an_h2_client_receives_the_upstream_trailers() {
+        let server_cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await;
+            tls.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: yes\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+
+        let root = crate::cert::test_root();
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/hello")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert_eq!(&data, b"ok");
+        let trailers = body.trailers().await.unwrap().unwrap();
+        assert_eq!(
+            trailers.get("x-trailer").map(|v| v.as_bytes()),
+            Some(b"yes".as_ref())
+        );
+        upstream.await.unwrap();
     }
 }
