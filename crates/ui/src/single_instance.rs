@@ -266,6 +266,93 @@ mod tests {
         }
     }
 
+    /// The channel across two real processes: this process serves the pipe, a
+    /// second copy of this test binary writes the line, and the command arrives
+    /// on the message-only window.
+    #[test]
+    fn a_second_process_can_deliver_a_command() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+        };
+
+        unsafe extern "system" fn proc_(
+            hwnd: HWND,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            if msg == super::super::WM_APP_PIPE_COMMAND {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let class = crate::win32::wide("WtlitePipeProcTest");
+            assert!(crate::win32::register_class(
+                class.as_ptr(),
+                Some(proc_),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ));
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                crate::win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "message-only window");
+            start_server(hwnd);
+
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "single_instance::tests::pipe_client_helper",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("WTLITE_PIPE_COMMAND", "proxy on")
+                .status()
+                .expect("spawn the helper process");
+            assert!(status.success(), "the helper process must deliver the line");
+
+            let mut msg: MSG = std::mem::zeroed();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut got = 0usize;
+            while std::time::Instant::now() < deadline && got == 0 {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == super::super::WM_APP_PIPE_COMMAND {
+                        got = msg.wParam;
+                    }
+                }
+                if got == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            assert_eq!(got, CMD_PROXY_ON);
+        }
+    }
+
+    /// The child side of `a_second_process_can_deliver_a_command`. Without the
+    /// environment variable a direct `--ignored` run does nothing.
+    #[test]
+    #[ignore]
+    fn pipe_client_helper() {
+        let Ok(command) = std::env::var("WTLITE_PIPE_COMMAND") else {
+            return;
+        };
+        assert!(send_command(&command), "sending `{command}` must succeed");
+    }
+
     /// The pipe carries the same lines the original's command parser produces.
     #[test]
     fn the_pipe_lines_are_the_originals_commands() {
