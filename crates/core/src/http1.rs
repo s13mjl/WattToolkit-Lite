@@ -422,15 +422,12 @@ pub fn write_request_head(
         out.extend_from_slice(req.path.as_bytes());
     }
     out.extend_from_slice(b" HTTP/1.1\r\n");
-    // RFC 7230 §5.4: the default port may be omitted from Host. Some upstreams
-    // and CDNs treat a non-canonical Host ("github.com:443") as a different
-    // site or reject it, so the port is only sent when it is not the default
-    // for the scheme implied by the port itself.
-    let host_value = if port == 80 || port == 443 {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
+    // `ReverseProxyHttpClientHandler.SendAsync` sets
+    // `request.Headers.Host = uri.Host` - the URI's host, which never carries a
+    // port - so the upstream Host header is always the bare host name, whatever
+    // port is dialled. (The absolute-form request line keeps the host too; only
+    // the scheme there depends on the port.)
+    let host_value = host.to_string();
     // `read_request` de-chunks a chunked body before returning. Forwarding the
     // original `Transfer-Encoding: chunked` alongside that decoded body would
     // make the upstream parse the body as chunk framing (GitHub answers every
@@ -1227,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn the_host_header_omits_default_ports() {
+    fn the_host_header_never_carries_a_port() {
         let req = HttpRequest {
             method: "GET".into(),
             path: "/".into(),
@@ -1242,9 +1239,10 @@ mod tests {
         // Same for plain HTTP.
         let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
         assert!(wire.contains("Host: example.com\r\n"), "{wire}");
-        // A non-default port stays in Host.
+        // A non-default port is dialled, but the Host header is `uri.Host`.
         let wire = String::from_utf8(write_request(&req, "example.com", 8443, false)).unwrap();
-        assert!(wire.contains("Host: example.com:8443\r\n"), "{wire}");
+        assert!(wire.contains("Host: example.com\r\n"), "{wire}");
+        assert!(!wire.contains(":8443\r\n"), "{wire}");
     }
 
     #[test]

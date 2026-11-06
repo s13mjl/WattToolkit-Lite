@@ -1856,7 +1856,7 @@ mod tests {
             "unexpected answer: {answer}"
         );
         assert!(
-            answer.contains(&format!("Host: 127.0.0.1:{port}\r\n")),
+            answer.contains("Host: 127.0.0.1\r\n"),
             "unexpected answer: {answer}"
         );
         assert!(

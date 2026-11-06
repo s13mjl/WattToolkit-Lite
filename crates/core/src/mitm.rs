@@ -3181,9 +3181,6 @@ mod tests {
 
         let (head, _body) = seen.await.unwrap();
         assert!(head.starts_with("GET /hello HTTP/1.1\r\n"), "{head}");
-        assert!(
-            head.contains(&format!("Host: upstream.test:{}\r\n", up_addr.port())),
-            "{head}"
-        );
+        assert!(head.contains("Host: upstream.test\r\n"), "{head}");
     }
 }
