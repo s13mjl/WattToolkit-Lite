@@ -595,6 +595,64 @@ pub(crate) fn compare_domain_patterns(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+/// `RequestLoggingMiddleware` L49: one line per request the reverse proxy handled
+/// for itself, written when the response has been handed over (the middleware's
+/// `finally`). Its three parts come from the **client's** request -
+/// `request.Scheme`, `request.Host`, `request.Path` - because the destination
+/// rewrite happens inside the forwarder and never touches them, and Kestrel's
+/// `Path` carries no query. `DisableRequestLogging()` at the pipeline's end is what
+/// leaves the requests that fall through unlogged: the original narrates only what
+/// it forwarded itself.
+pub(crate) fn request_log_line(
+    method: &str,
+    scheme: &str,
+    host: &str,
+    target: &str,
+    status: u16,
+    elapsed: std::time::Duration,
+) -> String {
+    // An absolute-form target - the forward proxy's plain leg - reports only its
+    // path, since the scheme and authority are the two fields above.
+    let without_authority = match target.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "/",
+        },
+        None => target,
+    };
+    let path = without_authority.split('?').next().unwrap_or("/");
+    format!(
+        "{method} {scheme}://{host}{path} responded {status} in {} ms",
+        elapsed.as_secs_f64() * 1000.0
+    )
+}
+
+/// The original's first pipeline stage (`HttpLocalRequestMiddleware` L39-L43): a
+/// Private-Network-Access preflight is answered with
+/// `Access-Control-Allow-Private-Network: true` whichever request carried it, and
+/// the request then keeps going down the pipeline - the header is added, not
+/// returned (https://wicg.github.io/private-network-access/). Without it Chrome
+/// blocks a page that reaches a private address through this proxy, which is what
+/// an accelerated host looks like to the browser.
+pub(crate) fn allow_private_network(req: &http1::HttpRequest) -> bool {
+    req.method.eq_ignore_ascii_case("OPTIONS")
+        && req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Request-Private-Network"))
+}
+
+/// `context.Response.Headers[...] = "true"`: replace whatever the origin answered
+/// with the one value the browser needs, and leave every other header alone.
+pub(crate) fn apply_private_network_header(head: &mut http1::ResponseHead, allowed: bool) {
+    if !allowed {
+        return;
+    }
+    const NAME: &str = "Access-Control-Allow-Private-Network";
+    head.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(NAME));
+    head.headers.push((NAME.to_string(), "true".to_string()));
+}
+
 /// True when the manifest accelerates this host.
 ///
 /// This is the original's `IReverseProxyConfig.IsMatch(x)` - which is
@@ -941,6 +999,103 @@ pub(crate) async fn dial_upstream_tls_no_sni(
 mod tests {
     use super::*;
     use crate::manifest::{select_config, test_tree};
+
+    /// One line per handled request, in the original's own words and units:
+    /// `{METHOD} {scheme}://{host}{path} responded {status} in {ms} ms`, with the
+    /// client's path and no query (`request.Path` carries none).
+    #[test]
+    fn the_request_log_line_is_the_originals_text() {
+        use std::time::Duration;
+        assert_eq!(
+            request_log_line(
+                "GET",
+                "https",
+                "github.com",
+                "/foo/bar?token=1",
+                200,
+                Duration::from_millis(12),
+            ),
+            "GET https://github.com/foo/bar responded 200 in 12 ms"
+        );
+        // An absolute-form target - the forward proxy's plain leg - contributes only
+        // its path, because the scheme and authority are already spelled above.
+        assert_eq!(
+            request_log_line(
+                "GET",
+                "http",
+                "example.com",
+                "http://example.com/a/b?x=1",
+                404,
+                Duration::from_micros(1500),
+            ),
+            "GET http://example.com/a/b responded 404 in 1.5 ms"
+        );
+        // A target with no path still reports `/`.
+        assert_eq!(
+            request_log_line(
+                "GET",
+                "http",
+                "example.com",
+                "http://example.com",
+                200,
+                Duration::ZERO,
+            ),
+            "GET http://example.com/ responded 200 in 0 ms"
+        );
+    }
+
+    /// The preflight answer is a header added to the real response rather than a
+    /// response of its own: an origin's own value is replaced, every other header
+    /// stays, and a request without the hint is left exactly as it arrived.
+    #[test]
+    fn a_private_network_preflight_answers_with_a_header() {
+        let preflight = http1::HttpRequest {
+            method: "OPTIONS".to_string(),
+            path: "http://example.com/p".to_string(),
+            headers: vec![(
+                "Access-Control-Request-Private-Network".to_string(),
+                "true".to_string(),
+            )],
+            body: Vec::new(),
+        };
+        assert!(allow_private_network(&preflight));
+
+        let mut head = http1::ResponseHead {
+            status: 204,
+            reason: "No Content".to_string(),
+            headers: vec![
+                ("Access-Control-Allow-Origin".to_string(), "*".to_string()),
+                (
+                    "access-control-allow-private-network".to_string(),
+                    "false".to_string(),
+                ),
+            ],
+        };
+        apply_private_network_header(&mut head, allow_private_network(&preflight));
+        assert_eq!(
+            head.headers,
+            vec![
+                ("Access-Control-Allow-Origin".to_string(), "*".to_string()),
+                (
+                    "Access-Control-Allow-Private-Network".to_string(),
+                    "true".to_string()
+                ),
+            ]
+        );
+
+        // A GET carrying the hint is not a preflight, and a preflight without the
+        // hint gets nothing added.
+        let mut other = preflight.clone();
+        other.method = "GET".to_string();
+        assert!(!allow_private_network(&other));
+        let mut untouched = http1::ResponseHead {
+            status: 200,
+            reason: "OK".to_string(),
+            headers: vec![("Content-Length".to_string(), "0".to_string())],
+        };
+        apply_private_network_header(&mut untouched, false);
+        assert_eq!(untouched.headers.len(), 1);
+    }
 
     /// `TlsSniPattern` substitutes `@domain` (case-insensitively) with the request
     /// host and `@random` with a varying tick; `@ipaddress` is per connect attempt
@@ -2768,6 +2923,10 @@ async fn handle_http(
     req: http1::HttpRequest,
     rt: &FwdRuntime,
 ) -> Result<(), String> {
+    // The original's request span begins in `RequestLoggingMiddleware`, i.e.
+    // once the request has been parsed; the manifest lookup, the dialling and
+    // the body copy are all inside the time it reports.
+    let started = std::time::Instant::now();
     let uri = req.path.trim();
     // Scheme matching is case-insensitive (the original compares
     // `Request.Scheme`, which Kestrel normalizes to lower case).
@@ -2841,9 +3000,13 @@ async fn handle_http(
         tcp.write_all(head.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
-        rt.send_log(format!(
-            "[HTTP] {} {req_host}:{port} -> 302 {location}",
-            req.method
+        rt.send_log(request_log_line(
+            &req.method,
+            "http",
+            req2.header("Host").unwrap_or(req_host.as_str()),
+            &req2.path,
+            302,
+            started.elapsed(),
         ));
         return Ok(());
     }
@@ -3032,7 +3195,20 @@ async fn handle_http(
         )
         .await;
         match handshake {
-            Ok(Ok(tls)) => transmit_http(tls, tcp, rt, &req2, &host, port, &req.method).await,
+            Ok(Ok(tls)) => {
+                transmit_http(
+                    tls,
+                    tcp,
+                    rt,
+                    &req2,
+                    &host,
+                    port,
+                    &req.method,
+                    "http",
+                    started,
+                )
+                .await
+            }
             _ => {
                 rt.send_log(format!("[HTTP] {host}:{port} TLS handshake failed"));
                 send_forwarder_error(
@@ -3045,7 +3221,18 @@ async fn handle_http(
             }
         }
     } else {
-        transmit_http(upstream, tcp, rt, &req2, &host, port, &req.method).await
+        transmit_http(
+            upstream,
+            tcp,
+            rt,
+            &req2,
+            &host,
+            port,
+            &req.method,
+            "http",
+            started,
+        )
+        .await
     }
 }
 
@@ -3062,6 +3249,11 @@ async fn send_forwarder_error(tcp: &mut TcpStream, error: http1::ForwarderError,
 /// The request is written before the response is read and nothing is ever written
 /// back to the upstream afterwards, so one stream handle serves both directions
 /// here.
+///
+/// `started` and `scheme` belong to the request as the client sent them - the
+/// span the original's logging middleware measures covers the dialling too, and
+/// `request.Scheme` is the connection's, not the absolute target's.
+#[allow(clippy::too_many_arguments)]
 async fn transmit_http<S>(
     mut upstream: S,
     tcp: &mut TcpStream,
@@ -3070,6 +3262,8 @@ async fn transmit_http<S>(
     host: &str,
     port: u16,
     method: &str,
+    scheme: &str,
+    started: std::time::Instant,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -3085,22 +3279,36 @@ where
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
         return Ok(());
     }
-    let head = match http1::read_response_head(&mut upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
-        Some(h) => h,
-        None => {
-            // An upstream that accepts the request but stalls must not leave the
-            // client hanging either: answer 502 and close.
-            rt.send_log(format!("[HTTP] no response from {host}:{port}"));
-            send_forwarder_error(
-                tcp,
-                http1::ForwarderError::RequestFailure,
-                "System.Net.Http.HttpRequestException: Response ended prematurely",
-            )
-            .await;
-            return Ok(());
-        }
-    };
-    rt.send_log(format!("[HTTP] {method} {host}:{port} -> {}", head.status));
+    let mut head =
+        match http1::read_response_head(&mut upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
+            Some(h) => h,
+            None => {
+                // An upstream that accepts the request but stalls must not leave the
+                // client hanging either: answer 502 and close.
+                rt.send_log(format!("[HTTP] no response from {host}:{port}"));
+                // The failed forward is logged the way the original's middleware does
+                // it: the same responded-line, with the exception appended.
+                rt.send_log(format!(
+                    "{}\nSystem.Net.Http.HttpRequestException: Response ended prematurely",
+                    request_log_line(
+                        method,
+                        scheme,
+                        req2.header("Host").unwrap_or(host),
+                        &req2.path,
+                        502,
+                        started.elapsed(),
+                    ),
+                ));
+                send_forwarder_error(
+                    tcp,
+                    http1::ForwarderError::RequestFailure,
+                    "System.Net.Http.HttpRequestException: Response ended prematurely",
+                )
+                .await;
+                return Ok(());
+            }
+        };
+    apply_private_network_header(&mut head, allow_private_network(req2));
     let _keep = match http1::stream_response_body(&mut upstream, tcp, &head, method).await {
         Ok((keep, moved)) => {
             // Both directions on the client connection, like the original's
@@ -3114,5 +3322,13 @@ where
         }
         Err(()) => false,
     };
+    rt.send_log(request_log_line(
+        method,
+        scheme,
+        req2.header("Host").unwrap_or(host),
+        &req2.path,
+        head.status,
+        started.elapsed(),
+    ));
     Ok(())
 }

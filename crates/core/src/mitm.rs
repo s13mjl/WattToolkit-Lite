@@ -862,6 +862,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     rt: &MitmRuntime,
     pool: &UpstreamPool,
 ) -> bool {
+    // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
+    // so the time it reports covers the manifest lookup, the dialling and the
+    // body copy - everything below.
+    let started = std::time::Instant::now();
     let cfg = rt.config.read().unwrap().clone();
     // The manifest's own patterns are matched against the request URL -
     // `TryGetDomainConfig` receives `host[:port]/path?query`
@@ -996,6 +1000,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     port,
                     rt,
                     pool,
+                    started,
                     Ok((stream, head, peer, previous.sni.clone(), previous.no_sni)),
                 )
                 .await;
@@ -1111,11 +1116,39 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 rt,
             )
             .await;
-            return finish_response(write_half, req, host, connect_host, port, rt, pool, outcome)
-                .await;
+            return finish_response(
+                write_half,
+                req,
+                host,
+                connect_host,
+                port,
+                rt,
+                pool,
+                started,
+                outcome,
+            )
+            .await;
         }
     }
-    finish_response(write_half, req, host, connect_host, port, rt, pool, outcome).await
+    finish_response(
+        write_half,
+        req,
+        host,
+        connect_host,
+        port,
+        rt,
+        pool,
+        started,
+        outcome,
+    )
+    .await
+}
+
+/// `request.Host` as the client sent it: the manifest may forward the request
+/// somewhere else, but Kestrel's `Host` - and therefore the original's log -
+/// keeps the name the browser asked for.
+fn client_host<'a>(req: &'a http1::HttpRequest, host: &'a str) -> &'a str {
+    req.header("Host").unwrap_or(host)
 }
 
 /// Stream the response to the client and decide whether the upstream connection
@@ -1129,9 +1162,10 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     port: u16,
     rt: &MitmRuntime,
     pool: &UpstreamPool,
+    started: std::time::Instant,
     outcome: Result<UpstreamAnswer, UpstreamFailure>,
 ) -> bool {
-    let (mut stream, head, _, sni, no_sni) = match outcome {
+    let (mut stream, mut head, _, sni, no_sni) = match outcome {
         Ok(answer) => answer,
         Err(_) => {
             // The specific cause was logged where it was detected; what matters
@@ -1142,9 +1176,25 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 "System.AggregateException: Could not find any IP that can be successfully connected.",
             )
             .await;
+            // The same line the original writes, with the exception it carried
+            // appended (`RequestLoggingMiddleware` L53/L57).
+            rt.send_log(format!(
+                "{}\nSystem.AggregateException: Could not find any IP that can be successfully connected.",
+                crate::fwd::request_log_line(
+                    &req.method,
+                    "https",
+                    client_host(req, host),
+                    &req.path,
+                    502,
+                    started.elapsed(),
+                ),
+            ));
             return false;
         }
     };
+    // A Private-Network-Access preflight is answered on the way through, then
+    // forwarded like any other request (`HttpLocalRequestMiddleware` L39-L43).
+    crate::fwd::apply_private_network_header(&mut head, crate::fwd::allow_private_network(req));
     // The browser's request has arrived, and everything the upstream sends back
     // will be counted as it is relayed below: the original's `FlowAnalyzeStream`
     // numbers both directions on the client connection.
@@ -1155,7 +1205,6 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         s.on_flow(crate::proxy::FlowType::Read, sent, now);
         s.note_domain(host, sent);
     }
-    rt.send_log(format!("[MITM] {} {} -> {}", req.method, host, head.status));
     if head.status == 101 {
         // WebSocket (or another Upgrade protocol): relay the 101 head, then
         // switch to a raw bidirectional copy until either side closes.
@@ -1175,6 +1224,14 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             s.on_flow(crate::proxy::FlowType::Write, down, now);
             s.note_domain(host, up + down);
         }
+        rt.send_log(crate::fwd::request_log_line(
+            &req.method,
+            "https",
+            client_host(req, host),
+            &req.path,
+            head.status,
+            started.elapsed(),
+        ));
         return false;
     }
     match http1::stream_response_body(&mut stream, write_half, &head, &req.method).await {
@@ -1184,6 +1241,14 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             s.on_flow(crate::proxy::FlowType::Write, moved, now);
             s.note_domain(host, moved);
             drop(s);
+            rt.send_log(crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                head.status,
+                started.elapsed(),
+            ));
             if keep {
                 pool.put(PooledUpstream {
                     host: connect_host.to_string(),
