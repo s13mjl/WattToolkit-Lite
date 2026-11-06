@@ -58,6 +58,19 @@ impl HttpRequest {
     }
 }
 
+/// Whether the client asked for the connection to end after this response.
+/// Kestrel's keep-alive only looks at `Connection`; the non-standard
+/// `Proxy-Connection` used by old proxies is not consulted.
+pub(crate) fn wants_close(req: &HttpRequest) -> bool {
+    req.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Connection"))
+        .any(|(_, v)| {
+            v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+}
+
 /// How the request body is framed: reported by `read_request_head`, consumed by
 /// `pump_request_body`, advertised by `write_request_head`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

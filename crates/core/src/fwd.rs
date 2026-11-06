@@ -116,27 +116,36 @@ pub async fn run_steered_tunnel_on(listener: TcpListener, rt: FwdRuntime) -> Res
 /// request or delivers the head in several TCP segments, which makes browsers
 /// retry the PAC fetch forever.
 async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
-    let (req, framing) = match http1::read_request_head(&mut tcp).await {
-        Some(parts) => parts,
-        None => return Ok(()),
-    };
-    let method = req.method.clone();
-    let target = req.path.clone();
+    loop {
+        let (req, framing) = match http1::read_request_head(&mut tcp).await {
+            Some(parts) => parts,
+            None => return Ok(()),
+        };
+        let client_close = http1::wants_close(&req);
+        let method = req.method.clone();
+        let target = req.path.clone();
 
-    if method.eq_ignore_ascii_case("CONNECT") {
-        return handle_connect(tcp, &target, &rt).await;
+        if method.eq_ignore_ascii_case("CONNECT") {
+            return handle_connect(tcp, &target, &rt).await;
+        }
+        // The original `HttpProxyPacMiddleware` answers **every** request whose
+        // target is not an absolute URI (`ProxyProtocol.None`) with the PAC file -
+        // it tests neither the path nor the method - while a proxied absolute PAC
+        // fetch keeps its own branch below. Everything absolute is forwarded.
+        if !is_absolute_http_target(&target) || is_pac_absolute_path(&target) {
+            return serve_pac(&mut tcp, &req, &rt).await;
+        }
+        // Every absolute-form request is forwarded, whatever its method: the
+        // original Kestrel/YARP pipeline has no method allowlist, and a proxy that
+        // answered PUT/PATCH/DELETE/OPTIONS with 400 would break APIs that use them.
+        let keep_alive = handle_http_body(&mut tcp, req, Some(framing), &rt).await?;
+        // Kestrel keeps an HTTP/1.1 connection open for the next request unless
+        // the client sent `Connection: close` or the response closed it; a local
+        // error/redirect answer carries `Connection: close` and reports false.
+        if client_close || !keep_alive {
+            return Ok(());
+        }
     }
-    // The original `HttpProxyPacMiddleware` answers **every** request whose
-    // target is not an absolute URI (`ProxyProtocol.None`) with the PAC file -
-    // it tests neither the path nor the method - while a proxied absolute PAC
-    // fetch keeps its own branch below. Everything absolute is forwarded.
-    if !is_absolute_http_target(&target) || is_pac_absolute_path(&target) {
-        return serve_pac(&mut tcp, &req, &rt).await;
-    }
-    // Every absolute-form request is forwarded, whatever its method: the
-    // original Kestrel/YARP pipeline has no method allowlist, and a proxy that
-    // answered PUT/PATCH/DELETE/OPTIONS with 400 would break APIs that use them.
-    handle_http_body(&mut tcp, req, Some(framing), &rt).await
 }
 
 /// CONNECT tunnel: reply 200, then either terminate TLS locally or relay bytes
@@ -1479,7 +1488,10 @@ mod tests {
         let (server, _) = listener.accept().await.unwrap();
         let task = tokio::spawn(handle_conn(server, rt));
         client
-            .write_all(format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+            .write_all(
+                format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .await
             .unwrap();
         let mut buf = Vec::new();
@@ -1492,6 +1504,96 @@ mod tests {
         .unwrap();
         task.await.unwrap().unwrap();
         String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// Kestrel keeps an HTTP/1.1 proxy connection open for the next request;
+    /// two absolute-form requests over one client connection must each be
+    /// forwarded, and the response must not say `Connection: close`.
+    #[tokio::test]
+    async fn a_plain_proxy_connection_serves_two_requests_in_a_row() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            for body in [&b"one"[..], &b"two"[..]] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while sock.read(&mut byte).await.unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+                    .await
+                    .unwrap();
+                sock.write_all(body).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+        };
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let (server, _) = proxy.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+
+        let cases: [(&str, &[u8]); 2] = [("/a", b"one"), ("/b", b"two")];
+        for (path, expected) in cases {
+            client
+                .write_all(
+                    format!(
+                        "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                        up_addr.port()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut byte))
+                        .await
+                        .expect("no response within 5s")
+                        .unwrap();
+                assert!(read != 0, "the proxy closed before {path}");
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            assert!(!text.contains("Connection: close"), "{text}");
+            let mut body = [0u8; 3];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.read_exact(&mut body),
+            )
+            .await
+            .expect("no body within 5s")
+            .unwrap();
+            assert_eq!(&body[..], expected, "wrong body for {path}");
+        }
+
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the proxy did not finish within 5s")
+            .unwrap()
+            .unwrap();
+        upstream.await.unwrap();
     }
 
     #[tokio::test]
@@ -3192,7 +3294,7 @@ async fn handle_http(
     req: http1::HttpRequest,
     rt: &FwdRuntime,
 ) -> Result<(), String> {
-    handle_http_body(tcp, req, None, rt).await
+    handle_http_body(tcp, req, None, rt).await.map(|_| ())
 }
 
 /// Absolute-URI HTTP request, forwarded to the origin.
@@ -3205,7 +3307,7 @@ async fn handle_http_body(
     req: http1::HttpRequest,
     framing: Option<http1::BodyFraming>,
     rt: &FwdRuntime,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // The original's request span begins in `RequestLoggingMiddleware`, i.e.
     // once the request has been parsed; the manifest lookup, the dialling and
     // the body copy are all inside the time it reports.
@@ -3230,7 +3332,7 @@ async fn handle_http_body(
                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )
             .await;
-        return Ok(());
+        return Ok(false);
     };
     let hostpart = r.split('/').next().unwrap_or("").to_string();
     // The scheme decides the default port: http://host/path is port 80, and an
@@ -3296,7 +3398,7 @@ async fn handle_http_body(
             302,
             started.elapsed(),
         ));
-        return Ok(());
+        return Ok(false);
     }
 
     // The one entry the original would forward with. `UserAgent`, the Redirect
@@ -3405,7 +3507,7 @@ async fn handle_http_body(
             tcp.write_all(body.as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
-            return Ok(());
+            return Ok(false);
         }
     }
     // Same rule as the CONNECT tunnel: with the agent on, the candidate sequence
@@ -3460,7 +3562,7 @@ async fn handle_http_body(
                 allow_private_network(&req2),
             )
             .await;
-            return Ok(());
+            return Ok(false);
         }
     };
     // The destination's scheme picks the transport, exactly as YARP dials the
@@ -3480,7 +3582,7 @@ async fn handle_http_body(
                     allow_private_network(&req2),
                 )
                 .await;
-                return Ok(());
+                return Ok(false);
             }
         };
         // One connect budget for the handshake, as on every other TLS leg.
@@ -3514,7 +3616,7 @@ async fn handle_http_body(
                     allow_private_network(&req2),
                 )
                 .await;
-                Ok(())
+                Ok(false)
             }
         }
     } else {
@@ -3570,7 +3672,7 @@ async fn transmit_http<S>(
     scheme: &str,
     started: std::time::Instant,
     framing: Option<http1::BodyFraming>,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -3589,7 +3691,7 @@ where
         s.note_domain(host, sent);
     }
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(framing) = streamed {
         // The body may take minutes; the original sets no per-request body
@@ -3599,7 +3701,7 @@ where
             .is_err()
             || upstream.flush().await.is_err()
         {
-            return Ok(());
+            return Ok(false);
         }
     }
     let mut head =
@@ -3629,7 +3731,7 @@ where
                     allow_private_network(req2),
                 )
                 .await;
-                return Ok(());
+                return Ok(false);
             }
         };
     apply_private_network_header(&mut head, allow_private_network(req2));
@@ -3639,7 +3741,7 @@ where
         // same for the original; before this branch the 101 was treated as a
         // bodyless response, which stripped `Upgrade` and closed the socket.
         if crate::mitm::write_upgrade_head(tcp, &head).await.is_err() {
-            return Ok(());
+            return Ok(false);
         }
         rt.send_log(format!(
             "[HTTP] {method} {host} upgraded to {}",
@@ -3660,9 +3762,9 @@ where
             head.status,
             started.elapsed(),
         ));
-        return Ok(());
+        return Ok(false);
     }
-    let _keep = match http1::stream_response_body(&mut upstream, tcp, &head, method).await {
+    let keep = match http1::stream_response_body(&mut upstream, tcp, &head, method).await {
         Ok((keep, moved)) => {
             // Both directions on the client connection, like the original's
             // `FlowAnalyzeStream`: the request line plus headers we relayed
@@ -3683,5 +3785,5 @@ where
         head.status,
         started.elapsed(),
     ));
-    Ok(())
+    Ok(keep)
 }
