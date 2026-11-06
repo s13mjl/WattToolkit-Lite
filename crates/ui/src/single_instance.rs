@@ -54,7 +54,14 @@ fn mutex_name() -> String {
 }
 
 fn pipe_name() -> String {
-    format!("\\\\.\\pipe\\WattToolkit-Lite_{:08X}", instance_key())
+    // The suffix lets tests give each server a private name; production never
+    // sets it (`WTLITE_INSTANCE_SUFFIX`).
+    let suffix = std::env::var("WTLITE_INSTANCE_SUFFIX").unwrap_or_default();
+    format!(
+        "\\\\.\\pipe\\WattToolkit-Lite_{:08X}{}",
+        instance_key(),
+        suffix
+    )
 }
 
 /// `Some` for the first instance; `None` when another one already owns the name
@@ -201,10 +208,22 @@ mod tests {
         assert!(acquire().is_some(), "after release the name is free again");
     }
 
+    /// Both pipe tests serve a window and a server; the harness runs them in
+    /// parallel, so they share one lock and each takes a private pipe name
+    /// (`WTLITE_INSTANCE_SUFFIX`), or one test's client could reach the other
+    /// test's server.
+    fn private_pipe(name: &str) -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::env::set_var("WTLITE_INSTANCE_SUFFIX", format!("_{name}"));
+        guard
+    }
+
     /// The pipe itself works: a line written by the client reaches the server
     /// thread and comes back as `WM_APP_PIPE_COMMAND` on the window.
     #[test]
     fn a_sent_command_reaches_the_server() {
+        let _lock = private_pipe("in_process");
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
         };
@@ -271,6 +290,7 @@ mod tests {
     /// on the message-only window.
     #[test]
     fn a_second_process_can_deliver_a_command() {
+        let _lock = private_pipe("cross_process");
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
         };
