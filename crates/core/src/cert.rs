@@ -76,6 +76,19 @@ fn root_params() -> CertificateParams {
     params
 }
 
+/// A root certificate built in memory with the same parameters as `generate`, for
+/// tests that need a CA without touching the user's app data.
+#[cfg(test)]
+pub fn test_root() -> Arc<RootCertificate> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("test key");
+    let cert = root_params().self_signed(&key).expect("test root");
+    Arc::new(RootCertificate {
+        der: cert.der().to_vec(),
+        key_pkcs8: key.serialize_der(),
+        not_after: SystemTime::now() + Duration::from_secs(3600),
+    })
+}
+
 impl RootCertificate {
     fn valid(&self) -> bool {
         SystemTime::now() < self.not_after
@@ -94,6 +107,16 @@ impl CertificateManager {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            trusted: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// A manager backed by explicit root material, for tests: nothing is read from
+    /// or written to the certificate files this program installs for real.
+    #[cfg(test)]
+    pub fn with_root(root: Arc<RootCertificate>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(root))),
             trusted: Arc::new(OnceLock::new()),
         }
     }

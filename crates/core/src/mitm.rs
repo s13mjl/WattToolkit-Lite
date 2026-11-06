@@ -1200,36 +1200,41 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // There is no overall budget around this phase, because the original has none:
     // the wait is `CONNECT_TIMEOUT` per handshake plus `RESPONSE_HEAD_TIMEOUT` for
     // the head, and only as many handshakes as there are endpoints.
-    let mut ips = dns::resolve_a(
-        connect_host,
-        &cfg.proxy_master_dns,
-        cfg.use_doh,
-        &cfg.custom_doh_address,
-    )
-    .await;
-    // Last resort: DNS-over-TCP (TCP:53 is not matched by the UDP interceptor).
-    if ips.is_empty() {
-        for srv in dns::tcp_dns_servers(&cfg.proxy_master_dns) {
-            ips = dns::resolve_tcp(connect_host, srv).await;
-            if !ips.is_empty() {
-                rt.send_log(format!("[MITM] TCP DNS {srv} -> {connect_host}: {ips:?}"));
-                break;
+    // With the second-level agent the name is handed to the agent, which resolves
+    // and dials itself - the original's `ConnectCallback` returns from
+    // `ConnectThroughProxyAsync` before any lookup of its own. Resolving here
+    // anyway only costs a wasted query (and its timeout on a name that does not
+    // resolve locally).
+    let mut ips: Vec<IpAddr> = Vec::new();
+    let addrs: Vec<SocketAddr> = if agent_on {
+        vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)]
+    } else {
+        ips = dns::resolve_a(
+            connect_host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
+        // Last resort: DNS-over-TCP (TCP:53 is not matched by the UDP interceptor).
+        if ips.is_empty() {
+            for srv in dns::tcp_dns_servers(&cfg.proxy_master_dns) {
+                ips = dns::resolve_tcp(connect_host, srv).await;
+                if !ips.is_empty() {
+                    rt.send_log(format!("[MITM] TCP DNS {srv} -> {connect_host}: {ips:?}"));
+                    break;
+                }
             }
         }
-    }
-    // Manifest-configured addresses of the requested host (original
-    // `IPAddress`), offered ahead of the alias answers exactly like
-    // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
-    let preferred: Vec<IpAddr> = entry
-        .as_ref()
-        .map(|found| found.ips.clone())
-        .unwrap_or_default();
-    let mut addrs = http1::candidate_endpoints(&preferred, port, &ips);
-    if agent_on {
-        // The agent chooses the actual endpoint; one attempt per mode is all that
-        // is meaningful.
-        addrs = vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)];
-    }
+        // Manifest-configured addresses of the requested host (original
+        // `IPAddress`), offered ahead of the alias answers exactly like
+        // `GetIPEndPointsAsync` - and still subject to the TLS verification below.
+        let preferred: Vec<IpAddr> = entry
+            .as_ref()
+            .map(|found| found.ips.clone())
+            .unwrap_or_default();
+        http1::candidate_endpoints(&preferred, port, &ips)
+    };
     let mut tried_ips: Vec<IpAddr> = ips.clone();
     for addr in &addrs {
         if !tried_ips.contains(&addr.ip()) {
@@ -2395,5 +2400,163 @@ mod tests {
             sni_candidates("cdn.example.net", "cdn.example.net"),
             vec!["cdn.example.net"]
         );
+    }
+
+    /// End to end through the decrypting leg: a TLS client that trusts the test
+    /// CA, the MITM listener, the manifest lookup, the agent-tunnelled dial and an
+    /// upstream that answers. The POST's body is pumped, not assembled - the leg
+    /// this program changed last.
+    #[tokio::test]
+    async fn a_decrypted_request_and_its_streamed_body_reach_the_upstream() {
+        use tokio::io::AsyncWriteExt;
+
+        ensure_crypto_provider();
+        let root = crate::cert::test_root();
+
+        // The upstream: TLS with its own certificate. The agent path is what makes
+        // the upstream leg accept it, exactly as the original's agent does.
+        let up_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let up_cert = rcgen::CertificateParams::new(vec!["upstream.test".to_string()])
+            .unwrap()
+            .self_signed(&up_key)
+            .unwrap();
+        let up_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![up_cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(up_key.serialize_der().into()),
+                )
+                .unwrap(),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (sock, _) = up_listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(up_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut body = [0u8; 5];
+            tls.read_exact(&mut body).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            (String::from_utf8_lossy(&head).to_string(), body)
+        });
+
+        // The agent: answers the CONNECT and relays (the real one resolves too).
+        let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent_addr = agent_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = agent_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while sock.read(&mut byte).await.unwrap_or(0) == 1 {
+                        buf.push(byte[0]);
+                        if buf.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let Ok(mut target) = tokio::net::TcpStream::connect(up_addr).await else {
+                        return;
+                    };
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut sock, &mut target).await;
+                });
+            }
+        });
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = ProxySettings {
+            two_level_agent_enable: true,
+            two_level_agent_type: crate::model::ExternalProxyType::Http,
+            two_level_agent_ip: agent_addr.ip().to_string(),
+            two_level_agent_port: agent_addr.port(),
+            ..Default::default()
+        };
+        let rt = MitmRuntime {
+            cm: Arc::new(crate::cert::CertificateManager::with_root(root.clone())),
+            cache: Arc::new(crate::cert::LeafCache::default()),
+            root: root.clone(),
+            config: Arc::new(RwLock::new(settings)),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            domains: Arc::new(RwLock::new(Vec::new())),
+            manifest: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        // The client trusts the test CA, so the leaf this program mints for the
+        // name it asks for is accepted - the browser's view of the original.
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = handle_tunnel(sock, up_addr.port(), rt).await;
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+        let mut answer = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), tls.read(&mut buf)).await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    answer.extend_from_slice(&buf[..n]);
+                    if answer.ends_with(b"\r\n\r\nok") {
+                        break;
+                    }
+                }
+            }
+        }
+        if !String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n") {
+            let mut logs = String::new();
+            while let Ok(msg) = log_rx.try_recv() {
+                logs.push_str(&msg);
+                logs.push('\n');
+            }
+            panic!(
+                "unexpected answer {:?}\nlogs:\n{logs}",
+                String::from_utf8_lossy(&answer)
+            );
+        }
+        let (head, body) = seen.await.unwrap();
+        assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+        assert_eq!(&body, b"hello");
+        server.await.unwrap();
     }
 }
