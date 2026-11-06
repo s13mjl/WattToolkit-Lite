@@ -894,10 +894,17 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     te_trailers: bool,
 ) -> Result<http1::ResponseHead, AttemptFailure> {
+    // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
+    // target the client sent.
+    let outbound = {
+        let mut outbound = req.clone();
+        outbound.path = http1::outbound_path(&req.path);
+        outbound
+    };
     let head_wire = match body.framing() {
-        None => http1::write_request_version(req, host, port, false, http10, te_trailers),
+        None => http1::write_request_version(&outbound, host, port, false, http10, te_trailers),
         Some(framing) => http1::write_request_head_version(
-            req,
+            &outbound,
             host,
             port,
             false,

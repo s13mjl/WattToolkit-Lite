@@ -235,6 +235,11 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
+    // Kestrel's path decoder rejects an escape that decodes to NUL.
+    if target.starts_with(b"/") && path_has_decoded_nul(&String::from_utf8_lossy(target)) {
+        write_reject(stream, "400 Bad Request").await;
+        return None;
+    }
     let method = std::str::from_utf8(method_bytes).unwrap_or_default();
     // Kestrel's asterisk-form only exists for OPTIONS ("OptionsMethodRequired"
     // is a 405 with `Allow: OPTIONS`).
@@ -1731,6 +1736,148 @@ pub fn forwarder_error(
     }
 }
 
+/// YARP rebuilds the outbound request from Kestrel's decoded path
+/// (`PathNormalizer.DecodePath`) and `EncodePath`; the query is forwarded raw
+/// except a literal `#`, which `QueryString.ToUriComponent` escapes.
+pub fn outbound_path(raw_target: &str) -> String {
+    let (raw_path, query) = match raw_target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (raw_target, None),
+    };
+    let path = encode_path(&remove_dot_segments(&decode_path(raw_path)));
+    match query {
+        Some(query) => format!("{path}?{}", query.replace('#', "%23")),
+        None => path,
+    }
+}
+
+/// Whether the path (not the query) contains an escape that decodes to NUL:
+/// Kestrel's path decoder rejects that with a 400.
+pub fn path_has_decoded_nul(raw_target: &str) -> bool {
+    let path = raw_target.split('?').next().unwrap_or("");
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                if hi == 0 && lo == 0 {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `PathNormalizer.DecodePath`: valid escapes are decoded as UTF-8; `%2F`
+/// (either case) and escapes that do not form valid UTF-8 stay as written.
+fn decode_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) else {
+                out.push('%');
+                i += 1;
+                continue;
+            };
+            if hi == 2 && (bytes[i + 2] | 0x20) == b'f' {
+                // `%2F` is kept encoded so it never becomes a path separator.
+                out.push_str(&path[i..i + 3]);
+                i += 3;
+                continue;
+            }
+            // Collect the whole run of escapes and decode it as UTF-8; an
+            // invalid sequence keeps its escape text (as Kestrel does).
+            let start = i;
+            let mut raw = Vec::new();
+            while i + 2 < bytes.len() && bytes[i] == b'%' {
+                let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+                else {
+                    break;
+                };
+                if hi == 2 && (bytes[i + 2] | 0x20) == b'f' {
+                    break;
+                }
+                raw.push(hi * 16 + lo);
+                i += 3;
+            }
+            match std::str::from_utf8(&raw) {
+                Ok(text) => out.push_str(text),
+                Err(_) => out.push_str(&path[start..i]),
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// RFC 3986 dot-segment removal (`PathNormalizer`): empty segments are kept,
+/// `..` pops the previous segment, and a trailing dot segment keeps a slash.
+fn remove_dot_segments(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let trailing_dot = path.ends_with("/.") || path.ends_with("/..") || path == "." || path == "..";
+    let body = if absolute { &path[1..] } else { path };
+    let mut out: Vec<&str> = Vec::new();
+    for segment in body.split('/') {
+        match segment {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            segment => out.push(segment),
+        }
+    }
+    let mut result = out.join("/");
+    if absolute {
+        result.insert(0, '/');
+    }
+    if trailing_dot && !result.ends_with('/') {
+        result.push('/');
+    }
+    result
+}
+
+/// `RequestUtilities.EncodePath`: characters outside YARP's valid set are
+/// percent-encoded as UTF-8, uppercased.
+fn encode_path(path: &str) -> String {
+    const VALID: &str =
+        "!$&'()*+,-./0123456789:;=@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~";
+    let mut out = String::new();
+    let mut escaped = String::new();
+    for ch in path.chars() {
+        if ch.is_ascii() && VALID.contains(ch) {
+            if !escaped.is_empty() {
+                out.push_str(&escaped);
+                escaped.clear();
+            }
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                escaped.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out.push_str(&escaped);
+    out
+}
+
 /// Whether the connection can serve another request after a failed forward:
 /// an HTTP/1.1 client stays unless it asked to close, and only when the
 /// request body was fully consumed (a streamed body is not drained here).
@@ -2955,6 +3102,8 @@ mod tests {
         expect_400("GET /\u{4e2d} HTTP/1.1\r\nHost: x\r\n\r\n").await;
         expect_400("GET ?x HTTP/1.1\r\nHost: x\r\n\r\n").await;
         expect_400("GET %2f HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        // Kestrel's path decoder rejects an escape that decodes to NUL.
+        expect_400("GET /a%00b HTTP/1.1\r\nHost: x\r\n\r\n").await;
     }
 
     /// Kestrel answers `GET *` with 405 and `Allow: OPTIONS`, and a
@@ -3141,6 +3290,53 @@ mod tests {
         assert!(!keep);
         let (_, keep) = kestrel_internal_error(true, false);
         assert!(!keep);
+    }
+
+    /// Kestrel's `PathNormalizer.DecodePath` + YARP's `EncodePath` and
+    /// `QueryString.ToUriComponent`, reproduced from a probe matrix.
+    #[test]
+    fn the_outbound_path_follows_yarp_and_kestrel() {
+        for (raw, expected) in [
+            ("/a/b", "/a/b"),
+            ("/a%2Fb", "/a%252Fb"),
+            ("/a%2fb", "/a%252fb"),
+            ("/a%41b", "/aAb"),
+            ("/a%25b", "/a%25b"),
+            ("/a%20b", "/a%20b"),
+            ("/a%zzb", "/a%25zzb"),
+            ("/a;b", "/a;b"),
+            ("/a#b", "/a%23b"),
+            ("/a%7Fb", "/a%7Fb"),
+            ("/a%09b", "/a%09b"),
+            ("/a\tb", "/a%09b"),
+            ("/a\rb", "/a%0Db"),
+            ("/a\u{7f}b", "/a%7Fb"),
+            ("/a/../b", "/b"),
+            ("/a/./b", "/a/b"),
+            ("//a", "//a"),
+            ("/a/.", "/a/"),
+            ("/a/..", "/"),
+            ("/a?", "/a?"),
+            ("/a?x=%2F&y=%20", "/a?x=%2F&y=%20"),
+            ("/a?q=caf%C3%A9", "/a?q=caf%C3%A9"),
+            ("/a?x=1#frag", "/a?x=1%23frag"),
+            ("/%2e%2e/", "/"),
+            ("/a/%2E%2E/b", "/b"),
+            ("/a%3Fb", "/a%3Fb"),
+            ("/a%23b", "/a%23b"),
+            ("/a%5Cb", "/a%5Cb"),
+            ("/a%C3%A9b", "/a%C3%A9b"),
+            ("/a%FFb", "/a%25FFb"),
+            ("/a%80b", "/a%2580b"),
+            ("/a%2fb%2Fc", "/a%252fb%252Fc"),
+            ("/a//../b", "/a/b"),
+            ("/a/b/../../c", "/c"),
+            ("/./a", "/a"),
+            ("/../a", "/a"),
+            ("/a/.//b", "/a//b"),
+        ] {
+            assert_eq!(outbound_path(raw), expected, "raw: {raw:?}");
+        }
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.

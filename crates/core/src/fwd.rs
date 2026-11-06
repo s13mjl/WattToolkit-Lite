@@ -2565,6 +2565,64 @@ mod tests {
         );
     }
 
+    /// The outbound request line carries YARP's decoded and re-encoded path,
+    /// not the client's raw target: `%2F` is kept by Kestrel's decoder and then
+    /// re-escaped to `%252F`.
+    #[tokio::test]
+    async fn the_upstream_path_is_rebuilt_like_yarp() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/x/../a%2Fb HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        task.await.unwrap().unwrap();
+        let head = seen.await.unwrap();
+        assert!(
+            head.starts_with("GET /a%252Fb HTTP/1.1\r\n"),
+            "unexpected head: {head}"
+        );
+    }
+
     /// An origin response header above 0x7F cannot be written by Kestrel, which
     /// replaces the whole response with its own empty 500.
     #[tokio::test]
@@ -4418,14 +4476,21 @@ async fn transmit_http<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    // YARP forwards the URI it rebuilt from Kestrel's decoded path, not the
+    // client's raw target; the manifest lookups and logs keep the raw one.
+    let outbound = {
+        let mut outbound = req2.clone();
+        outbound.path = http1::outbound_path(&req2.path);
+        outbound
+    };
     let (wire, streamed) = match framing {
         None => (
-            http1::write_request_version(req2, host, port, false, http10, false),
+            http1::write_request_version(&outbound, host, port, false, http10, false),
             None,
         ),
         Some(framing) => (
             http1::write_request_head_version(
-                req2,
+                &outbound,
                 host,
                 port,
                 false,
@@ -4438,7 +4503,7 @@ where
     };
     {
         let now = std::time::Instant::now();
-        let sent = http1::request_wire_len(req2);
+        let sent = http1::request_wire_len(&outbound);
         let mut s = rt.stats.lock().unwrap();
         s.on_flow(crate::proxy::FlowType::Read, sent, now);
         s.note_domain(host, sent);
