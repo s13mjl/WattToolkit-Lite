@@ -1240,7 +1240,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             rt.send_log(format!(
                 "[MITM] {host}:{port} resolved to {system_ips:?}, answering 500 (DNS pollution guard)"
             ));
-            let body =
+            let refusal =
                 format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
             let pna = if crate::fwd::allow_private_network(req) {
                 "Access-Control-Allow-Private-Network: true\r\n"
@@ -1254,10 +1254,22 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\n{connection}Content-Type: text/plain; charset=utf-8\r\n\
                  Content-Length: {}\r\n\r\n",
                 http1::http_date_now(),
-                body.len()
+                refusal.len()
             );
             let _ = write_half.write_all(head.as_bytes()).await;
-            let _ = write_half.write_all(body.as_bytes()).await;
+            let _ = write_half.write_all(refusal.as_bytes()).await;
+            // The refusal did not read the request body; drain a streamed body
+            // so the connection can serve the next request.
+            if !client_close {
+                if let BodySource::Streamed(framing) = &body {
+                    if http1::drain_request_body(write_half, Some(*framing))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+            }
             // The refusal carries a length, so Kestrel keeps the connection
             // unless the client asked to close it.
             return !client_close;

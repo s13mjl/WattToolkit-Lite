@@ -209,6 +209,14 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
             if client_close || !keep_alive {
                 return Ok(());
             }
+            // The PAC answer did not read the request body; drain it before
+            // parsing the next request (Kestrel drains unread bodies too).
+            if http1::drain_request_body(&mut tcp, Some(framing))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
             continue;
         }
         // Every absolute-form request is forwarded, whatever its method: the
@@ -2526,6 +2534,45 @@ mod tests {
         }
     }
 
+    /// A locally answered request with an unread body still keeps the
+    /// connection: the body is drained before the next request (Kestrel
+    /// probe-confirmed for small, chunked and 2 MB bodies).
+    #[tokio::test]
+    async fn a_locally_answered_body_is_drained_for_keep_alive() {
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(b"POST /pac HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /pac HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert_eq!(
+            text.matches("FindProxyForURL").count(),
+            2,
+            "both requests must be answered: {text}"
+        );
+        task.await.unwrap().unwrap();
+    }
+
     /// `HttpLocalRequestMiddleware` sets the PNA header before the PAC
     /// middleware writes, so even the locally generated PAC response carries
     /// it; previously only relayed upstream heads did.
@@ -4236,6 +4283,10 @@ async fn handle_http_body(
             302,
             started.elapsed(),
         ));
+        // The redirect did not read the request body; drain it for keep-alive.
+        if !client_close && http1::drain_request_body(tcp, framing).await.is_err() {
+            return Ok(false);
+        }
         return Ok(true);
     }
 
@@ -4349,6 +4400,11 @@ async fn handle_http_body(
             tcp.write_all(body.as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
+            // The guarded answer did not read the request body; drain it so the
+            // connection can serve the next request.
+            if !client_close && http1::drain_request_body(tcp, framing).await.is_err() {
+                return Ok(false);
+            }
             return Ok(true);
         }
     }

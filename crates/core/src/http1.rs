@@ -542,6 +542,36 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
+/// Drain an unread request body after a locally generated response so the
+/// connection can serve the next request (Kestrel does the same, probe-confirmed
+/// with small, chunked and 2 MB bodies). Gives up after five seconds, after
+/// which the caller closes the connection.
+#[allow(clippy::result_unit_err)]
+pub async fn drain_request_body<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    framing: Option<BodyFraming>,
+) -> Result<(), ()> {
+    async fn drain<R: AsyncReadExt + Unpin>(
+        reader: &mut R,
+        framing: Option<BodyFraming>,
+    ) -> Result<(), ()> {
+        match framing {
+            None | Some(BodyFraming::None) => Ok(()),
+            Some(BodyFraming::Length(n)) => {
+                let mut sink = tokio::io::sink();
+                stream_exact_n(reader, &mut sink, usize::try_from(n).map_err(|_| ())?).await
+            }
+            Some(BodyFraming::Chunked) => {
+                let mut sink = tokio::io::sink();
+                relay_chunked_request(reader, &mut sink).await
+            }
+        }
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), drain(reader, framing))
+        .await
+        .map_err(|_| ())?
+}
+
 /// Buffer a chunked body completely: .NET cannot chunk over HTTP/1.0, so
 /// SocketsHttpHandler reads the whole content and sends a `Content-Length`.
 #[allow(clippy::result_unit_err)]
