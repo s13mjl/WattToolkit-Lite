@@ -924,28 +924,20 @@ async fn dial_endpoint(
     no_sni_tls: Option<&tokio_rustls::TlsConnector>,
     target: &DialTarget,
     host: &str,
-    connect_host: &str,
     port: u16,
 ) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
     ensure_crypto_provider();
     match (&target.mode, no_sni_tls) {
         (TlsMode::NoSni, Some(conn)) => tokio::time::timeout(
             http1::CONNECT_TIMEOUT,
-            crate::fwd::dial_upstream_tls_no_sni(
-                cfg,
-                &[target.addr],
-                host,
-                connect_host,
-                port,
-                conn,
-            ),
+            crate::fwd::dial_upstream_tls_no_sni(cfg, &[target.addr], host, host, port, conn),
         )
         .await
         .ok()
         .flatten(),
         (TlsMode::Sni(sni), _) => tokio::time::timeout(
             http1::CONNECT_TIMEOUT,
-            crate::fwd::dial_upstream_tls(cfg, &[target.addr], sni, port, connector),
+            crate::fwd::dial_upstream_tls(cfg, &[target.addr], sni, host, port, connector),
         )
         .await
         .ok()
@@ -971,7 +963,6 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     targets: &[DialTarget],
     req: &http1::HttpRequest,
     host: &str,
-    connect_host: &str,
     port: u16,
     agent_on: bool,
     rt: &MitmRuntime,
@@ -988,8 +979,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             "[MITM] try {host}:{port} via {via} {}",
             target.label()
         ));
-        let Some(mut stream) =
-            dial_endpoint(cfg, connector, no_sni_tls, target, host, connect_host, port).await
+        let Some(mut stream) = dial_endpoint(cfg, connector, no_sni_tls, target, host, port).await
         else {
             continue;
         };
@@ -1251,7 +1241,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         &dial_targets(&addrs, &sni_list, no_sni_tls.is_some()),
         req,
         host,
-        connect_host,
         port,
         agent_on,
         rt,
@@ -1289,7 +1278,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 &dial_targets(&fresh, &sni_list, no_sni_tls.is_some()),
                 req,
                 host,
-                connect_host,
                 port,
                 agent_on,
                 rt,
@@ -2952,11 +2940,34 @@ mod tests {
 
     /// The real manifest's URL-shaped children (`https://host/path`) only win
     /// because the request URL carries the scheme. Drive that through the
-    /// decrypting leg: the child's alias replaces the parent for its path, which
-    /// the SOCKS5 agent records, and the upstream still sees the requested Host.
+    /// decrypting leg: the child's substitute SNI applies under its path and the
+    /// upstream still sees the requested Host; the agent is asked for the URI
+    /// host either way, as the original's `ConnectThroughProxyAsync` does.
     #[tokio::test]
     async fn a_url_shaped_child_answers_its_path_through_the_decrypted_leg() {
-        let (up_addr, seen_upstream) = test_tls_upstream(0).await;
+        let server_cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let seen_upstream = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let sni = tls.get_ref().1.server_name().map(str::to_string);
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            (String::from_utf8_lossy(&head).to_string(), sni)
+        });
         let (agent_addr, seen_agent) = test_socks5_agent(up_addr).await;
         let root = crate::cert::test_root();
         let (rt, _log_rx) =
@@ -2987,11 +2998,16 @@ mod tests {
         );
         let (dialled, port) = seen_agent.await.unwrap();
         assert_eq!(
-            dialled, "localhost",
-            "the child's alias must answer under the child path, not the parent host"
+            dialled, "shop.invalid",
+            "the agent is asked for the URI host, as the original does"
         );
         assert_eq!(port, 443);
-        let (head, _body) = seen_upstream.await.unwrap();
+        let (head, sni) = seen_upstream.await.unwrap();
+        assert_eq!(
+            sni.as_deref(),
+            Some("localhost"),
+            "the child's substitute SNI applies under its path"
+        );
         assert!(head.starts_with("GET /app/1 HTTP/1.1\r\n"), "{head}");
         assert!(
             head.contains("Host: shop.invalid\r\n"),

@@ -958,23 +958,29 @@ async fn dial_by_name(host: &str, port: u16) -> Option<TcpStream> {
 
 /// `dial_upstream`, plus the upstream TLS handshake on top of the tunnel.
 ///
-/// `host` is the TLS SNI. The certificate check is decided by the **connector
-/// the caller passes**: strict webpki verification by default; an accepting
-/// connector when the second-level agent is on, mirroring the original, which
-/// disables verification on exactly that path
-/// (`ReverseProxyHttpClientHandler.cs` L103-L114, `=> true`).
+/// `sni` is the TLS server name; `agent_target` is what the second-level agent is
+/// asked to reach. HTTP and SOCKS5 receive the URI host there, exactly like
+/// `ConnectThroughProxyAsync`'s `context.DnsEndPoint.Host`. SOCKS4 keeps the
+/// SOCKS4a name form: the original resolves that address itself (manifest
+/// address, then the alias), which this dialer never does on the agent path -
+/// see the deviation note in the review report.
+/// The certificate check is decided by the **connector the caller passes**:
+/// strict webpki verification by default; an accepting connector when the
+/// second-level agent is on, mirroring the original, which disables verification
+/// on exactly that path (`ReverseProxyHttpClientHandler.cs` L103-L114, `=> true`).
 pub(crate) async fn dial_upstream_tls(
     cfg: &ProxySettings,
     addrs: &[SocketAddr],
-    host: &str,
+    sni: &str,
+    agent_target: &str,
     port: u16,
     connector: &tokio_rustls::TlsConnector,
 ) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
     match agent_config(cfg) {
-        None => http1::connect_upstream_tls(addrs, host, connector).await,
+        None => http1::connect_upstream_tls(addrs, sni, connector).await,
         Some(agent) => {
-            let stream = connect_agent(cfg, &agent, host, port).await?;
-            let dns_name = rustls::pki_types::ServerName::try_from(host.to_string()).ok()?;
+            let stream = connect_agent(cfg, &agent, agent_target, port).await?;
+            let dns_name = rustls::pki_types::ServerName::try_from(sni.to_string()).ok()?;
             // One connect budget for the TLS step as well, so a stalled handshake
             // cannot hold a request open (the original applies no connect budget
             // at all on this path).
@@ -990,8 +996,9 @@ pub(crate) async fn dial_upstream_tls(
 ///
 /// The certificate is still verified - by the connector's custom verifier,
 /// against `verify_host` (the requested domain). `target_host` is what the
-/// second-level agent is asked to connect to; SNI is never sent on the TLS leg,
-/// whether direct or through the agent.
+/// second-level agent is asked to connect to - the URI host, the same name
+/// `ConnectThroughProxyAsync` sends for HTTP and SOCKS5; SNI is never sent on the
+/// TLS leg, whether direct or through the agent.
 pub(crate) async fn dial_upstream_tls_no_sni(
     cfg: &ProxySettings,
     addrs: &[SocketAddr],
@@ -2862,6 +2869,7 @@ mod tests {
             &cfg,
             &[],
             "upstream.test",
+            "upstream.test",
             443,
             &crate::mitm::insecure_tls_connector(),
         )
@@ -2883,6 +2891,7 @@ mod tests {
         assert!(dial_upstream_tls(
             &off,
             &[tls],
+            "upstream.test",
             "upstream.test",
             443,
             &crate::mitm::tls_connector()
