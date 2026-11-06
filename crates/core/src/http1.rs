@@ -1082,9 +1082,9 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if kl == "content-length" && chunked {
             continue;
         }
-        // Kestrel omits Content-Length entirely on 204/304/1xx; a 205 response
-        // is required to carry `Content-Length: 0`.
-        if kl == "content-length" && status_bodyless && head.status != 205 {
+        // YARP removes only a *zero* Content-Length from a bodyless status; a
+        // non-zero one (a 304's resource length, for example) is forwarded.
+        if kl == "content-length" && status_bodyless && v.trim() == "0" {
             continue;
         }
         // YARP's excluded set; chunked framing is re-added by the branch above.
@@ -1093,12 +1093,14 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         }
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
-    if head.status == 205
-        && !head
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
-    {
+    // Kestrel requires `Content-Length: 0` on 205; a zero value was stripped by
+    // the loop above, so it is re-added here (a non-zero length is kept).
+    let zero_or_no_length = head
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+        .is_none_or(|(_, value)| value.trim() == "0");
+    if head.status == 205 && zero_or_no_length {
         out.extend_from_slice(b"Content-Length: 0\r\n");
     }
     // Kestrel adds the response date automatically; a relayed response that
@@ -2028,6 +2030,37 @@ mod tests {
         assert!(wire.starts_with("GET /x HTTP/1.0\r\n"), "{wire}");
         let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
+    }
+
+    /// YARP strips only a zero `Content-Length` from bodyless statuses; a 304
+    /// keeps the resource length the origin advertised (Kestrel probe: 304 with
+    /// `Content-Length: 5` is sent as-is).
+    #[tokio::test]
+    async fn a_304_response_keeps_a_nonzero_content_length() {
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let head = response_head(304, &[("Content-Length", "5")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 5\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+    }
+
+    /// The zero length itself is still removed from a bodyless status.
+    #[tokio::test]
+    async fn a_bodyless_status_drops_a_zero_content_length() {
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let head = response_head(204, &[("Content-Length", "0")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(!text.to_lowercase().contains("content-length"), "{text}");
     }
 
     /// Kestrel treats 205 as bodyless but still writes `Content-Length: 0`
