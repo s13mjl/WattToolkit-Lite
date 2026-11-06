@@ -313,8 +313,9 @@ impl<'a> Reader<'a> {
 fn proxy_type(raw: i64) -> ProxyType {
     match raw {
         1 => ProxyType::Redirect,
+        2 => ProxyType::DirectSuccess,
+        3 => ProxyType::DirectFailure,
         4 => ProxyType::ServerAccelerate,
-        // Local=0; DirectSuccess/DirectFailure have no separate behaviour here.
         _ => ProxyType::Normal,
     }
 }
@@ -550,5 +551,18 @@ mod tests {
         assert_eq!(item.id, "uuid");
         assert_eq!(item.order, 7);
         assert_eq!(item.three_state_enable, Some(true));
+    }
+
+    /// The wire values are the original's byte enum; the two legacy "direct"
+    /// values keep their own identity instead of collapsing into `Local`.
+    #[test]
+    fn every_official_proxy_type_maps_to_its_own_value() {
+        use ProxyType::*;
+        assert_eq!(proxy_type(0), Normal);
+        assert_eq!(proxy_type(1), Redirect);
+        assert_eq!(proxy_type(2), DirectSuccess);
+        assert_eq!(proxy_type(3), DirectFailure);
+        assert_eq!(proxy_type(4), ServerAccelerate);
+        assert_eq!(proxy_type(9), Normal, "an unknown value stays local");
     }
 }

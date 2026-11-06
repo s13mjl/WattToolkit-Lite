@@ -501,6 +501,36 @@ mod tests {
         );
     }
 
+    /// `DirectSuccess`/`DirectFailure` (wire values 2 and 3) exist in the
+    /// original enum, but `AccelerateProjectDTO` fills `IPAddress`,
+    /// `ForwardDestination` and `Destination` only for `Local`, `Redirect` and
+    /// `ServerAccelerate`. These two therefore forward to the requested host:
+    /// `ForwardDomainNames` must never become an alias, an address or a
+    /// destination for them.
+    #[test]
+    fn direct_success_and_failure_forward_to_the_requested_host() {
+        for kind in [ProxyType::DirectSuccess, ProxyType::DirectFailure] {
+            let mut entry = project("direct.example.com", 0, None);
+            entry.proxy_type = kind;
+            entry.forward_domain_names = Some("cdn.example.net".to_string());
+            entry.ip_address = vec![IpAddr::from([3, 3, 3, 3])];
+            let tree = build(&[group(vec![entry])], "127.0.0.1");
+
+            let hit = select(&tree, "direct.example.com/x", Some("https")).unwrap();
+            assert!(
+                hit.config().ips.is_empty(),
+                "{kind:?} must not pin a manifest address"
+            );
+            assert_eq!(
+                hit.config().alias,
+                None,
+                "{kind:?} must not dial ForwardDomainNames"
+            );
+            assert_eq!(hit.config().destination, None);
+            assert!(!hit.is_server_side_proxy());
+        }
+    }
+
     /// A container without patterns is not an entry: its projects take its place,
     /// which is how Lite's built-in list is shaped.
     #[test]

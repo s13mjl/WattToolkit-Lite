@@ -106,6 +106,15 @@ pub enum ProxyType {
     /// `ProxyType.Redirect`, `IDomainConfig.Destination`).
     #[serde(alias = "Redirect")]
     Redirect,
+    /// The original defines these two values but treats them like any other
+    /// project: `IPAddress`/`ForwardDestination`/`Destination` all stay null
+    /// (`AccelerateProjectDTO` only fills them for `Local`, `Redirect` and
+    /// `ServerAccelerate`), so the request goes to its own host and
+    /// `ForwardDomainNames` is not dialled.
+    #[serde(alias = "DirectSuccess")]
+    DirectSuccess,
+    #[serde(alias = "DirectFailure")]
+    DirectFailure,
     /// Server-side (remote) acceleration, Beta.
     #[serde(alias = "ServerAccelerate")]
     ServerAccelerate,

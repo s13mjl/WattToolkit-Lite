@@ -78,8 +78,9 @@ struct Item {
 fn proxy_type(raw: i64) -> ProxyType {
     match raw {
         1 => ProxyType::Redirect,
+        2 => ProxyType::DirectSuccess,
+        3 => ProxyType::DirectFailure,
         4 => ProxyType::ServerAccelerate,
-        // Local=0; DirectSuccess/DirectFailure have no separate behaviour here.
         _ => ProxyType::Normal,
     }
 }
