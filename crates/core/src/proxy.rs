@@ -396,6 +396,9 @@ struct Inner {
     /// upstream lookups read, so one request cannot mix two entries' fields.
     pub manifest: Arc<RwLock<Vec<crate::manifest::Node>>>,
     pub started_at: Option<SystemTime>,
+    /// Bumped by every `start_blocking`; a certificate-renewal timer captured an
+    /// older value does not restart a proxy that has since been restarted.
+    start_generation: u64,
 }
 
 /// `IReverseProxyConfig.GetAvailableTcpPort`: the original takes the first TCP
@@ -464,6 +467,7 @@ impl ProxyManager {
                 domains,
                 manifest,
                 started_at: None,
+                start_generation: 0,
             })),
             cert: Arc::new(CertificateManager::new()),
             log_tx,
@@ -515,11 +519,18 @@ impl ProxyManager {
             let mut g = self.inner.lock().unwrap();
             g.runtime = Some(rt.clone());
         }
+        let generation = {
+            let mut g = self.inner.lock().unwrap();
+            g.start_generation = g.start_generation.wrapping_add(1);
+            g.start_generation
+        };
         let res = rt.block_on(async { self.start(mode, settings, groups).await });
         if res.is_err() {
             // Roll back: drop the runtime and its listeners.
             let mut g = self.inner.lock().unwrap();
             g.runtime = None;
+        } else {
+            self.schedule_certificate_renewal(generation, mode, settings, groups);
         }
         res
     }
@@ -1110,6 +1121,49 @@ impl ProxyManager {
     }
 
     /// Stop the proxy and clean up any side effects.
+    /// `YarpReverseProxyServiceImpl.CheckRootCertificate` L43-L85: a one-shot
+    /// timer at the root's `NotAfter` re-checks/installs the certificate and
+    /// restarts the proxy, so a long run stops signing leaves from an expired
+    /// CA. The timer lives on its own thread (the manager's runtime is dropped
+    /// by `stop_inner`) and is cancelled by the generation check.
+    fn schedule_certificate_renewal(
+        &self,
+        generation: u64,
+        mode: ProxyMode,
+        settings: &ProxySettings,
+        groups: &[AccelerateProjectGroup],
+    ) {
+        let Ok(root) = self.cert.root() else {
+            return;
+        };
+        let Ok(wait) = root.not_after.duration_since(SystemTime::now()) else {
+            return;
+        };
+        let this = self.clone();
+        let settings = settings.clone();
+        let groups = groups.to_vec();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            {
+                let g = this.inner.lock().unwrap();
+                if !g.running || g.start_generation != generation {
+                    return;
+                }
+            }
+            log::info!(
+                target: "wtlite_core::proxy",
+                "根证书到期：重新生成并安装后重启代理"
+            );
+            this.stop();
+            if let Err(e) = this.start_blocking(mode, &settings, &groups) {
+                log::error!(
+                    target: "wtlite_core::proxy",
+                    "根证书轮换后重启代理失败: {e}"
+                );
+            }
+        });
+    }
+
     pub fn stop(&self) {
         let (mode, _) = {
             let g = self.inner.lock().unwrap();

@@ -177,6 +177,9 @@ impl CertificateManager {
         if let Ok(mut g) = self.inner.lock() {
             *g = Some(out.clone());
         }
+        // A fresh certificate is not in any store yet; the next `is_installed`
+        // must probe again instead of trusting the previous root's verdict.
+        self.trusted.store(0, Ordering::Relaxed);
         Ok(out)
     }
 
