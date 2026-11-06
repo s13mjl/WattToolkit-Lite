@@ -642,6 +642,21 @@ pub fn write_request_head(
     write_request_head_version(req, host, port, absolute, framing, false, false)
 }
 
+/// Append one value to the merged list, matching names case-insensitively;
+/// .NET's header store treats them as one header.
+fn push_header_value<'a>(
+    merged: &mut Vec<(String, String, Vec<&'a str>)>,
+    lower: &str,
+    name: String,
+    value: &'a str,
+) {
+    if let Some(entry) = merged.iter_mut().find(|(key, _, _)| key == lower) {
+        entry.2.push(value);
+    } else {
+        merged.push((lower.to_string(), name, vec![value]));
+    }
+}
+
 /// Version-aware form of `write_request_head`.
 pub fn write_request_head_version(
     req: &HttpRequest,
@@ -677,7 +692,8 @@ pub fn write_request_head_version(
     // make the upstream parse the body as chunk framing (GitHub answers every
     // page chunked, so every POST would break). The decoded body is re-framed
     // with a Content-Length instead.
-    let mut has_host = false;
+    // .NET writes `Host` before every other request header.
+    out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
     let mut body_was_framed = false;
     // WebSocket/other protocol upgrades are the one case where the hop-by-hop
     // `Upgrade` header must reach the origin; without it the 101 handshake can
@@ -697,15 +713,17 @@ pub fn write_request_head_version(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    // HTTP/2 clients may split the cookie jar across several `cookie` headers;
-    // HTTP/1.1 upstreams expect one. Merge them (RFC 6265 §5.4).
-    let mut cookies: Vec<&str> = Vec::new();
+    // .NET's `HttpHeaders` merges repeated values on serialization: Cookie
+    // with "; ", User-Agent with " ", every other header with ", ". Names are
+    // matched case-insensitively and the first spelling (canonical for known
+    // headers) is written once.
+    let mut merged: Vec<(String, String, Vec<&str>)> = Vec::new();
     for (k, v) in &req.headers {
         let kl = k.to_lowercase();
+        let name = canonical_header_name(k).unwrap_or(k.as_str()).to_string();
         if kl == "upgrade" {
             if upgrade.is_some() {
-                let name = canonical_header_name(k).unwrap_or(k.as_str());
-                out.extend_from_slice(format!("{name}: {v}\r\n").as_bytes());
+                push_header_value(&mut merged, &kl, name, v);
             }
             continue;
         }
@@ -716,7 +734,7 @@ pub fn write_request_head_version(
                 && v.split(',')
                     .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
             {
-                out.extend_from_slice(b"TE: trailers\r\n");
+                push_header_value(&mut merged, "te", "TE".to_string(), "trailers");
             }
             continue;
         }
@@ -734,27 +752,21 @@ pub fn write_request_head_version(
             body_was_framed = true;
             continue;
         }
-        if kl == "cookie" {
-            if !v.trim().is_empty() {
-                cookies.push(v.trim());
-            }
-            continue;
-        }
         if kl == "host" {
-            has_host = true;
-            out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
             continue;
         }
-        let name = canonical_header_name(k).unwrap_or(k.as_str());
-        out.extend_from_slice(format!("{name}: {v}\r\n").as_bytes());
+        let value: &str = if kl == "cookie" { v.trim() } else { v };
+        push_header_value(&mut merged, &kl, name, value);
     }
-    if !has_host {
-        out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
-    }
-    if !cookies.is_empty() {
-        out.extend_from_slice(b"Cookie: ");
-        out.extend_from_slice(cookies.join("; ").as_bytes());
-        out.extend_from_slice(b"\r\n");
+    for (lower, name, values) in merged {
+        let separator = if lower == "cookie" {
+            "; "
+        } else if lower == "user-agent" {
+            " "
+        } else {
+            ", "
+        };
+        out.extend_from_slice(format!("{name}: {}\r\n", values.join(separator)).as_bytes());
     }
     // .NET writes `Content-Length: 0` when a method that must carry a body has no
     // content (`HttpConnection`'s request writer, `HttpMethod.MustHaveRequestBody`),
@@ -3498,6 +3510,36 @@ mod tests {
         ] {
             assert_eq!(outbound_path_absolute(raw), expected, "raw: {raw:?}");
         }
+    }
+
+    /// .NET joins repeated request header values: Cookie with "; ", User-Agent
+    /// with " ", everything else with ", "; the name is written once and Host
+    /// always leads (probe-confirmed).
+    #[test]
+    fn repeated_request_headers_are_joined_like_dotnet() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("x-multi".to_string(), "a".to_string()),
+                ("X-MULTI".to_string(), "b".to_string()),
+                ("user-agent".to_string(), "u1".to_string()),
+                ("user-agent".to_string(), "u2".to_string()),
+                ("cookie".to_string(), "a=b".to_string()),
+                ("cookie".to_string(), "c=d".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert!(
+            wire.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"),
+            "{wire}"
+        );
+        assert!(wire.contains("\r\nx-multi: a, b\r\n"), "{wire}");
+        assert!(wire.contains("\r\nUser-Agent: u1 u2\r\n"), "{wire}");
+        assert!(wire.contains("\r\nCookie: a=b; c=d\r\n"), "{wire}");
+        assert_eq!(wire.matches("x-multi").count(), 1, "{wire}");
     }
 
     #[test]
