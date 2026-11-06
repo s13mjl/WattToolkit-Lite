@@ -351,7 +351,13 @@ impl App {
             ids::GEN_AUTORUN => {
                 let on = win32::get_check(self.ui.gen_autorun);
                 self.settings.general.auto_run_on_startup = on;
-                match wtlite_core::settings::set_auto_run_on_startup(on) {
+                let r = wtlite_core::settings::set_auto_run_on_startup(on);
+                // The scheduled task is a side effect outside the settings file;
+                // persist the switch in the same step (`SettingsProperty`
+                // semantics in the original) so both can never disagree across
+                // a crash that skips the Save button.
+                let _ = self.settings.save();
+                match r {
                     Ok(()) => self.toast("开机自启动设置已更新"),
                     Err(e) => self.toast(format!("开机自启动设置失败: {e}")),
                 }
