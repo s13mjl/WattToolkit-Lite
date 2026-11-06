@@ -436,6 +436,33 @@ mod tests {
         }
     }
 
+    /// The decoded real cache must also survive `manifest::build`, which is what
+    /// the proxy runs at startup: every top-level node has patterns and the data
+    /// carries entries with an address or an alias.
+    #[test]
+    fn the_originals_own_cache_builds_a_tree() {
+        for path in crate::paths::original_accelerate_paths() {
+            if !path.exists() {
+                continue;
+            }
+            let groups = load(&path).unwrap();
+            let tree = crate::manifest::build(&groups, "127.0.0.1");
+            assert!(!tree.is_empty(), "{} built an empty tree", path.display());
+            assert!(
+                tree.iter().all(|node| !node.patterns().is_empty()),
+                "{} built a node without patterns",
+                path.display()
+            );
+            assert!(
+                tree.iter()
+                    .any(|node| { node.config().alias.is_some() || !node.config().ips.is_empty() }),
+                "{} built no local entry with an address or alias",
+                path.display()
+            );
+            return;
+        }
+    }
+
     fn lz4_literal_only(literal: &[u8]) -> Vec<u8> {
         // One sequence: token = (literal<<4), the literals, no match.
         let mut out = Vec::new();
