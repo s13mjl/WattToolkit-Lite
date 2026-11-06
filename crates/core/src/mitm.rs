@@ -1105,6 +1105,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // body copy - everything below.
     let started = std::time::Instant::now();
     let replayable = body.replayable();
+    // A 502 can keep the connection only when nothing of the next request is
+    // still on the stream: streamed and HTTP/2 bodies are not drained here.
+    let bodyless = matches!(body, BodySource::Buffered) && req.body.is_empty();
     let cfg = rt.config.read().unwrap().clone();
     // The manifest's own patterns are matched against the request URL -
     // `TryGetDomainConfig` receives `host[:port]/path?query`
@@ -1176,14 +1179,16 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // `ForwarderError.Request`; local answers above still win, as they do in the
     // original's middleware.
     if http1::request_has_non_ascii_header(req) {
-        write_forwarder_error(
+        return write_forwarder_error(
             write_half,
             http1::ForwarderError::Request,
             "Request headers must contain only ASCII characters.",
             crate::fwd::allow_private_network(req),
+            http10,
+            client_close,
+            bodyless,
         )
         .await;
-        return false;
     }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
     // The original `ConnectCallback` hand-builds the TLS stream and never sets
@@ -1311,6 +1316,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     Ok((stream, head, peer, previous.sni.clone(), previous.no_sni)),
                     http10,
                     client_close,
+                    bodyless,
                 )
                 .await;
             }
@@ -1323,14 +1329,16 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 if !retry_response || !replayable {
                     // A dead reused connection before the response head is the
                     // same HttpClient failure as any other transport error.
-                    write_forwarder_error(
+                    return write_forwarder_error(
                         write_half,
                         http1::ForwarderError::Request,
                         "An error occurred while sending the request.",
                         crate::fwd::allow_private_network(req),
+                        http10,
+                        client_close,
+                        bodyless,
                     )
                     .await;
-                    return false;
                 }
             }
         }
@@ -1469,6 +1477,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 outcome,
                 http10,
                 client_close,
+                bodyless,
             )
             .await;
         }
@@ -1485,6 +1494,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         outcome,
         http10,
         client_close,
+        bodyless,
     )
     .await
 }
@@ -1511,6 +1521,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     outcome: Result<UpstreamAnswer, UpstreamFailure>,
     http10: bool,
     client_close: bool,
+    bodyless: bool,
 ) -> bool {
     let (mut stream, mut head, _, sni, no_sni) = match outcome {
         Ok(answer) => answer,
@@ -1522,11 +1533,14 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             let message = format!(
                 "Could not find any IP that can be successfully connected. ({host}:{port})"
             );
-            write_forwarder_error(
+            let keep = write_forwarder_error(
                 write_half,
                 http1::ForwarderError::Request,
                 &message,
                 crate::fwd::allow_private_network(req),
+                http10,
+                client_close,
+                bodyless,
             )
             .await;
             // The same line the original writes, with the exception it carried
@@ -1542,7 +1556,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     started.elapsed(),
                 ),
             ));
-            return false;
+            return keep;
         }
     };
     // A Private-Network-Access preflight is answered on the way through, then
@@ -2070,15 +2084,26 @@ async fn write_400<W: tokio::io::AsyncWrite + Unpin>(w: &mut W) {
 /// The decrypting path's answer to a forward that never produced a response: the
 /// same `{error}:{message}` body the original's `HandleErrorAsync` writes onto
 /// YARP's 502 (the message is this program's own, the shape is the original's).
+#[allow(clippy::too_many_arguments)]
 async fn write_forwarder_error<W: tokio::io::AsyncWrite + Unpin>(
     w: &mut W,
     error: http1::ForwarderError,
     message: &str,
     pna: bool,
-) {
+    http10: bool,
+    client_close: bool,
+    bodyless: bool,
+) -> bool {
     let _ = w
-        .write_all(&http1::forwarder_error(error, message, pna))
+        .write_all(&http1::forwarder_error(
+            error,
+            message,
+            pna,
+            http10,
+            client_close,
+        ))
         .await;
+    http1::forwarder_error_keeps_alive(http10, client_close, bodyless)
 }
 
 /// The upstream SNI candidates for one request, in the order they are offered.
@@ -2859,7 +2884,7 @@ mod tests {
         let connector = test_client(&root);
 
         let mut tls = connect_test_client(&connector, addr).await;
-        tls.write_all(b"GET / HTTP/1.1\r\nHost: upstream.test\r\n\r\n")
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: upstream.test\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let answer = read_until(&mut tls, None).await;
@@ -2867,6 +2892,8 @@ mod tests {
             http1::ForwarderError::Request,
             "Could not find any IP that can be successfully connected. (upstream.test:443)",
             false,
+            false,
+            true,
         );
         // The two `Date` values are stamped independently (and may differ by a
         // second); everything else must match byte for byte.
@@ -2895,14 +2922,22 @@ mod tests {
         let addr = test_mitm_listener(rt, 443).await;
         let connector = test_client(&root);
         let mut tls = connect_test_client(&connector, addr).await;
-        tls.write_all("GET / HTTP/1.1\r\nHost: upstream.test\r\nX-Test: café\r\n\r\n".as_bytes())
-            .await
-            .unwrap();
+        tls.write_all(
+            "GET / HTTP/1.1\r\nHost: upstream.test\r\nX-Test: café\r\nConnection: close\r\n\r\n"
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
         let answer = read_until(&mut tls, None).await;
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         assert!(
-            text.ends_with("Request:Request headers must contain only ASCII characters."),
+            text.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{text}"
+        );
+        let body = "Request:Request headers must contain only ASCII characters.";
+        assert!(
+            text.contains(&format!("\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
             "{text}"
         );
     }

@@ -1674,24 +1674,57 @@ impl std::fmt::Display for ForwarderError {
 
 /// The answer the original gives when forwarding fails: YARP has already put 502
 /// on the response, and `HttpReverseProxyMiddleware.HandleErrorAsync` (L252-L255)
-/// writes `$"{ForwarderError}:{exception message}"` as the body - no content type,
-/// no `Content-Length`, and the connection then closes, so the client reads to the
-/// end. `message` is the `Exception.Message` SocketsHttpHandler would have
-/// carried: a connect exhaustion appends the destination authority, an SSL
-/// failure uses its own text, and a connection that dies before the response
-/// head is the generic send failure. A few Lite-only causes have no original
-/// counterpart and use the nearest equivalent.
-pub fn forwarder_error(error: ForwarderError, message: &str, pna: bool) -> Vec<u8> {
+/// writes `$"{ForwarderError}:{exception message}"` as the body - no content
+/// type. Kestrel then frames that body itself: chunked (and keep-alive) on
+/// HTTP/1.1, close-delimited on HTTP/1.0. `message` is the
+/// `Exception.Message` SocketsHttpHandler would have carried: a connect
+/// exhaustion appends the destination authority, an SSL failure uses its own
+/// text, and a connection that dies before the response head is the generic
+/// send failure. A few Lite-only causes have no original counterpart and use
+/// the nearest equivalent.
+pub fn forwarder_error(
+    error: ForwarderError,
+    message: &str,
+    pna: bool,
+    http10: bool,
+    client_close: bool,
+) -> Vec<u8> {
     let pna = if pna {
         "Access-Control-Allow-Private-Network: true\r\n"
     } else {
         ""
     };
-    format!(
-        "HTTP/1.1 502 Bad Gateway\r\n{pna}Date: {}\r\nConnection: close\r\n\r\n{error}:{message}",
-        http_date_now()
-    )
-    .into_bytes()
+    let body = format!("{error}:{message}");
+    let date = http_date_now();
+    // Kestrel frames the middleware's `WriteAsync` body with chunked coding on
+    // HTTP/1.1 (keeping the connection), adds `Connection: close` when the
+    // client asked for it, and falls back to a close-delimited body for
+    // HTTP/1.0, which cannot chunk. Custom headers follow the framing headers.
+    if http10 {
+        let mut out =
+            format!("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nDate: {date}\r\n{pna}\r\n");
+        out.push_str(&body);
+        out.into_bytes()
+    } else if client_close {
+        format!(
+            "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nDate: {date}\r\nTransfer-Encoding: chunked\r\n{pna}\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        )
+        .into_bytes()
+    } else {
+        format!(
+            "HTTP/1.1 502 Bad Gateway\r\nDate: {date}\r\nTransfer-Encoding: chunked\r\n{pna}\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        )
+        .into_bytes()
+    }
+}
+
+/// Whether the connection can serve another request after a failed forward:
+/// an HTTP/1.1 client stays unless it asked to close, and only when the
+/// request body was fully consumed (a streamed body is not drained here).
+pub fn forwarder_error_keeps_alive(http10: bool, client_close: bool, bodyless: bool) -> bool {
+    !http10 && !client_close && bodyless
 }
 
 /// How long an upstream may take to produce the first response bytes after the
@@ -1860,37 +1893,91 @@ mod tests {
     /// `Content-Length`, a Kestrel `Date`, terminated by the connection closing.
     #[test]
     fn a_failed_forward_carries_the_original_error_body() {
-        let answer = forwarder_error(
+        let message =
+            "Could not find any IP that can be successfully connected. (example.test:443)";
+        let body = format!("Request:{message}");
+        // HTTP/1.1 keep-alive: Kestrel chunks the middleware's WriteAsync body
+        // and keeps the connection.
+        let text = String::from_utf8(forwarder_error(
             ForwarderError::Request,
-            "Could not find any IP that can be successfully connected. (example.test:443)",
+            message,
             false,
-        );
-        let text = String::from_utf8(answer).unwrap();
+            false,
+            false,
+        ))
+        .unwrap();
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
-        assert!(text.contains("\r\nConnection: close\r\n\r\n"), "{text}");
+        assert!(
+            text.contains("\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            "{text}"
+        );
         assert!(
             text.lines()
                 .any(|line| line.starts_with("Date: ") && line.ends_with(" GMT")),
             "{text}"
         );
-        assert_eq!(
-            text.rsplit("\r\n\r\n").next().unwrap(),
-            "Request:Could not find any IP that can be successfully connected. (example.test:443)"
+        assert!(!text.contains("Connection"), "{text}");
+        assert!(
+            text.ends_with(&format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
+            "{text}"
         );
+
+        // HTTP/1.1 with `Connection: close`: chunked, then close.
+        let text = String::from_utf8(forwarder_error(
+            ForwarderError::Request,
+            message,
+            false,
+            false,
+            true,
+        ))
+        .unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{text}"
+        );
+
+        // HTTP/1.0 cannot chunk: close-delimited body after the same headers.
+        let text = String::from_utf8(forwarder_error(
+            ForwarderError::Request,
+            message,
+            false,
+            true,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{text}"
+        );
+        assert!(!text.contains("Transfer-Encoding"), "{text}");
+        assert!(text.ends_with(&body), "{text}");
     }
 
     /// `HttpLocalRequestMiddleware` sets the PNA header before YARP runs, so the
     /// 502 it writes for a failed forward carries it too.
     #[test]
     fn a_failed_forward_carries_the_private_network_header_when_asked() {
-        let text =
-            String::from_utf8(forwarder_error(ForwarderError::Request, "boom", true)).unwrap();
+        let text = String::from_utf8(forwarder_error(
+            ForwarderError::Request,
+            "boom",
+            true,
+            false,
+            false,
+        ))
+        .unwrap();
+        // Kestrel writes its framing headers before the middleware's own.
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         assert!(
-            text.starts_with(
-                "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Private-Network: true\r\n"
+            text.contains(
+                "\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Private-Network: true\r\n\r\n"
             ),
             "{text}"
         );
+        assert!(text.ends_with("Request:boom\r\n0\r\n\r\n"), "{text}");
     }
 
     fn ip(o: [u8; 4]) -> IpAddr {

@@ -2558,10 +2558,96 @@ mod tests {
             answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
             "unexpected answer: {answer}"
         );
+        let body = "Request:Request headers must contain only ASCII characters.";
         assert!(
-            answer.ends_with("Request:Request headers must contain only ASCII characters."),
+            answer.contains(&format!("\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
             "unexpected answer: {answer}"
         );
+    }
+
+    /// Kestrel's 502 is chunked and keeps the HTTP/1.1 connection, so the next
+    /// request is served from the same client connection.
+    #[tokio::test]
+    async fn a_failed_forward_keeps_the_client_connection_alive() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+
+        let target = format!("http://127.0.0.1:{}/x", up_addr.port());
+        client
+            .write_all(
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Test: café\r\n\r\n",
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut first = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let read = client.read(&mut byte).await.unwrap();
+            assert!(read != 0, "the proxy closed after the 502");
+            first.push(byte[0]);
+            if first.ends_with(b"\r\n0\r\n\r\n") {
+                break;
+            }
+        }
+        let first = String::from_utf8_lossy(&first);
+        assert!(first.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{first}");
+        assert!(
+            first.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{first}"
+        );
+        assert!(!first.contains("Connection: close"), "{first}");
+
+        client
+            .write_all(
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        let text = String::from_utf8_lossy(&rest);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.ends_with("ok"), "{text}");
+        task.await.unwrap().unwrap();
+        seen.await.unwrap();
     }
 
     /// The plain proxy leg relays a protocol upgrade (WebSocket): the 101 keeps
@@ -3138,12 +3224,14 @@ mod tests {
             answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
             "unexpected answer: {answer}"
         );
-        // The body is the original's `{ForwarderError}:{exception message}`; the
-        // HttpClient-wrapped connect failure carries the destination authority.
+        // The body is the original's `{ForwarderError}:{exception message}`
+        // chunked by Kestrel; the HttpClient-wrapped connect failure carries the
+        // destination authority.
+        let body = format!(
+            "Request:Could not find any IP that can be successfully connected. (127.0.0.2:{upstream_port})"
+        );
         assert!(
-            answer.ends_with(&format!(
-                "Request:Could not find any IP that can be successfully connected. (127.0.0.2:{upstream_port})"
-            )),
+            answer.contains(&format!("\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
             "unexpected answer: {answer}"
         );
     }
@@ -3671,6 +3759,10 @@ async fn handle_http_body(
     };
     let mut req2 = req.clone();
     req2.path = path;
+    // A 502 can keep the connection only when the next request can start
+    // cleanly: a body still on the stream is not drained here.
+    let bodyless_request =
+        req2.body.is_empty() && framing.is_none_or(|framing| framing == http1::BodyFraming::None);
 
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
@@ -3857,14 +3949,17 @@ async fn handle_http_body(
     // must contain only ASCII characters."), which YARP reports as
     // `ForwarderError.Request`; local answers above still win.
     if http1::request_has_non_ascii_header(&req2) {
-        send_forwarder_error(
+        let keep = send_forwarder_error(
             tcp,
             http1::ForwarderError::Request,
             "Request headers must contain only ASCII characters.",
             allow_private_network(&req2),
+            http10,
+            client_close,
+            bodyless_request,
         )
         .await;
-        return Ok(false);
+        return Ok(keep);
     }
     // `SocketsHttpHandler` keeps idle keep-alive connections per origin; reuse
     // one for an idempotent request when this leg is a direct plain-TCP dial.
@@ -3907,16 +4002,19 @@ async fn handle_http_body(
         None => {
             // HttpClient surfaces the ConnectCallback's aggregate with the
             // destination authority appended: `{message} ({host}:{port})`.
-            send_forwarder_error(
+            let keep = send_forwarder_error(
                 tcp,
                 http1::ForwarderError::Request,
                 &format!(
                     "Could not find any IP that can be successfully connected. ({host}:{port})"
                 ),
                 allow_private_network(&req2),
+                http10,
+                client_close,
+                bodyless_request,
             )
             .await;
-            return Ok(false);
+            return Ok(keep);
         }
     };
     // The destination's scheme picks the transport, exactly as YARP dials the
@@ -3929,14 +4027,17 @@ async fn handle_http_body(
         let dns_name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
             Ok(name) => name,
             Err(_) => {
-                send_forwarder_error(
+                let keep = send_forwarder_error(
                     tcp,
                     http1::ForwarderError::Request,
                     "The requested URI host is not a valid DNS name.",
                     allow_private_network(&req2),
+                    http10,
+                    client_close,
+                    bodyless_request,
                 )
                 .await;
-                return Ok(false);
+                return Ok(keep);
             }
         };
         // One connect budget for the handshake, as on every other TLS leg.
@@ -3966,7 +4067,7 @@ async fn handle_http_body(
                 {
                     TransmitOutcome::Done { keep, .. } => Ok(keep),
                     TransmitOutcome::NoResponse => {
-                        answer_no_response(
+                        let keep = answer_no_response(
                             tcp,
                             rt,
                             &req2,
@@ -3975,23 +4076,29 @@ async fn handle_http_body(
                             &req.method,
                             "http",
                             started,
+                            http10,
+                            client_close,
+                            bodyless_request,
                         )
                         .await;
-                        Ok(false)
+                        Ok(keep)
                     }
                     TransmitOutcome::ClientBroken => Ok(false),
                 }
             }
             _ => {
                 rt.send_log(format!("[HTTP] {host}:{port} TLS handshake failed"));
-                send_forwarder_error(
+                let keep = send_forwarder_error(
                     tcp,
                     http1::ForwarderError::Request,
                     "The SSL connection could not be established, see inner exception.",
                     allow_private_network(&req2),
+                    http10,
+                    client_close,
+                    bodyless_request,
                 )
                 .await;
-                Ok(false)
+                Ok(keep)
             }
         }
     } else {
@@ -4047,7 +4154,7 @@ async fn handle_http_body(
                                 continue;
                             }
                             None => {
-                                answer_no_response(
+                                let keep = answer_no_response(
                                     tcp,
                                     rt,
                                     &req2,
@@ -4056,15 +4163,30 @@ async fn handle_http_body(
                                     &req.method,
                                     "http",
                                     started,
+                                    http10,
+                                    client_close,
+                                    bodyless_request,
                                 )
                                 .await;
-                                return Ok(false);
+                                return Ok(keep);
                             }
                         }
                     }
-                    answer_no_response(tcp, rt, &req2, &host, port, &req.method, "http", started)
-                        .await;
-                    return Ok(false);
+                    let keep = answer_no_response(
+                        tcp,
+                        rt,
+                        &req2,
+                        &host,
+                        port,
+                        &req.method,
+                        "http",
+                        started,
+                        http10,
+                        client_close,
+                        bodyless_request,
+                    )
+                    .await;
+                    return Ok(keep);
                 }
             }
         }
@@ -4073,15 +4195,26 @@ async fn handle_http_body(
 
 /// Answer a request the way a failed forward is answered upstream: the 502 YARP
 /// has already started, plus `HandleErrorAsync`'s `{error}:{message}` body.
+#[allow(clippy::too_many_arguments)]
 async fn send_forwarder_error(
     tcp: &mut TcpStream,
     error: http1::ForwarderError,
     message: &str,
     pna: bool,
-) {
+    http10: bool,
+    client_close: bool,
+    bodyless: bool,
+) -> bool {
     let _ = tcp
-        .write_all(&http1::forwarder_error(error, message, pna))
+        .write_all(&http1::forwarder_error(
+            error,
+            message,
+            pna,
+            http10,
+            client_close,
+        ))
         .await;
+    http1::forwarder_error_keeps_alive(http10, client_close, bodyless)
 }
 
 /// Dial one plain upstream for `host:port`, including the unmatched-host
@@ -4145,9 +4278,12 @@ async fn answer_no_response(
     method: &str,
     scheme: &str,
     started: std::time::Instant,
-) {
+    http10: bool,
+    client_close: bool,
+    bodyless: bool,
+) -> bool {
     // An upstream that accepts the request but stalls must not leave the client
-    // hanging either: answer 502 and close.
+    // hanging either: answer 502.
     rt.send_log(format!("[HTTP] no response from {host}:{port}"));
     // The failed forward is logged the way the original's middleware does it:
     // the same responded-line, with the exception appended.
@@ -4169,8 +4305,11 @@ async fn answer_no_response(
         http1::ForwarderError::Request,
         "An error occurred while sending the request.",
         allow_private_network(req2),
+        http10,
+        client_close,
+        bodyless,
     )
-    .await;
+    .await
 }
 
 /// Result of one upstream attempt.
