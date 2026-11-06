@@ -9,6 +9,7 @@
 
 mod actions;
 mod app;
+mod cli;
 mod dialogs;
 mod ids;
 mod pages;
@@ -310,33 +311,16 @@ pub fn run(icon: IconData) -> Result<(), String> {
     // `proxy on|off|toggle` and `shutdown`. A second launch forwards its command
     // to the first instance over the pipe (`show` when it has none) and exits.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut startup_proxy: Option<&'static str> = None;
-    let mut shutdown = false;
-    if let Some(i) = args.iter().position(|a| a == "-clt") {
-        match args.get(i + 1).map(String::as_str) {
-            Some("proxy") => {
-                startup_proxy = Some(match args.get(i + 2).map(String::as_str) {
-                    Some("on") => "proxy on",
-                    Some("off") => "proxy off",
-                    _ => "proxy toggle",
-                });
-            }
-            Some("shutdown") => shutdown = true,
-            _ => {}
-        }
-    }
+    let cli = cli::Cli::parse(&args);
+    let startup_proxy = cli.proxy;
     let Some(_instance) = single_instance::acquire() else {
-        let line = if shutdown {
-            "shutdown"
-        } else {
-            startup_proxy.unwrap_or("show")
-        };
+        let line = cli.pipe_line();
         if !single_instance::send_command(line) {
             log::warn!("single-instance command `{line}` was not delivered");
         }
         return Ok(());
     };
-    if shutdown {
+    if cli.shutdown {
         // `-clt shutdown` only addresses an existing instance; nothing to end.
         return Ok(());
     }
@@ -413,8 +397,7 @@ pub fn run(icon: IconData) -> Result<(), String> {
         // The original's boot task starts the program with `-clt c -silence`
         // (`IPlatformService.SystemBootRunArguments`), and `-silence` forces the
         // minimized-to-tray start (`Startup.Commands`: `IsMinimize = silence`).
-        let silence = std::env::args().any(|arg| arg == "-silence" || arg == "--silence")
-            || startup_proxy.is_some();
+        let silence = cli.silence || startup_proxy.is_some();
         let minimize = minimize || silence;
         if minimize {
             with_app(|a| a.hidden_to_tray = true);
