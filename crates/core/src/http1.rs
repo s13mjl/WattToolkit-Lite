@@ -198,29 +198,72 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
         }
     }
-    let header_text = String::from_utf8_lossy(&buf).to_string();
-    let mut lines = header_text.lines();
-    let Some(request_line) = lines.next() else {
+    // The request line is parsed from bytes: Kestrel rejects non-ASCII and NUL
+    // in the target but accepts control bytes such as TAB, so a lossy string
+    // view would both admit raw UTF-8 and mangle what gets forwarded.
+    let line_end = buf
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(buf.len());
+    let line = &buf[..line_end];
+    let Some(space) = line.iter().position(|&b| b == b' ') else {
         write_reject(stream, "400 Bad Request").await;
         return None;
     };
-    let mut rl = request_line.split(' ');
-    // Kestrel's request-line parser wants exactly `method SP target SP version`
-    // with single spaces; HTTP/0.9 and unknown versions are rejected with 400.
-    let (Some(method), Some(path), Some(version), None) =
-        (rl.next(), rl.next(), rl.next(), rl.next())
-    else {
+    let method_bytes = &line[..space];
+    let rest = &line[space + 1..];
+    let Some(&first) = rest.first() else {
         write_reject(stream, "400 Bad Request").await;
         return None;
     };
-    if method.is_empty()
-        || path.is_empty()
-        || !method.bytes().all(is_token_byte)
-        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    // Kestrel rejects an empty target and one whose first byte is a space, '?'
+    // or '%'; the method must be a non-empty token.
+    if method_bytes.is_empty()
+        || !method_bytes.iter().all(|&b| is_token_byte(b))
+        || first == b' '
+        || first == b'?'
+        || first == b'%'
     {
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
+    let target_end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
+    let target = &rest[..target_end];
+    // `GetAsciiStringNonNullCharacters`: NUL and any byte above 0x7F reject the
+    // request; TAB, CR and DEL are ordinary target bytes.
+    if target.iter().any(|&b| b == 0 || b > 0x7f) {
+        write_reject(stream, "400 Bad Request").await;
+        return None;
+    }
+    let method = std::str::from_utf8(method_bytes).unwrap_or_default();
+    // Kestrel's asterisk-form only exists for OPTIONS ("OptionsMethodRequired"
+    // is a 405 with `Allow: OPTIONS`).
+    if target == b"*" && method != "OPTIONS" {
+        write_reject_allow(stream, "405 Method Not Allowed", "OPTIONS").await;
+        return None;
+    }
+    // A target that is neither origin-form, asterisk-form nor an absolute URI
+    // is authority-form, which Kestrel only accepts for CONNECT.
+    if target != b"*"
+        && !target.starts_with(b"/")
+        && !target.starts_with(b"http://")
+        && !target.starts_with(b"https://")
+        && method != "CONNECT"
+    {
+        write_reject_allow(stream, "405 Method Not Allowed", "CONNECT").await;
+        return None;
+    }
+    // Kestrel skips any run of spaces between the target and the version; at
+    // least one is required, since the scan above stopped on it.
+    let mut version_start = target_end;
+    while version_start < rest.len() && rest[version_start] == b' ' {
+        version_start += 1;
+    }
+    if version_start == target_end || version_start == rest.len() {
+        write_reject(stream, "400 Bad Request").await;
+        return None;
+    }
+    let version = std::str::from_utf8(&rest[version_start..]).unwrap_or("");
     if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
         // A syntactically valid but unsupported version is Kestrel's 505; a
         // malformed version token stays a 400 (both confirmed with a probe).
@@ -247,10 +290,14 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         return None;
     }
     let http10 = version == "HTTP/1.0";
-    let (method, path) = (method.to_string(), path.to_string());
+    let (method, path) = (
+        method.to_string(),
+        String::from_utf8_lossy(target).into_owned(),
+    );
+    let header_text = String::from_utf8_lossy(&buf[line_end + 2..]).to_string();
     let mut hosts = 0usize;
     let mut headers = Vec::new();
-    for line in lines {
+    for line in header_text.lines() {
         if line.is_empty() {
             continue;
         }
@@ -326,6 +373,17 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 async fn write_reject<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\n\r\n",
+        http_date_now()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// Kestrel's 405 answer for a wrong asterisk/authority-form method carries the
+/// allowed method in `Allow` after the automatic headers.
+async fn write_reject_allow<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &str, allow: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\nAllow: {allow}\r\n\r\n",
         http_date_now()
     );
     let _ = stream.write_all(response.as_bytes()).await;
@@ -2581,6 +2639,60 @@ mod tests {
         expect_400("GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x01\r\n\r\n").await;
+    }
+
+    /// Kestrel skips any run of spaces between the target and the version, so
+    /// `GET /  HTTP/1.1` is a normal request; the target itself may carry TAB,
+    /// CR or DEL (a probe confirmed it), but NUL, non-ASCII bytes and a target
+    /// starting with '?' or '%' reject the line.
+    #[tokio::test]
+    async fn the_request_line_follows_kestrel_target_grammar() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"GET /a\tb  HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.path, "/a\tb");
+
+        expect_400("GET /\x00 HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        expect_400("GET /\u{4e2d} HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        expect_400("GET ?x HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        expect_400("GET %2f HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    }
+
+    /// Kestrel answers `GET *` with 405 and `Allow: OPTIONS`, and a
+    /// non-CONNECT authority-form target with 405 and `Allow: CONNECT`.
+    #[tokio::test]
+    async fn wrong_target_forms_get_kestrel_405s() {
+        for (line, allow) in [
+            ("GET * HTTP/1.1\r\nHost: x\r\n\r\n", "OPTIONS"),
+            ("GET foo HTTP/1.1\r\nHost: x\r\n\r\n", "CONNECT"),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request(&mut server).await });
+            client.write_all(line.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            let text = String::from_utf8_lossy(&answer);
+            assert!(
+                text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                "{text}"
+            );
+            assert!(text.contains(&format!("\r\nAllow: {allow}\r\n")), "{text}");
+            assert!(task.await.unwrap().is_none());
+        }
+
+        // OPTIONS * is valid asterisk-form and reaches the proxy untouched.
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.path, "*");
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.
