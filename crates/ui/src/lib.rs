@@ -405,14 +405,17 @@ pub fn run(icon: IconData) -> Result<(), String> {
         with_app(|a| a.layout());
         wm::SetTimer(hwnd, win32::TIMER_UI, 300, None);
 
-        let minimize =
-            with_app(|a| a.settings.general.minimize_on_startup && a.tray_enabled).unwrap_or(false);
+        // `MinimizeOnStartup` and `-silence` both set the original's
+        // `Startup.IsMinimize`, which starts with no visible window regardless
+        // of the tray ("desktop.MainWindow = null" in App.axaml.cs); a later
+        // launch's `show` or a tray click brings it back either way.
+        let minimize = with_app(|a| a.settings.general.minimize_on_startup).unwrap_or(false);
         // The original's boot task starts the program with `-clt c -silence`
         // (`IPlatformService.SystemBootRunArguments`), and `-silence` forces the
         // minimized-to-tray start (`Startup.Commands`: `IsMinimize = silence`).
         let silence = std::env::args().any(|arg| arg == "-silence" || arg == "--silence")
             || startup_proxy.is_some();
-        let minimize = minimize || (silence && with_app(|a| a.tray_enabled).unwrap_or(false));
+        let minimize = minimize || silence;
         if minimize {
             with_app(|a| a.hidden_to_tray = true);
         } else {
