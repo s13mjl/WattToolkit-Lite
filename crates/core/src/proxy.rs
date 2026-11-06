@@ -1047,24 +1047,41 @@ impl ProxyManager {
                 // DNS answers point at loopback, so the plain-http redirect
                 // listener covers both loopback families (same role as the
                 // original `ListenHttpReverseProxy` when EnableHttpProxyToHttps).
+                // Like the 443 listener, a busy 80 falls back to the first free
+                // port with the loopback rewrite - the original binds `HttpPort`
+                // (`GetAvailableTcpPort(80)`) and its `HttpInterceptor` moves
+                // loopback:80 there.
                 let mut redirect_tasks = Vec::new();
                 if settings.enable_http_proxy_to_https {
-                    for bind in [
-                        SocketAddr::from(([127, 0, 0, 1], 80u16)),
-                        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 80u16)),
-                    ] {
-                        match tokio::net::TcpListener::bind(bind).await {
-                            Ok(listener) => {
-                                let domains = domains_arc.clone();
-                                redirect_tasks.push(tokio::spawn(async move {
-                                    run_http_redirect_on(listener, domains).await
-                                }));
+                    match bind_available(IpAddr::from([127, 0, 0, 1]), 80u16).await {
+                        Ok((listener, http_port)) => {
+                            self.start_tcp_redirect(80u16, http_port);
+                            let domains = domains_arc.clone();
+                            redirect_tasks.push(tokio::spawn(async move {
+                                run_http_redirect_on(listener, domains).await
+                            }));
+                            match tokio::net::TcpListener::bind((
+                                std::net::Ipv6Addr::LOCALHOST,
+                                http_port,
+                            ))
+                            .await
+                            {
+                                Ok(listener) => {
+                                    let domains = domains_arc.clone();
+                                    redirect_tasks.push(tokio::spawn(async move {
+                                        run_http_redirect_on(listener, domains).await
+                                    }));
+                                }
+                                Err(e) => log::warn!(
+                                    target: "wtlite_core::proxy",
+                                    "IPv6 {http_port} 监听绑定失败（IPv6 http→https 重定向不可用）: {e}"
+                                ),
                             }
-                            Err(e) => log::warn!(
-                                target: "wtlite_core::proxy",
-                                "{bind} 监听绑定失败（http→https 重定向不可用）: {e}"
-                            ),
                         }
+                        Err(e) => log::warn!(
+                            target: "wtlite_core::proxy",
+                            "80 起无可用端口（http→https 重定向不可用）: {e}"
+                        ),
                     }
                 }
                 let mut g = self.inner.lock().unwrap();
