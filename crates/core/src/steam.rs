@@ -17,7 +17,7 @@ mod win {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess};
 
     fn entry_name(entry: &PROCESSENTRY32W) -> String {
         let end = entry
@@ -58,21 +58,38 @@ mod win {
     }
 
     pub(super) fn kill() -> Result<usize, String> {
-        let mut killed = 0;
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_TERMINATE};
+        // SYNCHRONIZE (0x00100000): the right WaitForSingleObject needs, not
+        // exported by this binding's Foundation module.
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let mut killed = 0usize;
+        let mut errors: Vec<String> = Vec::new();
         for_each_process(|name, pid| {
             if !KILL_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n)) {
                 return;
             }
-            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            // `KillSteamProcessCore` kills, waits for the exit and turns any
+            // failure into an exception the caller reports; the same shape here.
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
             if handle.is_null() {
+                errors.push(format!("{name} ({pid}) 无法打开"));
                 return;
             }
             if unsafe { TerminateProcess(handle, 1) } != 0 {
+                // A bounded wait: TerminateProcess returns before the process is
+                // gone, and `.NET WaitForExit()` waits without a limit.
+                unsafe { WaitForSingleObject(handle, 5000) };
                 killed += 1;
+            } else {
+                errors.push(format!("{name} ({pid}) 无法终止"));
             }
             unsafe { CloseHandle(handle) };
         });
-        Ok(killed)
+        if errors.is_empty() {
+            Ok(killed)
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 
