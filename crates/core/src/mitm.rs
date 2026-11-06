@@ -397,6 +397,16 @@ async fn handle_h2_request(
 ) -> Result<(), String> {
     let (parts, body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
+    // Kestrel keys `:scheme` to the connection's TLS state: this listener is
+    // TLS-only, so anything but `https` resets the stream (probe: `https` and
+    // `ftp` over h2c are RST).
+    if parts.uri.scheme_str() != Some("https") {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
+    // A `#` in `:path` is kept by Kestrel's path/raw target, but `http::Uri`
+    // rejects fragments outright, so such a stream never reaches this handler
+    // (registered as a known stack difference).
     let path = parts
         .uri
         .path_and_query()
@@ -3249,6 +3259,27 @@ mod tests {
         );
         let driver = driver.await.unwrap();
         assert!(driver.is_err(), "the connection must end with the GOAWAY");
+    }
+
+    /// The MITM listener is TLS-only, so Kestrel accepts only `:scheme https`;
+    /// anything else resets the stream.
+    #[tokio::test]
+    async fn an_h2_request_with_another_scheme_is_reset() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("http://upstream.test/hello")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        assert!(
+            response.await.is_err(),
+            "the stream must be reset with the protocol error"
+        );
     }
 
     /// A `Host` header that disagrees with `:authority` is malformed (RFC 9113)
