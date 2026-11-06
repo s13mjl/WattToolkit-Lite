@@ -129,8 +129,17 @@ impl Settings {
     pub fn save(&self) -> Result<(), String> {
         let p = Self::file_path();
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&p, json).map_err(|e| e.to_string())
+        write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())
     }
+}
+
+/// Replace a file in one step: a crash or full disk mid-write must not leave a
+/// truncated document behind, because the loader treats a corrupt file as "no
+/// settings" and everything would be lost at once.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Registry value name the earlier Lite builds wrote (HKCU Run); removed on the
@@ -276,6 +285,20 @@ mod tests {
         assert_eq!(p.two_level_agent_ip, "127.0.0.1");
         assert_eq!(p.two_level_agent_port, 7890);
         assert!(p.support_proxy_services_status.is_empty());
+    }
+
+    /// A save replaces the file in one step: the temporary file is gone and the
+    /// previous contents are overwritten even when the file already exists.
+    #[test]
+    fn a_save_replaces_the_file_without_leaving_a_temp_behind() {
+        let dir = std::env::temp_dir().join(format!("wtlite-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, b"old").unwrap();
+        super::write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!dir.join("settings.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An unknown mode/agent type falls back to the original's own fallback
