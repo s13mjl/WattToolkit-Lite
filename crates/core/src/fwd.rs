@@ -2001,6 +2001,10 @@ mod tests {
     /// `proxy_response` always sends `GET`, so a test that needs another method
     /// or an origin-form target uses this instead.
     async fn proxy_answer(request_line: &str) -> String {
+        proxy_answer_with_headers(request_line, &[]).await
+    }
+
+    async fn proxy_answer_with_headers(request_line: &str, headers: &[(&str, &str)]) -> String {
         let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt = FwdRuntime {
             manifest: Arc::new(RwLock::new(Vec::new())),
@@ -2015,10 +2019,12 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let task = tokio::spawn(handle_conn(server, rt));
-        client
-            .write_all(format!("{request_line}\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
+        let mut request = format!("{request_line}\r\nHost: 127.0.0.1\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -2125,6 +2131,27 @@ mod tests {
                 "unexpected answer for {line}: {answer}"
             );
         }
+    }
+
+    /// `HttpLocalRequestMiddleware` sets the PNA header before the PAC
+    /// middleware writes, so even the locally generated PAC response carries
+    /// it; previously only relayed upstream heads did.
+    #[tokio::test]
+    async fn a_private_network_preflight_pac_fetch_carries_the_header() {
+        let answer = proxy_answer_with_headers(
+            "OPTIONS /pac HTTP/1.1",
+            &[("Access-Control-Request-Private-Network", "1")],
+        )
+        .await;
+        assert!(
+            answer.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(
+            answer.contains("\r\nAccess-Control-Allow-Private-Network: true\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(answer.contains("FindProxyForURL"), "{answer}");
     }
 
     #[tokio::test]
@@ -3044,8 +3071,15 @@ async fn serve_pac(
     };
     let pac = crate::sysproxy::create_pac(&proxy_host, &domains);
     let body = pac.as_bytes();
+    // `HttpLocalRequestMiddleware` sets this before any later middleware runs,
+    // so the PAC fetch carries it just like a forwarded response does.
+    let pna = if allow_private_network(req) {
+        "Access-Control-Allow-Private-Network: true\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{pna}Content-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     tcp.write_all(head.as_bytes())
@@ -3148,8 +3182,13 @@ async fn handle_http_body(
     // there; no real client sends that shape (browsers CONNECT for https).
     if cfg.enable_http_proxy_to_https && is_plain_http(uri) && accelerated {
         let location = format!("https://{req_host}{}", req2.path);
+        let pna = if allow_private_network(&req2) {
+            "Access-Control-Allow-Private-Network: true\r\n"
+        } else {
+            ""
+        };
         let head = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 302 Found\r\n{pna}Location: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         tcp.write_all(head.as_bytes())
             .await
@@ -3255,8 +3294,13 @@ async fn handle_http_body(
             // Same message (and same UTF-8 body) the original writes.
             let body =
                 format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
+            let pna = if allow_private_network(&req2) {
+                "Access-Control-Allow-Private-Network: true\r\n"
+            } else {
+                ""
+            };
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                "HTTP/1.1 500 Internal Server Error\r\n{pna}Content-Type: text/plain; charset=utf-8\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );

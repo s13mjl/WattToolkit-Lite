@@ -1086,8 +1086,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             ));
             let body =
                 format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
+            let pna = if crate::fwd::allow_private_network(req) {
+                "Access-Control-Allow-Private-Network: true\r\n"
+            } else {
+                ""
+            };
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                "HTTP/1.1 500 Internal Server Error\r\n{pna}Content-Type: text/plain; charset=utf-8\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
