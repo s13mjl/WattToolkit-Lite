@@ -236,6 +236,7 @@ async fn handle_conn(
             &rt,
             &pool,
             BodySource::Streamed(framing),
+            http10,
         )
         .await;
         // The response must be delimited (or upgraded away) and the client must
@@ -468,6 +469,7 @@ async fn handle_h2_request(
             &task_rt,
             &pool,
             body,
+            false,
         )
         .await
     });
@@ -830,10 +832,13 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     port: u16,
     client: &mut W,
     body: BodySource<'_>,
+    http10: bool,
 ) -> Result<http1::ResponseHead, AttemptFailure> {
     let head_wire = match body.framing() {
-        None => http1::write_request(req, host, port, false),
-        Some(framing) => http1::write_request_head(req, host, port, false, Some(framing)),
+        None => http1::write_request_version(req, host, port, false, http10),
+        Some(framing) => {
+            http1::write_request_head_version(req, host, port, false, Some(framing), http10)
+        }
     };
     let write = async {
         stream.write_all(&head_wire).await.ok()?;
@@ -971,6 +976,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     rt: &MitmRuntime,
     client: &mut W,
     body: &mut BodySource<'_>,
+    http10: bool,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
         let via = if agent_on {
@@ -990,7 +996,17 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             TlsMode::NoSni => (String::new(), true),
             TlsMode::Sni(sni) => (sni.clone(), false),
         };
-        match exchange(&mut stream, req, host, port, client, body.reborrow()).await {
+        match exchange(
+            &mut stream,
+            req,
+            host,
+            port,
+            client,
+            body.reborrow(),
+            http10,
+        )
+        .await
+        {
             Ok(head) => return Ok((stream, head, target.addr, sni, no_sni)),
             Err(failure) => {
                 rt.send_log(format!(
@@ -1038,6 +1054,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     rt: &MitmRuntime,
     pool: &UpstreamPool,
     mut body: BodySource<'_>,
+    http10: bool,
 ) -> bool {
     // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
     // so the time it reports covers the manifest lookup, the dialling and the
@@ -1205,7 +1222,17 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 &previous.sni
             }
         ));
-        match exchange(&mut stream, req, host, port, write_half, body.reborrow()).await {
+        match exchange(
+            &mut stream,
+            req,
+            host,
+            port,
+            write_half,
+            body.reborrow(),
+            http10,
+        )
+        .await
+        {
             Ok(head) => {
                 return finish_response(
                     write_half,
@@ -1320,6 +1347,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         rt,
         write_half,
         &mut body,
+        http10,
     )
     .await;
     if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on && connect_host != host {
@@ -1357,6 +1385,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 rt,
                 write_half,
                 &mut body,
+                http10,
             )
             .await;
             return finish_response(
@@ -2693,6 +2722,31 @@ mod tests {
         assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
         assert!(head.contains("Content-Length: 5\r\n"), "{head}");
         assert_eq!(&body, b"hello");
+    }
+
+    /// `GetHttpVersion`: an HTTP/1.0 client's decrypted request reaches the
+    /// origin with an HTTP/1.0 request line.
+    #[tokio::test]
+    async fn an_http10_client_keeps_its_version_upstream() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream(0).await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(b"GET / HTTP/1.0\r\nHost: upstream.test\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        let (head, _body) = seen.await.unwrap();
+        assert!(head.starts_with("GET / HTTP/1.0\r\n"), "{head}");
     }
 
     /// A dial that never completes a handshake is answered with the original's
