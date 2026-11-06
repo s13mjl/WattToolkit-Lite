@@ -577,16 +577,12 @@ pub fn write_request_head_version(
             }
             continue;
         }
-        // Hop-by-hop headers must not be forwarded (RFC 7230 section 6.1,
-        // and what YARP's transformer strips before the handler sees the
-        // request): TE and Trailer were the two still leaking through.
-        if kl == "proxy-connection"
-            || kl == "proxy-authorization"
-            || kl == "proxy-authenticate"
-            || kl == "keep-alive"
-            || kl == "connection"
+        // YARP's excluded set, plus the two this program handles itself: the
+        // client's `Expect` is answered locally and `Trailer` was already
+        // consumed by the chunked reader. `Transfer-Encoding` falls through to
+        // the framing branch below (it decides `body_was_framed`).
+        if (is_excluded_header(&kl) && kl != "transfer-encoding")
             || kl == "expect"
-            || kl == "te"
             || kl == "trailer"
         {
             continue;
@@ -774,6 +770,33 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
 /// `Content-Length`, and reading one would block until the upstream closes.
 /// Relay the response body, returning whether the connection can be reused and
 /// how many bytes were handed to the client.
+/// YARP's `RequestUtilities._headersToExclude`: hop-by-hop and proxy-only
+/// headers that are copied on neither the request nor the response leg.
+pub(crate) fn is_excluded_header(name: &str) -> bool {
+    const EXCLUDED: [&str; 17] = [
+        "connection",
+        "transfer-encoding",
+        "keep-alive",
+        "upgrade",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authentication-info",
+        "proxy-authorization",
+        "proxy-features",
+        "proxy-instruction",
+        "security-scheme",
+        "alpn",
+        "close",
+        "http2-settings",
+        "upgrade-insecure-requests",
+        "te",
+        "alt-svc",
+    ];
+    EXCLUDED
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
 /// `ReverseProxyHttpClient.SendAsync` appends its product name to the `Server`
 /// header of every proxied response (`Constants.HARDCODED_APP_NAME_NEW =
 /// "WattToolkit"`); YARP then forwards the header as usual.
@@ -889,8 +912,8 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if kl == "content-length" && chunked {
             continue;
         }
-        // Hop-by-hop headers are meaningful for this leg only.
-        if kl == "connection" || kl == "keep-alive" || kl == "proxy-connection" || kl == "upgrade" {
+        // YARP's excluded set; chunked framing is re-added by the branch above.
+        if is_excluded_header(&kl) && kl != "transfer-encoding" {
             continue;
         }
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
@@ -1510,6 +1533,63 @@ mod tests {
             .any(|(k, v)| k.eq_ignore_ascii_case("Server") && v == "nginx, WattToolkit"));
     }
 
+    /// YARP's `RequestUtilities._headersToExclude` is the exact set neither leg
+    /// may copy; `Content-Length` and `Server` are not part of it.
+    #[test]
+    fn the_excluded_header_set_matches_yarp() {
+        for name in [
+            "Connection",
+            "Transfer-Encoding",
+            "Keep-Alive",
+            "Upgrade",
+            "Proxy-Connection",
+            "Proxy-Authenticate",
+            "Proxy-Authentication-Info",
+            "Proxy-Authorization",
+            "Proxy-Features",
+            "Proxy-Instruction",
+            "Security-Scheme",
+            "ALPN",
+            "Close",
+            "HTTP2-Settings",
+            "Upgrade-Insecure-Requests",
+            "TE",
+            "Alt-Svc",
+        ] {
+            assert!(is_excluded_header(name), "{name}");
+        }
+        assert!(!is_excluded_header("Content-Length"));
+        assert!(!is_excluded_header("Server"));
+    }
+
+    /// `Alt-Svc` and proxy-only headers must not reach the client: YARP strips
+    /// them from the response before Kestrel writes it.
+    #[tokio::test]
+    async fn proxy_only_and_alt_svc_headers_are_not_relayed() {
+        let mut reader: &[u8] = b"hi";
+        let mut writer = Vec::new();
+        let head = response_head(
+            200,
+            &[
+                ("Content-Length", "2"),
+                ("Alt-Svc", "h3=\":443\""),
+                ("Proxy-Authenticate", "Basic"),
+                ("ALPN", "h2"),
+            ],
+        );
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("Content-Length: 2\r\n"), "{text}");
+        for absent in ["Alt-Svc", "Proxy-Authenticate", "ALPN"] {
+            assert!(
+                !text.to_lowercase().contains(&absent.to_lowercase()),
+                "{absent} leaked: {text}"
+            );
+        }
+    }
+
     /// A chunked upstream response must reach the client with the **same**
     /// framing: the `Transfer-Encoding: chunked` header stays, so the body has
     /// to keep its chunk sizes and trailers. Sending a de-chunked body under
@@ -2043,6 +2123,8 @@ mod tests {
                 ("Host".to_string(), "example.com".to_string()),
                 ("Upgrade".to_string(), "h2c".to_string()),
                 ("Proxy-Connection".to_string(), "keep-alive".to_string()),
+                ("Proxy-Features".to_string(), "x".to_string()),
+                ("Alt-Svc".to_string(), "h3=\":443\"".to_string()),
                 ("TE".to_string(), "trailers".to_string()),
                 ("Trailer".to_string(), "X-Checksum".to_string()),
                 ("Connection".to_string(), "keep-alive".to_string()),
@@ -2059,6 +2141,8 @@ mod tests {
         };
         assert!(!has("te"), "{wire}");
         assert!(!has("trailer"), "{wire}");
+        assert!(!has("proxy-features"), "{wire}");
+        assert!(!has("alt-svc"), "{wire}");
         // .NET writes no Connection header for an HTTP/1.1 request it keeps
         // alive, and YARP's transformer stripped the client's one already.
         assert!(!has("connection"), "{wire}");

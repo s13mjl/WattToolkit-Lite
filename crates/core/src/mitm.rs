@@ -571,19 +571,11 @@ async fn send_h2_response_head(
     let mut content_length: Option<String> = None;
     for (name, value) in &head.headers {
         let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection"
-                | "keep-alive"
-                | "proxy-connection"
-                | "transfer-encoding"
-                | "upgrade"
-                | "trailer"
-                | "content-length"
-        ) {
-            if lower == "content-length" {
-                content_length = Some(value.clone());
-            }
+        if lower == "content-length" {
+            content_length = Some(value.clone());
+            continue;
+        }
+        if http1::is_excluded_header(&lower) || lower == "trailer" {
             continue;
         }
         builder = builder.header(name.as_str(), value.as_str());
@@ -1552,9 +1544,8 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
     let mut out = Vec::new();
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
     for (key, value) in &head.headers {
-        match key.to_ascii_lowercase().as_str() {
-            "connection" | "keep-alive" | "proxy-connection" => continue,
-            _ => {}
+        if http1::is_excluded_header(key) && !key.eq_ignore_ascii_case("upgrade") {
+            continue;
         }
         out.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
     }
