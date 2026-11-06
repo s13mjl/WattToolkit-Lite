@@ -336,6 +336,26 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
+    // Kestrel's `ValidateNonOriginHostHeader`: an absolute-form target's
+    // authority must equal the Host header (a default port is elided on both
+    // sides). The original leaves `AllowHostHeaderOverride` off, so a mismatch
+    // is a 400; HTTP/1.0 without a Host has nothing to compare. An absolute
+    // target `Uri.TryCreate` cannot parse is rejected on its own.
+    if target.starts_with(b"http://") || target.starts_with(b"https://") {
+        let Some(authority) = absolute_target_authority(&String::from_utf8_lossy(target)) else {
+            write_reject(stream, "400 Bad Request").await;
+            return None;
+        };
+        if let Some((_, host_value)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
+        {
+            if host_value != &authority {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
+        }
+    }
     // Answer the interim expectation before touching the body. The header is
     // not forwarded upstream (see `write_request`): the body is already in
     // hand by then, so a second exchange would only confuse the response read.
@@ -946,6 +966,52 @@ pub fn connection_header(http10: bool, client_close: bool) -> Option<&'static st
 /// forwarded even when zero.
 pub(crate) fn drops_zero_content_length(status: u16) -> bool {
     (100..200).contains(&status) || status == 204 || status == 205
+}
+
+/// `Uri.Authority` for an absolute-form target: userinfo dropped, host
+/// lower-cased, and the port left out when it is the scheme's default. `None`
+/// when the target cannot be parsed (`Uri.TryCreate` failure), which Kestrel
+/// rejects with a 400.
+pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
+    let (rest, default_port) = if let Some(rest) = target.strip_prefix("http://") {
+        (rest, 80u16)
+    } else {
+        let rest = target.strip_prefix("https://")?;
+        (rest, 443u16)
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..close + 2];
+        match &authority[close + 2..] {
+            "" => (host, None),
+            rest => (host, Some(rest.strip_prefix(':')?)),
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    match port {
+        None => Some(host),
+        Some(port) => {
+            let port: u16 = port.parse().ok()?;
+            if port == default_port {
+                Some(host)
+            } else {
+                Some(format!("{host}:{port}"))
+            }
+        }
+    }
 }
 
 /// YARP's `RequestUtilities._contentHeaders`: adding one of these to a
@@ -2693,6 +2759,30 @@ mod tests {
             .unwrap();
         let (req, _, _) = task.await.unwrap().unwrap();
         assert_eq!(req.path, "*");
+    }
+
+    /// Kestrel's `ValidateNonOriginHostHeader`: an absolute-form target's
+    /// authority must equal the Host header; a default port is elided on both
+    /// sides, a non-default one must be written out. HTTP/1.0 without a Host
+    /// has nothing to compare.
+    #[tokio::test]
+    async fn an_absolute_target_must_match_the_host_header() {
+        for head in [
+            "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET http://example.com:80/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET https://example.com:443/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",
+            "GET http://example.com/x HTTP/1.0\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client.write_all(head.as_bytes()).await.unwrap();
+            assert!(task.await.unwrap().is_some(), "rejected: {head}");
+        }
+        expect_400("GET http://example.com/x HTTP/1.1\r\nHost: other.com\r\n\r\n").await;
+        expect_400("GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+        expect_400("GET http://example.com/x HTTP/1.1\r\nHost: EXAMPLE.com\r\n\r\n").await;
+        expect_400("GET http:// HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
     }
 
     /// A syntactically valid but unsupported version is a 505, like Kestrel.

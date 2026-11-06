@@ -1566,9 +1566,16 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let task = tokio::spawn(handle_conn(server, rt));
+        // Kestrel requires the Host header of an absolute-form request to match
+        // the target authority.
+        let host = if target.starts_with("http://") || target.starts_with("https://") {
+            http1::absolute_target_authority(target).unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            "127.0.0.1".to_string()
+        };
         client
             .write_all(
-                format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
                     .as_bytes(),
             )
             .await
@@ -1636,7 +1643,8 @@ mod tests {
             client
                 .write_all(
                     format!(
-                        "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                        "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                        up_addr.port(),
                         up_addr.port()
                     )
                     .as_bytes(),
@@ -1744,7 +1752,8 @@ mod tests {
             client
                 .write_all(
                     format!(
-                        "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        "GET http://127.0.0.1:{}{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                        up_addr.port(),
                         up_addr.port()
                     )
                     .as_bytes(),
@@ -1832,7 +1841,8 @@ mod tests {
         client
             .write_all(
                 format!(
-                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    real_addr.port(),
                     real_addr.port()
                 )
                 .as_bytes(),
@@ -2389,7 +2399,15 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let task = tokio::spawn(handle_conn(server, rt));
-        let mut request = format!("{request_line}\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        // Kestrel requires the Host header of an absolute-form request to match
+        // the target authority, so the helper derives it from the request line.
+        let target = request_line.split(' ').nth(1).unwrap_or("/");
+        let host = if target.starts_with("http://") || target.starts_with("https://") {
+            http1::absolute_target_authority(target).unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            "127.0.0.1".to_string()
+        };
+        let mut request = format!("{request_line}\r\nHost: {host}\r\nConnection: close\r\n");
         for (name, value) in headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -2458,7 +2476,7 @@ mod tests {
         client
             .write_all(
                 format!(
-                    "POST http://127.0.0.1:{up_port}/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello"
+                    "POST http://127.0.0.1:{up_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nContent-Length: 5\r\n\r\nhello"
                 )
                 .as_bytes(),
             )
@@ -2573,7 +2591,8 @@ mod tests {
         let (server, _) = proxy.accept().await.unwrap();
         let task = tokio::spawn(handle_conn(server, rt));
         let request = format!(
-            "GET http://127.0.0.1:{}/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            "GET http://127.0.0.1:{}/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            up_addr.port(),
             up_addr.port()
         );
         client.write_all(request.as_bytes()).await.unwrap();
