@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 /// Proxy acceleration modes (mirrors original ProxyMode enum, Windows subset).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProxyMode {
     /// Modify Hosts file to proxy (default).
@@ -63,6 +63,30 @@ impl Default for ProxyMode {
     }
 }
 
+/// A value that is neither a known name nor a known original enum number falls
+/// back to the mode list's first entry, exactly like `ProxySettings.ProxyModeValue`
+/// (`ProxyModes[0]` when the saved value is not in the list). A damaged field
+/// must not discard the rest of the settings file.
+impl<'de> Deserialize<'de> for ProxyMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Number(i64),
+        }
+        Ok(match Raw::deserialize(deserializer) {
+            Ok(Raw::Text(text)) => ProxyMode::from_str(&text).unwrap_or_default(),
+            // Original numbering: DNSIntercept=0, Hosts=1, System=2, VPN=3,
+            // ProxyOnly=4, PAC=5.
+            Ok(Raw::Number(0)) => ProxyMode::DnsIntercept,
+            Ok(Raw::Number(2)) => ProxyMode::System,
+            Ok(Raw::Number(5)) => ProxyMode::Pac,
+            _ => ProxyMode::default(),
+        })
+    }
+}
+
 impl fmt::Display for ProxyMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -88,7 +112,7 @@ pub enum ProxyType {
 }
 
 /// External two-level agent proxy type (mirrors original ExternalProxyType).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExternalProxyType {
     Http,
@@ -109,6 +133,31 @@ impl ExternalProxyType {
 impl Default for ExternalProxyType {
     fn default() -> Self {
         ExternalProxyType::Socks5
+    }
+}
+
+/// Unknown names and numbers fall back to `Socks5`, the original's
+/// `DefaultTwoLevelAgentProxyType` (also the `IsDefined()` fallback in
+/// `ProxyService.Operate`), instead of failing the whole settings file.
+impl<'de> Deserialize<'de> for ExternalProxyType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Number(i64),
+        }
+        Ok(match Raw::deserialize(deserializer) {
+            Ok(Raw::Text(text)) => match text.as_str() {
+                "http" => ExternalProxyType::Http,
+                "socks4" => ExternalProxyType::Socks4,
+                "socks5" => ExternalProxyType::Socks5,
+                _ => ExternalProxyType::default(),
+            },
+            Ok(Raw::Number(0)) => ExternalProxyType::Http,
+            Ok(Raw::Number(1)) => ExternalProxyType::Socks4,
+            _ => ExternalProxyType::default(),
+        })
     }
 }
 

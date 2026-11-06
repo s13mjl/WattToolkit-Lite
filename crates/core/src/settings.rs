@@ -278,6 +278,32 @@ mod tests {
         assert!(p.support_proxy_services_status.is_empty());
     }
 
+    /// An unknown mode/agent type falls back to the original's own fallback
+    /// (`ProxyModes[0]` = Hosts, `DefaultTwoLevelAgentProxyType` = Socks5) while
+    /// the rest of the file still loads; the original's numeric enum order is
+    /// understood too.
+    #[test]
+    fn unknown_enum_values_fall_back_per_field() {
+        let s: Settings = serde_json::from_str(
+            r#"{"proxy":{"proxy_mode":"turbo","two_level_agent_type":"socks9","system_proxy_port":1234}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.proxy.proxy_mode, crate::model::ProxyMode::Hosts);
+        assert_eq!(
+            s.proxy.two_level_agent_type,
+            crate::model::ExternalProxyType::Socks5
+        );
+        assert_eq!(s.proxy.system_proxy_port, 1234);
+
+        let n: Settings = serde_json::from_str(r#"{"proxy":{"proxy_mode":2}}"#).unwrap();
+        assert_eq!(n.proxy.proxy_mode, crate::model::ProxyMode::System);
+        let a: Settings = serde_json::from_str(r#"{"proxy":{"two_level_agent_type":0}}"#).unwrap();
+        assert_eq!(
+            a.proxy.two_level_agent_type,
+            crate::model::ExternalProxyType::Http
+        );
+    }
+
     /// The boot task mirrors `ScheduledTaskServiceImpl`'s XML: per-user logon
     /// trigger, interactive token, highest run level and the silent arguments.
     #[test]
