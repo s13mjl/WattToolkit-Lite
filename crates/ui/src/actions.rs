@@ -35,6 +35,21 @@ pub fn execute(action: Action) {
         Action::TrayMenu => {
             let cmd = unsafe { tray::show_menu() };
             match cmd {
+                ids::TRAY_STEAM => {
+                    if wtlite_core::steam::is_running() {
+                        let msg = match wtlite_core::steam::kill() {
+                            Ok(n) => format!("已关闭 Steam（{n} 个进程）"),
+                            Err(e) => format!("关闭 Steam 失败: {e}"),
+                        };
+                        with_app(|a| unsafe { a.toast(msg) });
+                    } else {
+                        let msg = match wtlite_core::steam::start() {
+                            Ok(()) => "已启动 Steam".to_string(),
+                            Err(e) => format!("启动 Steam 失败: {e}"),
+                        };
+                        with_app(|a| unsafe { a.toast(msg) });
+                    }
+                }
                 ids::TRAY_SHOW => crate::restore_window(),
                 ids::TRAY_EXIT => crate::request_exit(),
                 _ => {}

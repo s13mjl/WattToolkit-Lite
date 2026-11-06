@@ -22,6 +22,7 @@ pub mod paths;
 pub mod proxy;
 pub mod service;
 pub mod settings;
+pub mod steam;
 pub mod sysproxy;
 pub mod windivert;
 
