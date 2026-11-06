@@ -38,6 +38,7 @@ pub struct Ui {
     pub traffic_up: HWND,
     pub traffic_down: HWND,
     pub traffic_total: HWND,
+    pub traffic_chart: HWND,
     pub traffic_list: HWND,
     pub nettest_start: HWND,
     pub nettest_hint: HWND,
@@ -285,13 +286,24 @@ impl Ui {
             self.traffic_total,
             Rect::new(r.x + s(8), r.y + s(58), (r.w - s(16)).max(0), s(22)),
         );
+        // The chart the original draws behind its flow labels: the right-hand
+        // half of the tab's top area, with the per-domain table below both.
+        win32::place(
+            self.traffic_chart,
+            Rect::new(
+                r.x + (r.w * 52 / 100),
+                r.y + s(10),
+                (r.w * 48 / 100 - s(8)).max(0),
+                s(132),
+            ),
+        );
         win32::place(
             self.traffic_list,
             Rect::new(
                 r.x + s(8),
-                r.y + s(86),
+                r.y + s(150),
                 (r.w - s(16)).max(0),
-                (r.h - s(94)).max(0),
+                (r.h - s(158)).max(0),
             ),
         );
 
@@ -434,6 +446,7 @@ impl Ui {
         win32::set_visible(self.traffic_up, traffic);
         win32::set_visible(self.traffic_down, traffic);
         win32::set_visible(self.traffic_total, traffic);
+        win32::set_visible(self.traffic_chart, traffic);
         win32::set_visible(self.traffic_list, traffic);
         let nettest = acc && acc_tab == AccTab::NetTest;
         win32::set_visible(self.nettest_start, nettest);

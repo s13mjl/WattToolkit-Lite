@@ -120,6 +120,7 @@ pub unsafe fn build(app: &mut App) {
         ui,
     );
     app.ui.traffic_total = crate::pages::left_label(h, "总流量: 0 字节", ids::TRAFFIC_TOTAL, ui);
+    app.ui.traffic_chart = crate::pages::owner_draw(h, ids::TRAFFIC_CHART, ui);
     app.ui.traffic_list = controls::make_list(h, ids::TRAFFIC_LIST, Rect::default(), ui);
     controls::list_columns(app.ui.traffic_list, &[("域名", 300), ("字节", 100)]);
 
@@ -340,7 +341,7 @@ pub unsafe fn refresh_logs(app: &mut App) {
 
 pub unsafe fn refresh_traffic(app: &mut App) {
     let stats = app.proxy.stats();
-    let (up_line, down_line, total, rows) = {
+    let (up_line, down_line, total, rows, read_rate, write_rate) = {
         let mut s = stats.lock().unwrap();
         // `ProxyChartView.FlushFlowChartAsync` asks for the statistics once a second
         // and shows `TotalRead` / `TotalWrite` - the read side is what the browser
@@ -353,8 +354,14 @@ pub unsafe fn refresh_traffic(app: &mut App) {
             state::flow_line("下行流量", flow.total_write, flow.write_rate),
             total,
             rows,
+            flow.read_rate,
+            flow.write_rate,
         )
     };
+    // The chart samples once per refresh, whether or not the text changed: an
+    // idle window has to show a flat line, not a frozen one.
+    app.chart.push(read_rate, write_rate);
+    win32::invalidate(app.ui.traffic_chart);
     if up_line == app.traffic_up_line
         && down_line == app.traffic_down_line
         && total == app.traffic_total
@@ -461,5 +468,60 @@ pub fn test_result_color(lparam: isize) -> u32 {
         0 => win32::rgb(0, 140, 0),
         1 => win32::rgb(190, 110, 0),
         _ => win32::rgb(200, 50, 50),
+    }
+}
+
+/// Paint the flow chart: the page background, the two rate polylines in the
+/// colours the original gives its labels (DodgerBlue = 上行, IndianRed = 下行),
+/// and the window's ceiling at the top-left in the same size format the labels
+/// use. The original's axes come from LiveCharts; the shape here is the same
+/// two series over one scaled window.
+pub unsafe fn draw_flow_chart(
+    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    rect: &windows_sys::Win32::Foundation::RECT,
+    chart: &state::FlowChart,
+    font: windows_sys::Win32::Graphics::Gdi::HFONT,
+) {
+    use windows_sys::Win32::Graphics::Gdi as G;
+    let w = (rect.right - rect.left).max(1);
+    let h = (rect.bottom - rect.top).max(1);
+    let bg = G::CreateSolidBrush(win32::rgb(249, 249, 249));
+    G::FillRect(hdc, rect, bg);
+    G::DeleteObject(bg as _);
+    G::SetBkMode(hdc, G::TRANSPARENT as i32);
+    G::SelectObject(hdc, font as _);
+    G::SetTextColor(hdc, win32::rgb(128, 128, 128));
+    let caption = format!("{}/s", state::display_file_size(chart.ceiling()));
+    let caption: Vec<u16> = caption.encode_utf16().collect();
+    G::TextOutW(
+        hdc,
+        rect.left + 4,
+        rect.top + 2,
+        caption.as_ptr(),
+        caption.len() as i32,
+    );
+    // The caption's line stays out of the plot.
+    let plot_top = rect.top + 16;
+    let plot_h = (h - 18).max(1);
+    for (write, colour) in [
+        (false, win32::rgb(30, 144, 255)),
+        (true, win32::rgb(205, 92, 92)),
+    ] {
+        let points = chart.points(write, w - 1, plot_h - 1);
+        if points.len() < 2 {
+            continue;
+        }
+        let pen = G::CreatePen(G::PS_SOLID, 2, colour);
+        let old = G::SelectObject(hdc, pen as _);
+        let pts: Vec<windows_sys::Win32::Foundation::POINT> = points
+            .iter()
+            .map(|(x, y)| windows_sys::Win32::Foundation::POINT {
+                x: rect.left + *x,
+                y: plot_top + *y,
+            })
+            .collect();
+        G::Polyline(hdc, pts.as_ptr(), pts.len() as i32);
+        G::SelectObject(hdc, old);
+        G::DeleteObject(pen as _);
     }
 }

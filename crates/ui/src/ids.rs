@@ -35,6 +35,7 @@ pub const TRAFFIC_TOTAL: i32 = 210;
 pub const TRAFFIC_LIST: i32 = 211;
 pub const TRAFFIC_UP: i32 = 212;
 pub const TRAFFIC_DOWN: i32 = 213;
+pub const TRAFFIC_CHART: i32 = 214;
 pub const NETTEST_START: i32 = 220;
 pub const NETTEST_HINT: i32 = 221;
 pub const NETTEST_LIST: i32 = 222;

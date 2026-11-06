@@ -55,6 +55,7 @@ pub struct App {
     pub testing: bool,
     pub net_results: Vec<TestResult>,
     pub test_rx: Option<mpsc::Receiver<Vec<TestResult>>>,
+    pub chart: crate::state::FlowChart,
     pub traffic_up_line: String,
     pub traffic_down_line: String,
     pub traffic_total: u64,
@@ -122,6 +123,7 @@ impl App {
             testing: false,
             net_results: Vec::new(),
             test_rx: None,
+            chart: crate::state::FlowChart::new(),
             traffic_up_line: crate::state::flow_line("上行流量", 0, 0.0),
             traffic_down_line: crate::state::flow_line("下行流量", 0, 0.0),
             traffic_total: 0,
@@ -279,6 +281,16 @@ impl App {
         if expired {
             self.toast = None;
         }
+    }
+
+    /// `WM_DRAWITEM`: the traffic chart paints itself.
+    pub unsafe fn on_draw_item(&mut self, lparam: LPARAM) -> LRESULT {
+        let item = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+        if item.CtlID as i32 != ids::TRAFFIC_CHART {
+            return 0;
+        }
+        pages::accelerator::draw_flow_chart(item.hDC, &item.rcItem, &self.chart, self.fonts.ui);
+        1
     }
 
     pub unsafe fn on_command(&mut self, wparam: WPARAM, _lparam: LPARAM) {
@@ -499,6 +511,9 @@ impl App {
 
     pub unsafe fn stop_accel(&mut self) {
         self.proxy.stop();
+        // The original clears its chart when the proxy stops.
+        self.chart = crate::state::FlowChart::new();
+        win32::invalidate(self.ui.traffic_chart);
         self.toast("加速已停止");
         self.refresh_status();
     }
@@ -513,6 +528,8 @@ impl App {
         pages::accelerator::update_mode_combo(self);
         if was_running {
             self.proxy.stop();
+            self.chart = crate::state::FlowChart::new();
+            win32::invalidate(self.ui.traffic_chart);
             self.start_accel();
         } else {
             self.toast(format!("加速模式: {}", mode.display_name()));

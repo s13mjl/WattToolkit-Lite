@@ -5,7 +5,9 @@ pub mod settings;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
-use windows_sys::Win32::System::SystemServices::{SS_CENTER, SS_CENTERIMAGE, SS_LEFT, SS_NOTIFY};
+use windows_sys::Win32::System::SystemServices::{
+    SS_CENTER, SS_CENTERIMAGE, SS_LEFT, SS_NOTIFY, SS_OWNERDRAW,
+};
 use windows_sys::Win32::UI::Controls;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -34,6 +36,20 @@ pub unsafe fn center_label(parent: HWND, text: &str, id: i32, font: HFONT) -> HW
 
 pub unsafe fn wrap_label(parent: HWND, text: &str, id: i32, font: HFONT) -> HWND {
     label(parent, text, SS_LEFT, id, font)
+}
+
+/// A static control that paints itself: the parent receives `WM_DRAWITEM`.
+pub unsafe fn owner_draw(parent: HWND, id: i32, font: HFONT) -> HWND {
+    create_control(
+        parent,
+        Controls::WC_STATICW,
+        "",
+        SS_OWNERDRAW,
+        0,
+        id,
+        Rect::default(),
+        font,
+    )
 }
 
 pub unsafe fn link_label(parent: HWND, text: &str, id: i32, font: HFONT) -> HWND {

@@ -210,6 +210,69 @@ pub fn logs_text(logs: &VecDeque<String>) -> String {
     out
 }
 
+/// The chart the original draws next to its flow labels (`ProxyChartView`): one
+/// sample per second of both rates, the last 60 kept, plotted against the largest
+/// value in the window so an idle connection is a flat line at the bottom.
+pub struct FlowChart {
+    samples: std::collections::VecDeque<(f64, f64)>,
+}
+
+impl FlowChart {
+    pub fn new() -> Self {
+        Self {
+            samples: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The original keeps 60 points (`if (reads.Count > 60) RemoveAt(0)`).
+    pub fn push(&mut self, read: f64, write: f64) {
+        self.samples.push_back((read.max(0.0), write.max(0.0)));
+        while self.samples.len() > 60 {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn samples(&self) -> &std::collections::VecDeque<(f64, f64)> {
+        &self.samples
+    }
+
+    /// The top of the chart: the larger series, floored at 1 KiB/s so an idle
+    /// chart does not divide by zero and still has a sensible label.
+    pub fn ceiling(&self) -> f64 {
+        let max = self
+            .samples
+            .iter()
+            .fold(0.0f64, |m, (read, write)| m.max(*read).max(*write));
+        max.max(1024.0)
+    }
+
+    /// Polyline points for one series inside a `w`×`h` box: oldest on the left,
+    /// newest on the right edge. Empty until there are two points to join.
+    pub fn points(&self, write: bool, w: i32, h: i32) -> Vec<(i32, i32)> {
+        let n = self.samples.len();
+        if n < 2 || w <= 0 || h <= 0 {
+            return Vec::new();
+        }
+        let ceiling = self.ceiling();
+        self.samples
+            .iter()
+            .enumerate()
+            .map(|(i, sample)| {
+                let rate = if write { sample.1 } else { sample.0 };
+                let x = (i as i64 * w as i64 / (n as i64 - 1)) as i32;
+                let y = h - ((rate / ceiling) * h as f64).round() as i32;
+                (x, y.clamp(0, h))
+            })
+            .collect()
+    }
+}
+
+impl Default for FlowChart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Sorted traffic snapshot: total bytes plus (domain, bytes) descending.
 pub fn traffic_snapshot(total: u64, by_domain: &HashMap<String, u64>) -> (u64, Vec<(String, u64)>) {
     let mut rows: Vec<(String, u64)> = by_domain.iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -224,7 +287,7 @@ pub fn traffic_snapshot(total: u64, by_domain: &HashMap<String, u64>) -> (u64, V
 /// the last unit keeps that value with the last label.
 pub fn display_file_size(bytes: f64) -> String {
     const UNITS: [&str; 10] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB", "BB"];
-    if !(bytes > 0.0) {
+    if bytes.is_nan() || bytes <= 0.0 {
         return format!("0.00 {}", UNITS[0]);
     }
     let mut length = bytes;
@@ -481,5 +544,39 @@ mod tests {
         assert_eq!(back.two_level_port, d.two_level_port);
         assert_eq!(back.two_level_user, d.two_level_user);
         assert_eq!(back.two_level_password, d.two_level_password);
+    }
+
+    /// The chart keeps the original's 60 points, never divides by zero, and maps
+    /// the window's largest rate to the top of the box with the newest point on
+    /// the right edge.
+    #[test]
+    fn the_flow_chart_keeps_sixty_points_and_scales_to_its_ceiling() {
+        let mut chart = FlowChart::new();
+        assert!(
+            chart.points(false, 100, 50).is_empty(),
+            "nothing to join yet"
+        );
+        for i in 0..65 {
+            chart.push(i as f64 * 1024.0, 0.0);
+        }
+        assert_eq!(chart.samples().len(), 60);
+        assert_eq!(chart.samples()[0], (5.0 * 1024.0, 0.0), "oldest dropped");
+        assert_eq!(chart.ceiling(), 64.0 * 1024.0);
+
+        let points = chart.points(false, 100, 50);
+        assert_eq!(points.len(), 60);
+        assert_eq!(points[0].0, 0);
+        assert_eq!(points[59].0, 100, "newest sample on the right edge");
+        assert_eq!(points[59].1, 0, "the ceiling reaches the top");
+        assert!(points.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+
+        // An idle window still has a sane ceiling (1 KiB/s), so the line sits on
+        // the bottom edge instead of dividing by zero.
+        let mut idle = FlowChart::new();
+        idle.push(0.0, 0.0);
+        idle.push(0.0, 0.0);
+        assert_eq!(idle.ceiling(), 1024.0);
+        let flat = idle.points(true, 10, 10);
+        assert_eq!(flat, vec![(0, 10), (10, 10)]);
     }
 }
