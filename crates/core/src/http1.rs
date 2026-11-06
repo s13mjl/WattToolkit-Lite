@@ -775,12 +775,6 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         inner: writer,
         moved: 0,
     };
-    let connection = head
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Connection"))
-        .map(|(_, v)| v.to_lowercase())
-        .unwrap_or_default();
     let bodyless = request_method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&head.status)
         || head.status == 204
@@ -795,11 +789,13 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     });
     // YARP strips the upstream `Connection` header before the response reaches
     // the client, and Kestrel keeps the client connection unless the client
-    // asked to close. An upstream close therefore forces a close here only when
-    // the body has no length: close-delimited framing is the one case where EOF
-    // is the only end marker the client can see.
+    // asked to close. This relay writes the body in the upstream's own framing,
+    // so the client can only be kept when the body has a length of its own: a
+    // close-delimited body ends at EOF, and keeping the connection would leave
+    // the client without an end marker. Upstream close therefore never closes
+    // the client; an unframed body always does.
     let framed = bodyless || chunked || content_length.is_some();
-    let keep_alive = !connection.contains("close") || framed;
+    let keep_alive = framed;
 
     // Write the response head to the client.
     let mut out = Vec::new();
@@ -1473,6 +1469,23 @@ mod tests {
             .unwrap();
         assert!(keep.0);
         assert!(writer.ends_with(b"hello world"));
+    }
+
+    /// A close-delimited body has no end marker of its own, so its client
+    /// connection must close - keeping it (even without an upstream
+    /// `Connection: close`) would leave the client waiting for the body to end.
+    #[tokio::test]
+    async fn an_unframed_body_closes_the_client_connection() {
+        let mut reader: &[u8] = b"close-delimited";
+        let mut writer: Vec<u8> = Vec::new();
+        let head = response_head(200, &[]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(!keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("Connection: close\r\n"), "{text}");
+        assert!(text.ends_with("close-delimited"), "{text}");
     }
 
     /// `HEAD` and bodyless statuses may advertise a `Content-Length` but never
