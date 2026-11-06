@@ -2495,11 +2495,12 @@ mod tests {
     /// A decrypted-leg runtime with the agent on, backed by the in-memory CA.
     fn test_mitm_runtime(
         agent: SocketAddr,
+        proxy_type: crate::model::ExternalProxyType,
         root: &Arc<RootCertificate>,
     ) -> (MitmRuntime, tokio::sync::mpsc::UnboundedReceiver<String>) {
         let settings = ProxySettings {
             two_level_agent_enable: true,
-            two_level_agent_type: crate::model::ExternalProxyType::Http,
+            two_level_agent_type: proxy_type,
             two_level_agent_ip: agent.ip().to_string(),
             two_level_agent_port: agent.port(),
             ..Default::default()
@@ -2589,7 +2590,7 @@ mod tests {
         let root = crate::cert::test_root();
         let (up_addr, seen) = test_tls_upstream(5).await;
         let agent = test_agent(Some(up_addr)).await;
-        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
         let addr = test_mitm_listener(rt, up_addr.port()).await;
         let connector = test_client(&root);
 
@@ -2620,7 +2621,7 @@ mod tests {
         // An agent that accepts the CONNECT and then closes: the TLS handshake to
         // the upstream can never complete.
         let agent = test_agent(None).await;
-        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
         let addr = test_mitm_listener(rt, 443).await;
         let connector = test_client(&root);
 
@@ -2644,7 +2645,7 @@ mod tests {
         let root = crate::cert::test_root();
         let (up_addr, seen) = test_tls_upstream(5).await;
         let agent = test_agent(Some(up_addr)).await;
-        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
         let addr = test_mitm_listener(rt, up_addr.port()).await;
         let connector = test_client(&root);
 
@@ -2710,7 +2711,7 @@ mod tests {
         });
 
         let agent = test_agent(Some(up_addr)).await;
-        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
         let addr = test_mitm_listener(rt, up_addr.port()).await;
         let connector = test_client(&root);
 
@@ -2796,7 +2797,7 @@ mod tests {
         let root = crate::cert::test_root();
         let (up_addr, seen) = test_tls_upstream_chunked().await;
         let agent = test_agent(Some(up_addr)).await;
-        let (rt, _log_rx) = test_mitm_runtime(agent, &root);
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
         let addr = test_mitm_listener(rt, up_addr.port()).await;
         let connector = test_client(&root);
 
@@ -2818,5 +2819,131 @@ mod tests {
         assert!(lower.contains("transfer-encoding: chunked\r\n"), "{head}");
         assert!(!lower.contains("content-length"), "{head}");
         assert_eq!(body, b"5\r\nhello\r\n0\r\n\r\n");
+    }
+    /// A loopback SOCKS5 agent: no authentication, the target passed as a name
+    /// (ATYP 3), then a plain relay. It reports the name and port it was asked
+    /// for.
+    async fn test_socks5_agent(
+        target: SocketAddr,
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<(String, u16)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00], "no-auth offer");
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut head = [0u8; 4];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..3], &[0x05, 0x01, 0x00], "CONNECT request");
+            assert_eq!(head[3], 0x03, "the target must be passed as a name");
+            let mut len = [0u8; 1];
+            sock.read_exact(&mut len).await.unwrap();
+            let mut host = vec![0u8; len[0] as usize];
+            sock.read_exact(&mut host).await.unwrap();
+            let mut port = [0u8; 2];
+            sock.read_exact(&mut port).await.unwrap();
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let _ = seen_tx.send((
+                String::from_utf8_lossy(&host).to_string(),
+                u16::from_be_bytes(port),
+            ));
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
+        });
+        (addr, seen_rx)
+    }
+
+    /// A loopback SOCKS4a agent: the target is a name behind the `0.0.0.1`
+    /// marker, no user id.
+    async fn test_socks4a_agent(
+        target: SocketAddr,
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<(String, u16)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 8];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..2], &[0x04, 0x01], "SOCKS4 CONNECT");
+            assert_eq!(&head[4..], &[0, 0, 0, 1], "SOCKS4a name marker");
+            let mut user = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                sock.read_exact(&mut b).await.unwrap();
+                if b[0] == 0 {
+                    break;
+                }
+                user.push(b[0]);
+            }
+            assert!(user.is_empty(), "no user id is configured");
+            let mut host = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                sock.read_exact(&mut b).await.unwrap();
+                if b[0] == 0 {
+                    break;
+                }
+                host.push(b[0]);
+            }
+            sock.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let _ = seen_tx.send((
+                String::from_utf8_lossy(&host).to_string(),
+                u16::from_be_bytes([head[2], head[3]]),
+            ));
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
+        });
+        (addr, seen_rx)
+    }
+
+    /// Both SOCKS variants carry a decrypted request end to end, and hand the
+    /// target over as a name: B never resolves it for the agent.
+    #[tokio::test]
+    async fn a_socks_agent_carries_the_decrypted_leg() {
+        for socks5 in [true, false] {
+            let root = crate::cert::test_root();
+            let (up_addr, seen_upstream) = test_tls_upstream(0).await;
+            let (agent, seen_agent, proxy_type) = if socks5 {
+                let (addr, seen) = test_socks5_agent(up_addr).await;
+                (addr, seen, crate::model::ExternalProxyType::Socks5)
+            } else {
+                let (addr, seen) = test_socks4a_agent(up_addr).await;
+                (addr, seen, crate::model::ExternalProxyType::Socks4)
+            };
+            let (rt, _log_rx) = test_mitm_runtime(agent, proxy_type, &root);
+            let addr = test_mitm_listener(rt, up_addr.port()).await;
+            let connector = test_client(&root);
+
+            let mut tls = connect_test_client(&connector, addr).await;
+            tls.write_all(b"GET /hello HTTP/1.1\r\nHost: upstream.test\r\n\r\n")
+                .await
+                .unwrap();
+            let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
+            assert!(
+                String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+                "socks5={socks5}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            let (host, port) = seen_agent.await.unwrap();
+            assert_eq!(host, "upstream.test", "socks5={socks5}");
+            assert_eq!(port, up_addr.port(), "socks5={socks5}");
+            let (head, _body) = seen_upstream.await.unwrap();
+            assert!(
+                head.starts_with("GET /hello HTTP/1.1\r\n"),
+                "socks5={socks5}: {head}"
+            );
+        }
     }
 }
