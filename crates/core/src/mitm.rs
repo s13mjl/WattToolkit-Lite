@@ -904,7 +904,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // target the client sent.
     let outbound = {
         let mut outbound = req.clone();
-        outbound.path = http1::outbound_path(&req.path);
+        outbound.path = http1::outbound_origin_path(&req.path);
         outbound
     };
     let head_wire = match body.framing() {

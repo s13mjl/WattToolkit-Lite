@@ -2741,6 +2741,63 @@ mod tests {
         assert!(head.contains("\r\nx-custom: vv\r\n"), "{head}");
     }
 
+    /// An absolute target's `user:pass@` prefix is not part of `Uri.Host`: the
+    /// request is dialled at the bare host and the origin sees no credentials.
+    #[tokio::test]
+    async fn absolute_userinfo_is_not_dialled() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://user:pass@127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        task.await.unwrap().unwrap();
+        let head = seen.await.unwrap();
+        assert!(head.starts_with("GET /x HTTP/1.1\r\n"), "{head}");
+        assert!(!head.to_lowercase().contains("authorization"), "{head}");
+    }
+
     /// An origin response header above 0x7F cannot be written by Kestrel, which
     /// replaces the whole response with its own empty 500.
     #[tokio::test]
@@ -3980,7 +4037,16 @@ async fn handle_http_body(
             .await;
         return Ok(false);
     };
-    let hostpart = r.split(['/', '?', '#']).next().unwrap_or("").to_string();
+    // The authority YARP dials is `Uri.Host`: any `user:pass@` prefix is not
+    // part of it and is dropped (the origin gets no Authorization either).
+    let hostpart = r
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .to_string();
     // The scheme decides the default port: http://host/path is port 80, and an
     // https:// absolute target is port 443. The old default of 443 made every
     // portless plain-HTTP proxy request dial the TLS port and fail.

@@ -1932,6 +1932,16 @@ pub fn outbound_path(raw_target: &str) -> String {
     }
 }
 
+/// The origin-form outbound path: an asterisk-form target (`OPTIONS *`) has an
+/// empty `Request.Path`, so YARP's rebuilt URI normalizes to "/".
+pub fn outbound_origin_path(path: &str) -> String {
+    if path == "*" {
+        "/".to_string()
+    } else {
+        outbound_path(path)
+    }
+}
+
 /// The absolute-form target's outbound path: Kestrel takes `Uri.LocalPath`
 /// (every escape decoded, `%2F` included, fragment dropped, NUL allowed) and
 /// YARP re-encodes it. The query keeps the raw span from `?` to the end, the
@@ -3603,6 +3613,14 @@ mod tests {
         assert!(wire.contains("\r\nUser-Agent: u1 u2\r\n"), "{wire}");
         assert!(wire.contains("\r\nCookie: a=b; c=d\r\n"), "{wire}");
         assert_eq!(wire.matches("x-multi").count(), 1, "{wire}");
+    }
+
+    /// An asterisk-form target has an empty Kestrel Path, so the rebuilt URI is
+    /// "/" - the origin sees `OPTIONS /`.
+    #[test]
+    fn an_asterisk_target_forwards_as_a_root_path() {
+        assert_eq!(outbound_origin_path("*"), "/");
+        assert_eq!(outbound_origin_path("/a%2Fb"), "/a%252Fb");
     }
 
     #[test]
