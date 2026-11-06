@@ -2959,6 +2959,65 @@ mod tests {
         assert_eq!(&body, b"hello");
     }
 
+    /// A forward failure with an unread request body drains it and keeps the
+    /// connection, so the next request is served (Kestrel drains unread bodies).
+    #[tokio::test]
+    async fn a_body_bearing_502_drains_and_keeps_the_connection() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                b"POST http://127.0.0.1:1/x HTTP/1.1\r\nHost: 127.0.0.1:1\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/ok HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.contains("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert_eq!(text.matches("HTTP/1.1 ").count(), 2, "{text}");
+        assert!(text.ends_with("ok"), "{text}");
+        task.await.unwrap().unwrap();
+        let head = seen.await.unwrap();
+        assert!(head.starts_with("GET /ok HTTP/1.1\r\n"), "{head}");
+    }
+
     /// An origin response header above 0x7F cannot be written by Kestrel, which
     /// replaces the whole response with its own empty 500.
     #[tokio::test]
@@ -4429,10 +4488,15 @@ async fn handle_http_body(
             allow_private_network(&req2),
             http10,
             client_close,
-            bodyless_request,
+            true,
             req2.method.eq_ignore_ascii_case("HEAD"),
         )
         .await;
+        // Kestrel drains an unread request body so the 502 can keep the
+        // connection; a drain that stalls closes it instead.
+        if keep && http1::drain_request_body(tcp, framing).await.is_err() {
+            return Ok(false);
+        }
         return Ok(keep);
     }
     // `SocketsHttpHandler` keeps idle keep-alive connections per origin; reuse
@@ -4485,10 +4549,15 @@ async fn handle_http_body(
                 allow_private_network(&req2),
                 http10,
                 client_close,
-                bodyless_request,
+                true,
                 req2.method.eq_ignore_ascii_case("HEAD"),
             )
             .await;
+            // Kestrel drains an unread request body so the 502 can keep the
+            // connection; a drain that stalls closes it instead.
+            if keep && http1::drain_request_body(tcp, framing).await.is_err() {
+                return Ok(false);
+            }
             return Ok(keep);
         }
     };
@@ -4509,10 +4578,15 @@ async fn handle_http_body(
                     allow_private_network(&req2),
                     http10,
                     client_close,
-                    bodyless_request,
+                    true,
                     req2.method.eq_ignore_ascii_case("HEAD"),
                 )
                 .await;
+                // Kestrel drains an unread request body so the 502 can keep the
+                // connection; a drain that stalls closes it instead.
+                if keep && http1::drain_request_body(tcp, framing).await.is_err() {
+                    return Ok(false);
+                }
                 return Ok(keep);
             }
         };
@@ -4571,10 +4645,15 @@ async fn handle_http_body(
                     allow_private_network(&req2),
                     http10,
                     client_close,
-                    bodyless_request,
+                    true,
                     req2.method.eq_ignore_ascii_case("HEAD"),
                 )
                 .await;
+                // Kestrel drains an unread request body so the 502 can keep the
+                // connection; a drain that stalls closes it instead.
+                if keep && http1::drain_request_body(tcp, framing).await.is_err() {
+                    return Ok(false);
+                }
                 Ok(keep)
             }
         }
@@ -4786,7 +4865,7 @@ async fn answer_no_response(
         allow_private_network(req2),
         http10,
         client_close,
-        bodyless,
+        true,
         method.eq_ignore_ascii_case("HEAD"),
     )
     .await
