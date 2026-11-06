@@ -1434,8 +1434,11 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     // forwarded like any other request (`HttpLocalRequestMiddleware` L39-L43).
     crate::fwd::apply_private_network_header(&mut head, crate::fwd::allow_private_network(req));
     // The browser's request has arrived, and everything the upstream sends back
-    // will be counted as it is relayed below: the original's `FlowAnalyzeStream`
-    // numbers both directions on the client connection.
+    // will be counted as it is relayed below. The original's `FlowAnalyzeStream`
+    // wraps the client transport *before* TLS and numbers every raw byte
+    // (handshake records included); this counter sums HTTP bytes instead, which
+    // is the recorded granularity deviation - the chart shape matches, the
+    // absolute numbers are a little smaller.
     {
         let now = std::time::Instant::now();
         let sent = http1::request_wire_len(req);
