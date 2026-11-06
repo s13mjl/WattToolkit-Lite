@@ -287,6 +287,57 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
+/// How a body that arrives unframed (HTTP/2 DATA frames) is written to an
+/// HTTP/1.1 upstream: with the declared length when the client sent one, otherwise
+/// chunked - what YARP does when it forwards an HTTP/2 request to an HTTP/1.1
+/// origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumpMode {
+    Length(u64),
+    Chunked,
+}
+
+impl PumpMode {
+    /// The framing this mode advertises on the request head.
+    pub fn framing(self) -> BodyFraming {
+        match self {
+            PumpMode::Length(n) => BodyFraming::Length(n),
+            PumpMode::Chunked => BodyFraming::Chunked,
+        }
+    }
+}
+
+/// Copy an unframed body - an HTTP/2 request's DATA frames - to an HTTP/1.1
+/// upstream, either with a declared length or re-chunked as it arrives.
+#[allow(clippy::result_unit_err)]
+pub async fn pump_stream_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    mode: PumpMode,
+) -> Result<(), ()> {
+    match mode {
+        PumpMode::Length(n) => {
+            stream_exact_n(reader, writer, usize::try_from(n).map_err(|_| ())?).await
+        }
+        PumpMode::Chunked => {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = read_body(reader, &mut buf).await?;
+                if n == 0 {
+                    writer.write_all(b"0\r\n\r\n").await.map_err(|_| ())?;
+                    return Ok(());
+                }
+                writer
+                    .write_all(format!("{n:x}\r\n").as_bytes())
+                    .await
+                    .map_err(|_| ())?;
+                writer.write_all(&buf[..n]).await.map_err(|_| ())?;
+                writer.write_all(b"\r\n").await.map_err(|_| ())?;
+            }
+        }
+    }
+}
+
 /// Read exactly `n` bytes into a new vector.
 async fn read_n<R: AsyncReadExt + Unpin>(reader: &mut R, n: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
@@ -1366,6 +1417,34 @@ mod tests {
             sink, b"5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
             "the chunk framing and trailers are forwarded verbatim"
         );
+    }
+
+    /// An unframed body (HTTP/2 DATA frames) is either copied with its declared
+    /// length or re-chunked as it arrives, ending with the terminating chunk - what
+    /// YARP sends when it forwards an HTTP/2 request to an HTTP/1.1 origin.
+    #[tokio::test]
+    async fn an_unframed_body_is_rechunked_or_copied() {
+        let mut raw: &[u8] = b"hello";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_stream_body(&mut raw, &mut sink, PumpMode::Chunked)
+            .await
+            .unwrap();
+        assert_eq!(sink, b"5\r\nhello\r\n0\r\n\r\n");
+
+        let mut raw: &[u8] = b"hello";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_stream_body(&mut raw, &mut sink, PumpMode::Length(5))
+            .await
+            .unwrap();
+        assert_eq!(sink, b"hello");
+
+        // A declared length is honoured exactly, even if the reader has more.
+        let mut raw: &[u8] = b"hello";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_stream_body(&mut raw, &mut sink, PumpMode::Length(2))
+            .await
+            .unwrap();
+        assert_eq!(sink, b"he");
     }
 
     /// The head-only writer advertises exactly the framing the pump is about to

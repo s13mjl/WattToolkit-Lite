@@ -9,6 +9,7 @@ use crate::cert::{CertificateManager, LeafCache, RootCertificate};
 use crate::dns;
 use crate::http1;
 use crate::settings::ProxySettings;
+use bytes::Buf;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -18,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
@@ -233,7 +234,7 @@ async fn handle_conn(
             port,
             &rt,
             &pool,
-            Some(framing),
+            BodySource::Streamed(framing),
         )
         .await;
         if !keep_alive {
@@ -370,7 +371,7 @@ async fn handle_h2_request(
     port: u16,
     rt: MitmRuntime,
 ) -> Result<(), String> {
-    let (parts, mut body_stream) = request.into_parts();
+    let (parts, body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
     let path = parts
         .uri
@@ -395,17 +396,27 @@ async fn handle_h2_request(
             headers.push(("Host".to_string(), authority.clone()));
         }
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = body_stream.data().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
-        body.extend_from_slice(&chunk);
-        let _ = body_stream.flow_control().release_capacity(chunk.len());
-    }
+    // The body is no longer assembled here: its DATA frames are pumped to the
+    // upstream by `pump_stream_body`. A declared length is forwarded as is,
+    // otherwise the body is re-chunked, which is what YARP sends when it
+    // forwards an HTTP/2 request to an HTTP/1.1 origin.
+    let content_length = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+    let body_mode = if body_stream.is_end_stream() {
+        None
+    } else {
+        Some(match content_length {
+            Some(n) => http1::PumpMode::Length(n),
+            None => http1::PumpMode::Chunked,
+        })
+    };
     let req = http1::HttpRequest {
         method: method.clone(),
         path,
         headers,
-        body,
+        body: Vec::new(),
     };
     let host = match req.host() {
         Some(host) => host,
@@ -432,6 +443,17 @@ async fn handle_h2_request(
     let task = tokio::spawn(async move {
         let mut response_writer = response_writer;
         let pool = upstream_pool();
+        let mut h2_body = H2BodyReader {
+            recv: body_stream,
+            pending: None,
+        };
+        let body = match body_mode {
+            Some(mode) => BodySource::H2 {
+                mode,
+                reader: &mut h2_body,
+            },
+            None => BodySource::Buffered,
+        };
         forward_one(
             &mut response_writer,
             &task_req,
@@ -440,8 +462,7 @@ async fn handle_h2_request(
             request_port,
             &task_rt,
             &pool,
-            // The HTTP/2 leg hands over a body it already assembled.
-            None,
+            body,
         )
         .await
     });
@@ -696,29 +717,97 @@ type UpstreamAnswer = (
     bool,
 );
 
-/// Where a request's body comes from while it is handed to the upstream.
-///
-/// `Buffered` is the HTTP/2 leg, which assembles the body before forwarding.
-/// `Streamed` is the HTTP/1.1 leg: the bytes are still on the client connection
-/// and are pumped straight to the upstream - the original pipes them through
-/// (YARP), so a large `git push` never sits in memory here either.
-#[derive(Clone, Copy)]
-enum BodySource {
-    Buffered,
-    Streamed(http1::BodyFraming),
+/// An `AsyncRead` over an HTTP/2 request body: each DATA frame's flow-control
+/// capacity is released as its bytes are handed out, so the client keeps sending.
+struct H2BodyReader {
+    recv: h2::RecvStream,
+    pending: Option<bytes::Bytes>,
 }
 
-impl BodySource {
+impl AsyncRead for H2BodyReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if let Some(pending) = self.pending.as_mut() {
+                let n = pending.len().min(buf.remaining());
+                buf.put_slice(&pending[..n]);
+                pending.advance(n);
+                if pending.is_empty() {
+                    self.pending = None;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match self.recv.poll_data(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let len = chunk.len();
+                    let _ = self.recv.flow_control().release_capacity(len);
+                    if len == 0 {
+                        continue;
+                    }
+                    self.pending = Some(chunk);
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::other(e.to_string())));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// Where a request's body comes from while it is handed to the upstream.
+///
+/// `Buffered` means there is no client-side body to read (the field is empty).
+/// `Streamed` is the HTTP/1.1 legs: the bytes are still on the client connection
+/// and are pumped straight to the upstream - the original pipes them through
+/// (YARP), so a large `git push` never sits in memory here either. `H2` is the
+/// HTTP/2 leg, whose body arrives as unframed DATA frames.
+enum BodySource<'a> {
+    Buffered,
+    Streamed(http1::BodyFraming),
+    H2 {
+        mode: http1::PumpMode,
+        reader: &'a mut H2BodyReader,
+    },
+}
+
+impl BodySource<'_> {
+    /// The framing the request head must advertise, or `None` for a buffered body.
+    fn framing(&self) -> Option<http1::BodyFraming> {
+        match self {
+            BodySource::Buffered => None,
+            BodySource::Streamed(framing) => Some(*framing),
+            BodySource::H2 { mode, .. } => Some(mode.framing()),
+        }
+    }
+
     /// Whether the request can be handed to a second connection after a failed
     /// attempt. A buffered body can be written again; a streamed one cannot once
     /// anything was taken from the client, because those bytes are gone.
-    fn replayable(self) -> bool {
+    fn replayable(&self) -> bool {
         match self {
             BodySource::Buffered => true,
             BodySource::Streamed(framing) => matches!(
                 framing,
                 http1::BodyFraming::None | http1::BodyFraming::Length(0)
             ),
+            BodySource::H2 { mode, .. } => matches!(mode, http1::PumpMode::Length(0)),
+        }
+    }
+
+    /// A fresh borrow for one attempt, without consuming the source.
+    fn reborrow(&mut self) -> BodySource<'_> {
+        match self {
+            BodySource::Buffered => BodySource::Buffered,
+            BodySource::Streamed(framing) => BodySource::Streamed(*framing),
+            BodySource::H2 { mode, reader } => BodySource::H2 {
+                mode: *mode,
+                reader,
+            },
         }
     }
 }
@@ -735,14 +824,11 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     port: u16,
     client: &mut W,
-    body: BodySource,
+    body: BodySource<'_>,
 ) -> Result<http1::ResponseHead, AttemptFailure> {
-    let (head_wire, streamed) = match body {
-        BodySource::Buffered => (http1::write_request(req, host, port, false), None),
-        BodySource::Streamed(framing) => (
-            http1::write_request_head(req, host, port, false, Some(framing)),
-            Some(framing),
-        ),
+    let head_wire = match body.framing() {
+        None => http1::write_request(req, host, port, false),
+        Some(framing) => http1::write_request_head(req, host, port, false, Some(framing)),
     };
     let write = async {
         stream.write_all(&head_wire).await.ok()?;
@@ -757,18 +843,15 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     {
         return Err(AttemptFailure::Write);
     }
-    if let Some(framing) = streamed {
-        // No deadline on the body itself: an upload may legitimately take
-        // minutes, and the original sets no per-request body timeout either.
-        if http1::pump_request_body(client, stream, framing)
-            .await
-            .is_err()
-        {
-            return Err(AttemptFailure::Write);
-        }
-        if stream.flush().await.is_err() {
-            return Err(AttemptFailure::Write);
-        }
+    // No deadline on the body itself: an upload may legitimately take minutes,
+    // and the original sets no per-request body timeout either.
+    let pumped = match body {
+        BodySource::Buffered => Ok(()),
+        BodySource::Streamed(framing) => http1::pump_request_body(client, stream, framing).await,
+        BodySource::H2 { mode, reader } => http1::pump_stream_body(reader, stream, mode).await,
+    };
+    if pumped.is_err() || stream.flush().await.is_err() {
+        return Err(AttemptFailure::Write);
     }
     match http1::read_response_head(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
         Some(head) => Ok(head),
@@ -891,7 +974,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     agent_on: bool,
     rt: &MitmRuntime,
     client: &mut W,
-    body: BodySource,
+    body: &mut BodySource<'_>,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
         let via = if agent_on {
@@ -912,7 +995,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             TlsMode::NoSni => (String::new(), true),
             TlsMode::Sni(sni) => (sni.clone(), false),
         };
-        match exchange(&mut stream, req, host, port, client, body).await {
+        match exchange(&mut stream, req, host, port, client, body.reborrow()).await {
             Ok(head) => return Ok((stream, head, target.addr, sni, no_sni)),
             Err(failure) => {
                 rt.send_log(format!(
@@ -943,18 +1026,12 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     port: u16,
     rt: &MitmRuntime,
     pool: &UpstreamPool,
-    framing: Option<http1::BodyFraming>,
+    mut body: BodySource<'_>,
 ) -> bool {
     // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
     // so the time it reports covers the manifest lookup, the dialling and the
     // body copy - everything below.
     let started = std::time::Instant::now();
-    // `Some(..)` means the body is still on the client stream; `None` means it
-    // was already assembled into `req.body` (the HTTP/2 leg).
-    let body = match framing {
-        Some(framing) => BodySource::Streamed(framing),
-        None => BodySource::Buffered,
-    };
     let replayable = body.replayable();
     let cfg = rt.config.read().unwrap().clone();
     // The manifest's own patterns are matched against the request URL -
@@ -1080,7 +1157,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 &previous.sni
             }
         ));
-        match exchange(&mut stream, req, host, port, write_half, body).await {
+        match exchange(&mut stream, req, host, port, write_half, body.reborrow()).await {
             Ok(head) => {
                 return finish_response(
                     write_half,
@@ -1171,7 +1248,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         agent_on,
         rt,
         write_half,
-        body,
+        &mut body,
     )
     .await;
     if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on && connect_host != host {
@@ -1209,7 +1286,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 agent_on,
                 rt,
                 write_half,
-                body,
+                &mut body,
             )
             .await;
             return finish_response(
