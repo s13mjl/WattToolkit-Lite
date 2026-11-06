@@ -238,7 +238,24 @@ async fn handle_h2_conn(
     port: u16,
     rt: MitmRuntime,
 ) -> Result<(), String> {
-    let mut conn = h2::server::handshake(tls)
+    // `Http2Limits` defaults, unchanged by the original (ASP.NET Core 8):
+    // 100 streams per connection, 32 KiB for the request header list (its
+    // `MaxRequestHeaderFieldSize`/`MaxRequestHeadersTotalSize`), a 768 KiB stream
+    // window inside a 1 MiB connection window, and the protocol's own 4096-byte
+    // HPACK table and 16384-byte frame size. The `h2` crate defaults instead: no
+    // advertised stream limit, unbounded header list, and 64 KiB-1 windows - so a
+    // browser would be allowed more than Kestrel grants and would download through
+    // smaller windows.
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(100)
+        .max_header_list_size(32 * 1024)
+        .initial_window_size(768 * 1024)
+        .initial_connection_window_size(1024 * 1024)
+        .max_frame_size(16 * 1024)
+        .header_table_size(4096);
+    let mut conn = builder
+        .handshake(tls)
         .await
         .map_err(|e| format!("h2 server handshake failed: {e}"))?;
     rt.send_log(format!("[MITM] HTTP/2 connection on port {port}"));
