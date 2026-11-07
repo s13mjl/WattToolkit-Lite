@@ -1184,11 +1184,24 @@ impl ProxyManager {
             let g = self.inner.lock().unwrap();
             (g.mode, g.running)
         };
-        self.stop_inner();
-        // Clean up per-mode side effects.
+        // `StopProxyServiceCoreAsync` restores the per-mode side effects *before*
+        // stopping the service, and a failed hosts restore aborts the stop: with
+        // the domains still pointing at 127.0.0.1, shutting the listener down
+        // would make them unreachable (the original returns the error and keeps
+        // the proxy up). The system-proxy and PAC branches reset their entries
+        // first for the same reason; `ContainsHostsByTag` guards the rewrite so a
+        // hosts file without our block is not normalized just to stop.
         match mode {
             Some(ProxyMode::Hosts) => {
-                let _ = hosts::remove_by_tag();
+                if hosts::contains_by_tag() {
+                    if let Err(e) = hosts::remove_by_tag() {
+                        log::warn!(
+                            target: "wtlite_core::proxy",
+                            "还原 hosts 失败，保持代理运行（停止会令已写入 hosts 的域名无法访问）: {e}"
+                        );
+                        return;
+                    }
+                }
             }
             Some(ProxyMode::System) => {
                 let _ = sysproxy::set_system_proxy(false, "", 0);
@@ -1198,6 +1211,7 @@ impl ProxyManager {
             }
             _ => {}
         }
+        self.stop_inner();
     }
 
     fn stop_inner(&self) {
