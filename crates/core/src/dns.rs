@@ -975,6 +975,40 @@ pub async fn resolve_doh_typed(
     fallback
 }
 
+/// One DoH client per endpoint, cached for the process lifetime like
+/// `DnsDohAnalysisService.dnsClients` (the original notes it never disposes
+/// them). A cached `ureq` agent keeps its connection pool, so consecutive
+/// queries to the same endpoint reuse the connection instead of paying a fresh
+/// TCP+TLS handshake each time.
+fn doh_agent(doh_address: &str) -> ureq::Agent {
+    static AGENTS: OnceLock<Mutex<HashMap<String, ureq::Agent>>> = OnceLock::new();
+    let mut agents = AGENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    agents
+        .entry(doh_address.to_string())
+        .or_insert_with(|| {
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(5)))
+                // `DnsDohAnalysisService.GetDnsHttpClient`: `UseProxy = false`
+                // with `Proxy = HttpNoProxy.Instance`. ureq's default config
+                // would pick proxies up from the environment, which the
+                // original never does.
+                .proxy(None)
+                // A plain `HttpClient` sends neither User-Agent nor Accept on
+                // its own; ureq would add both. The request below still carries
+                // the DoH Accept value explicitly.
+                .user_agent("")
+                .accept("")
+                // `HttpClientHandler.MaxAutomaticRedirections` defaults to 50.
+                .max_redirects(50)
+                .build()
+                .into()
+        })
+        .clone()
+}
+
 /// One DoH query on a single endpoint, optionally answered from the cache.
 /// `use_cache == false` is the original's live query, run only after the cached
 /// answers failed at the dial layer; its answer still updates the cache.
@@ -996,6 +1030,7 @@ async fn doh_query_once(
     }
     let url = doh_query_url(doh_address);
     let host_owned = host.to_string();
+    let agent = doh_agent(doh_address);
     // `DnsHttpClient.Query`: POST the wire query as `application/dns-message`
     // and read the wire answer back. `ureq` is blocking: running it directly
     // inside a task would occupy a runtime worker for the whole request (up to
@@ -1006,21 +1041,6 @@ async fn doh_query_once(
         let id = next_query_id();
         let query = build_a_query_with_id(&host_owned, id, qtype, false, &mut buf)
             .map_err(|e| e.to_string())?;
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            // `DnsDohAnalysisService.GetDnsHttpClient`: `UseProxy = false` with
-            // `Proxy = HttpNoProxy.Instance`. ureq's default config would pick
-            // proxies up from the environment, which the original never does.
-            .proxy(None)
-            // A plain `HttpClient` sends neither User-Agent nor Accept on its
-            // own; ureq would add both. The request below still carries the
-            // DoH Accept value explicitly.
-            .user_agent("")
-            .accept("")
-            // `HttpClientHandler.MaxAutomaticRedirections` defaults to 50.
-            .max_redirects(50)
-            .build();
-        let agent: ureq::Agent = config.into();
         let mut resp = agent
             .post(&url)
             .header("Content-Type", "application/dns-message")
