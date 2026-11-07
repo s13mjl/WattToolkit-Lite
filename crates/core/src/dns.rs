@@ -330,11 +330,7 @@ async fn resolve_a_for_family(
     // DoH falls back to A only for empty AAAA answers; plain DNS queries both families.
     let qtype = if v6 { QType::Aaaa } else { QType::A };
     if use_doh {
-        let doh = if doh_address.trim().is_empty() {
-            dns_const::DNSPOD_DOH2
-        } else {
-            doh_address
-        };
+        let doh = doh_endpoint(doh_address);
         // One log line per leg, with its elapsed time: on a real machine the
         // whole resolution used to be silent until the final "every DoH
         // endpoint failed" warn, so the ~10 s burned by a dead configured
@@ -376,6 +372,53 @@ async fn resolve_a_for_family(
     let ips = plain_then_system(host, &configured, v6, use_cache).await;
     log::info!("[dns] {host} -> {} addrs via plain DNS", ips.len());
     ips
+}
+
+/// The DoH endpoint a settings value selects: an unset address means the
+/// original's own default (`DnsDohAnalysisService.DefaultDohAddres =
+/// Dnspod_DohAddres2`).
+fn doh_endpoint(doh_address: &str) -> &str {
+    if doh_address.trim().is_empty() {
+        dns_const::DNSPOD_DOH2
+    } else {
+        doh_address
+    }
+}
+
+/// Whether `resolve_a` can answer for `host` entirely from its caches.
+///
+/// The original's DoH enumeration serves its cached answers first and runs the
+/// live query only once they are exhausted (`DnsDohAnalysisService` L175-L209),
+/// so a fully cache-served resolution is exactly the case where the dialling
+/// legs still owe that live continuation. When the cache has no entry, the
+/// first resolution already queried the network and a second live pass would
+/// only repeat it.
+///
+/// The plain legs consult the first configured server (or, unconfigured, the
+/// system resolver) with every enabled record type; all of those keys must hit,
+/// because the first live query of any leg means the enumeration already
+/// reached the network. The check and the resolution that follows it are not
+/// atomic - a concurrent request can populate or expire an entry in between -
+/// which only decides whether one extra query runs on an all-endpoints-failed
+/// path.
+pub async fn resolve_a_from_cache(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> bool {
+    let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
+    if use_doh {
+        let doh = doh_endpoint(doh_address);
+        return cache_get(&(
+            host.to_string(),
+            CacheSource::Doh(doh.to_string()),
+            if v6 { QType::Aaaa } else { QType::A },
+        ))
+        .is_some();
+    }
+    let server = parse_servers(dns).first().copied();
+    let hit =
+        |qtype: QType| cache_get(&(host.to_string(), CacheSource::Udp(server), qtype)).is_some();
+    if !hit(QType::A) {
+        return false;
+    }
+    !v6 || hit(QType::Aaaa)
 }
 
 /// Whether the settings string denotes at least one DNS server, using the same
@@ -1452,6 +1495,38 @@ mod tests {
         let ipv4 = resolve_a_for_family(host, "", true, &doh, false, false).await;
         assert_eq!(ipv4, expected);
         assert_eq!(hits.load(Ordering::Relaxed), 5);
+    }
+
+    /// 缓存前置判据只认“完全由缓存应答”：DoH 端点键命中才算，空地址映射到内置
+    /// 默认端点；明文腿看第一个被询问的来源。只有它为真时，拨号层才欠一次实时续查。
+    #[tokio::test]
+    async fn the_cache_precheck_reports_who_answers_without_network() {
+        let host = "precheck.test";
+        let doh = "https://precheck.invalid/resolve";
+        assert!(!resolve_a_from_cache(host, "", true, doh).await);
+        cache_put(
+            (
+                host.to_string(),
+                CacheSource::Doh(doh.to_string()),
+                QType::A,
+            ),
+            &[IpAddr::from([203, 0, 113, 20])],
+            CACHE_TTL_CAP,
+        );
+        assert!(resolve_a_from_cache(host, "", true, doh).await);
+        // An unset address selects the built-in default endpoint, not this one.
+        assert!(!resolve_a_from_cache(host, "", true, "").await);
+        // The plain legs consult the first configured server (none = the system
+        // resolver).
+        assert!(!resolve_a_from_cache(host, "", false, "").await);
+        cache_put(
+            (host.to_string(), CacheSource::Udp(None), QType::A),
+            &[IpAddr::from([203, 0, 113, 21])],
+            CACHE_TTL_CAP,
+        );
+        assert!(resolve_a_from_cache(host, "", false, "").await);
+        // A different first server is a different cache entry.
+        assert!(!resolve_a_from_cache(host, "1.1.1.1", false, "").await);
     }
 
     #[test]

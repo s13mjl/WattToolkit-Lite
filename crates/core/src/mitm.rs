@@ -1179,17 +1179,33 @@ fn pollution_guard_needed(
     !accelerated && !entry_selected && !only_enable_proxy_script && crate::fwd::is_domain_form(host)
 }
 
-/// The resolution stages after the first (cached) attempt, in the original's
-/// enumeration order: `DnsDohAnalysisDomainIpAsync` yields its cached answers
-/// and runs the live query only once they are exhausted, and
-/// `GetIPEndPointsAsync` lists the alias (`ForwardDestination`) before the
-/// requested host. A name without an alias starts with its own live query after
-/// the cached first attempt.
-fn resolution_stages<'a>(connect_host: &'a str, host: &'a str) -> Vec<(&'a str, bool)> {
+/// The resolution stages after the first attempt, in the original's enumeration
+/// order: `DnsDohAnalysisDomainIpAsync` yields its cached answers and runs the
+/// live query only once they are exhausted, and `GetIPEndPointsAsync` lists the
+/// alias (`ForwardDestination`) before the requested host. A live stage is only
+/// owed when the matching first attempt was answered entirely from the cache - a
+/// first attempt that already queried the network is that live query itself, so
+/// repeating it would be a second pass the original never makes.
+fn resolution_stages<'a>(
+    connect_host: &'a str,
+    host: &'a str,
+    alias_live_owed: bool,
+    host_live_owed: bool,
+) -> Vec<(&'a str, bool)> {
     if connect_host != host {
-        vec![(connect_host, true), (host, false), (host, true)]
-    } else {
+        let mut stages = Vec::new();
+        if alias_live_owed {
+            stages.push((connect_host, true));
+        }
+        stages.push((host, false));
+        if host_live_owed {
+            stages.push((host, true));
+        }
+        stages
+    } else if host_live_owed {
         vec![(host, true)]
+    } else {
+        Vec::new()
     }
 }
 
@@ -1519,6 +1535,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         .map(|found| found.ips.clone())
         .unwrap_or_default();
     let mut ips: Vec<IpAddr> = Vec::new();
+    // Whether the first attempt was answered entirely from the DNS cache, i.e.
+    // whether the original's lazy live query is still owed.
+    let mut cache_served = false;
     let addrs: Vec<SocketAddr> = if agent_on && !socks4_address_needed {
         vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)]
     } else if socks4_address_needed && !preferred.is_empty() {
@@ -1526,6 +1545,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // no name lookup is made for it.
         http1::candidate_endpoints(&preferred, port, &[])
     } else {
+        cache_served = dns::resolve_a_from_cache(
+            connect_host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
         ips = dns::resolve_a(
             connect_host,
             &cfg.proxy_master_dns,
@@ -1580,8 +1606,22 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // cached endpoint failed to connect. `GetIPEndPointsAsync` lists the
         // alias (`ForwardDestination`) answers before the requested host's, so
         // the cached/live pairs run in that order; a name without an alias
-        // starts with its own live query after the cached first attempt.
-        let stages = resolution_stages(connect_host, host);
+        // starts with its own live query after the cached first attempt. The
+        // first attempt already queried the network when its answer was not
+        // entirely cache-served, in which case no live stage is owed.
+        let alias_live_owed = cache_served && connect_host != host;
+        let host_live_owed = if connect_host != host {
+            dns::resolve_a_from_cache(
+                host,
+                &cfg.proxy_master_dns,
+                cfg.use_doh,
+                &cfg.custom_doh_address,
+            )
+            .await
+        } else {
+            cache_served
+        };
+        let stages = resolution_stages(connect_host, host, alias_live_owed, host_live_owed);
         for (name, live) in stages {
             let ips = if live {
                 dns::resolve_a_live(
@@ -3918,20 +3958,32 @@ mod tests {
 
     /// The cached/live resolution stages follow the original's enumeration:
     /// alias live before the requested host's cached answers, and the requested
-    /// host's live query last. A host without an alias only needs its own live
-    /// query after the cached first attempt.
+    /// host's live query last. A live stage is skipped when its name's first
+    /// attempt already queried the network (nothing was cached to exhaust).
     #[test]
     fn the_resolution_stages_follow_the_original_enumeration() {
         assert_eq!(
-            resolution_stages("cdn.example.net", "www.example.com"),
+            resolution_stages("cdn.example.net", "www.example.com", true, true),
             vec![
                 ("cdn.example.net", true),
                 ("www.example.com", false),
                 ("www.example.com", true),
             ]
         );
+        // Neither first attempt was cache-served: only the host's cached
+        // enumeration is still owed.
         assert_eq!(
-            resolution_stages("www.example.com", "www.example.com"),
+            resolution_stages("cdn.example.net", "www.example.com", false, false),
+            vec![("www.example.com", false)]
+        );
+        // A host without an alias owes its live stage only after a cache-served
+        // first attempt.
+        assert_eq!(
+            resolution_stages("www.example.com", "www.example.com", false, false),
+            Vec::<(&str, bool)>::new()
+        );
+        assert_eq!(
+            resolution_stages("www.example.com", "www.example.com", false, true),
             vec![("www.example.com", true)]
         );
     }

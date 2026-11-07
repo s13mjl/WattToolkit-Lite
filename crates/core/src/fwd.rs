@@ -325,6 +325,13 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
     // here is `IReverseProxyConfig.TryGetDomainConfig`, which - unlike the
     // middleware's wrapper - has no `OnlyEnableProxyScript` gate.
     if is_accelerated(host, &domains) {
+        let cache_served = dns::resolve_a_from_cache(
+            host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
         let ips = dns::resolve_a(
             host,
             &cfg.proxy_master_dns,
@@ -336,6 +343,11 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
         let addrs = http1::candidate_endpoints(&[], port, &ips);
         if let Some(stream) = http1::connect_upstream(&addrs).await {
             return Some(stream);
+        }
+        if !cache_served {
+            // The first resolution already queried the network; the original's
+            // lazy live query has nothing cached left to exhaust.
+            return None;
         }
         // `DnsDohAnalysisDomainIpAsync` runs its live query lazily, only after
         // every cached answer has been consumed - here, after the cached
@@ -4526,6 +4538,19 @@ async fn handle_http_body(
     // Only an accelerated host is resolved through B's own DoH-first chain. Every
     // other host is dialled by name below (P2-9b), the same way the CONNECT path
     // answers an unmatched host, so the two paths finally agree.
+    // Whether that first resolution is answered entirely from the cache decides
+    // whether the dial layer still owes the original's lazy live query.
+    let initial_served = if accelerated {
+        dns::resolve_a_from_cache(
+            connect_host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await
+    } else {
+        false
+    };
     let ips = if accelerated {
         dns::resolve_a(
             connect_host,
@@ -4674,6 +4699,7 @@ async fn handle_http_body(
             &addrs,
             connect_host,
             &host,
+            initial_served,
             port,
             &mut tried_ips,
             &system_ips,
@@ -4846,6 +4872,7 @@ async fn handle_http_body(
                             &addrs,
                             connect_host,
                             &host,
+                            initial_served,
                             port,
                             &mut tried_ips,
                             &system_ips,
@@ -4982,14 +5009,18 @@ async fn dial_forward_upstream(
 /// (`ForwardDestination`) answers before the requested host's. The stages below
 /// follow that order: alias live, host cached, host live; without an alias the
 /// cached host answers were the first attempt, so only its live query remains.
-/// The requested host is only ever resolved here, so the unmatched-host rules
-/// in `dial_forward_upstream` keep judging the host the client asked for.
+/// `initial_served` says whether that first resolution was answered entirely
+/// from the cache: a first attempt that already queried the network is the live
+/// query itself, so no live stage is owed for that name. The requested host is
+/// only ever resolved here, so the unmatched-host rules in
+/// `dial_forward_upstream` keep judging the host the client asked for.
 #[allow(clippy::too_many_arguments)]
 async fn dial_http_upstream(
     cfg: &ProxySettings,
     addrs: &[SocketAddr],
     connect_host: &str,
     host: &str,
+    initial_served: bool,
     port: u16,
     tried_ips: &mut Vec<IpAddr>,
     system_ips: &[IpAddr],
@@ -5012,22 +5043,31 @@ async fn dial_http_upstream(
         return upstream;
     }
     if connect_host != host {
-        upstream = dial_resolved(
-            cfg,
-            connect_host,
-            true,
+        if initial_served {
+            upstream = dial_resolved(
+                cfg,
+                connect_host,
+                true,
+                host,
+                port,
+                tried_ips,
+                system_ips,
+                accelerated,
+                agent_on,
+                rt,
+            )
+            .await;
+            if upstream.is_some() {
+                return upstream;
+            }
+        }
+        let host_served = dns::resolve_a_from_cache(
             host,
-            port,
-            tried_ips,
-            system_ips,
-            accelerated,
-            agent_on,
-            rt,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
         )
         .await;
-        if upstream.is_some() {
-            return upstream;
-        }
         upstream = dial_resolved(
             cfg,
             host,
@@ -5044,8 +5084,22 @@ async fn dial_http_upstream(
         if upstream.is_some() {
             return upstream;
         }
-    }
-    if accelerated || connect_host != host {
+        if host_served {
+            upstream = dial_resolved(
+                cfg,
+                host,
+                true,
+                host,
+                port,
+                tried_ips,
+                system_ips,
+                accelerated,
+                agent_on,
+                rt,
+            )
+            .await;
+        }
+    } else if initial_served {
         upstream = dial_resolved(
             cfg,
             host,
