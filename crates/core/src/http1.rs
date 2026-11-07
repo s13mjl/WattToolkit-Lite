@@ -737,6 +737,11 @@ pub fn write_request_head_version(
     http10: bool,
     te_trailers: bool,
 ) -> Vec<u8> {
+    // `Uri.Host` - the source of the original's outgoing Host header and of the
+    // rebuilt absolute URI - lowercases an ASCII host name, so the client's
+    // casing never reaches the origin.
+    let host_lower = host.to_ascii_lowercase();
+    let host = host_lower.as_str();
     let mut out = Vec::new();
     out.extend_from_slice(req.method.as_bytes());
     out.push(b' ');
@@ -3394,6 +3399,44 @@ mod tests {
             "{chunked}"
         );
         assert!(!chunked.contains("Content-Length"), "{chunked}");
+    }
+
+    /// `Uri.Host` lowercases the host name, and YARP copies it into both the
+    /// outgoing `Host` header and the rebuilt absolute URI (`Host =
+    /// uri.Host`, `GetDestinationPrefix`), so the client's casing must not
+    /// reach the origin.
+    #[test]
+    fn the_upstream_host_is_lowercased_like_uri_host() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/x".to_string(),
+            headers: vec![("Host".to_string(), "GitHub.COM".to_string())],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_version(
+            &req,
+            "GitHub.COM",
+            443,
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(wire.contains("\r\nHost: github.com\r\n"), "{wire}");
+        assert!(!wire.contains("GitHub.COM"), "{wire}");
+        let absolute = String::from_utf8(write_request_version(
+            &req,
+            "GitHub.COM",
+            443,
+            true,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            absolute.starts_with("GET https://github.com/x HTTP/1.1\r\n"),
+            "{absolute}"
+        );
     }
 
     /// Interim responses are skipped until the final response head.
