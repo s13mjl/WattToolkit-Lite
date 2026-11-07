@@ -379,11 +379,20 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
         }
     }
-    let framing = match body_framing(&headers) {
-        Ok(framing) => framing,
-        Err(()) => {
-            write_reject(stream, "400 Bad Request").await;
-            return None;
+    // The accelerator's `HttpProxyMiddleware` parses CONNECT itself, ignores every
+    // header and hands the tunnel over without Kestrel's request pipeline, so an
+    // invalid Content-Length/Transfer-Encoding on a CONNECT is never validated
+    // there - the bytes after the head belong to the tunnel. Every other request
+    // is parsed by Kestrel, which rejects these shapes.
+    let framing = if method == "CONNECT" {
+        BodyFraming::None
+    } else {
+        match body_framing(&headers) {
+            Ok(framing) => framing,
+            Err(()) => {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
         }
     };
     // Answer the interim expectation before touching the body. The header is
@@ -3934,6 +3943,23 @@ mod tests {
             .await
             .unwrap();
         assert!(task.await.unwrap().is_some());
+    }
+
+    /// `HttpProxyMiddleware` never inspects CONNECT headers, so an invalid
+    /// framing value is accepted there; Kestrel rejects the same header on a
+    /// request that reaches its pipeline.
+    #[tokio::test]
+    async fn connect_ignores_invalid_framing_headers() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nContent-Length: abc\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.path, "foo:443");
+
+        expect_400("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n").await;
     }
 
     /// HttpClient rejects a response head over 64 KiB with its own message.
