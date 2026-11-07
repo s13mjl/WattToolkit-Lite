@@ -271,7 +271,8 @@ async fn probe_udp_once(server: IpAddr) -> Option<bool> {
         sock.set_write_timeout(timeout).ok()?;
         sock.set_read_timeout(timeout).ok()?;
         let mut buf = [0u8; 512];
-        let id = next_query_id();
+        // `Random.Shared.Next(0, 65536)`: the probe's XID may be 0.
+        let id = (random_u64() & 0xffff) as u16;
         let packet = build_a_query_with_id(DNSCHECK_DOMAIN, id, QType::A, false, &mut buf).ok()?;
         // `new UdpClient(dnsServerIp, dnsServerPort)` connects the socket, so
         // only datagrams from that server are received.
