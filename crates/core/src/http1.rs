@@ -381,19 +381,6 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
         }
     }
-    // Answer the interim expectation before touching the body. The header is
-    // not forwarded upstream (see `write_request`): the body is already in
-    // hand by then, so a second exchange would only confuse the response read.
-    let expects_continue = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Expect") && v.to_lowercase().contains("100-continue")
-    });
-    if expects_continue {
-        stream
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await
-            .ok()?;
-        stream.flush().await.ok()?;
-    }
     let framing = match body_framing(&headers) {
         Ok(framing) => framing,
         Err(()) => {
@@ -401,6 +388,23 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             return None;
         }
     };
+    // Answer the interim expectation before touching the body. The header is
+    // not forwarded upstream (see `write_request`): the body is already in
+    // hand by then, so a second exchange would only confuse the response read.
+    // Kestrel sends no 100 when there is no body to read (no framing or a zero
+    // length), probe-confirmed for GET, POST/CL:0 and an unframed POST.
+    let expects_continue = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Expect") && v.to_lowercase().contains("100-continue")
+    });
+    let has_body = matches!(framing, BodyFraming::Length(n) if n > 0)
+        || matches!(framing, BodyFraming::Chunked);
+    if expects_continue && has_body {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .ok()?;
+        stream.flush().await.ok()?;
+    }
     Some((
         HttpRequest {
             method,
@@ -3734,6 +3738,42 @@ mod tests {
         );
         let same = response_head(200, &[("Content-Length", "5"), ("Content-Length", "5")]);
         assert!(invalid_content_length(&same).is_some());
+    }
+
+    /// Kestrel sends no interim 100 when there is nothing to read.
+    #[tokio::test]
+    async fn expect_continue_needs_a_body() {
+        for (head, expects) in [
+            (
+                "GET / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n",
+                false,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n",
+                false,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+                true,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
+                true,
+            ),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 256];
+            let seen = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client.read(&mut buf),
+            )
+            .await;
+            let interim = matches!(seen, Ok(Ok(n)) if buf[..n].starts_with(b"HTTP/1.1 100 Continue"));
+            assert_eq!(interim, expects, "{head}");
+            assert!(task.await.unwrap().is_some(), "{head}");
+        }
     }
 
     /// Kestrel's h2 `:path` rules (probe): origin-form only, `*` for OPTIONS,
