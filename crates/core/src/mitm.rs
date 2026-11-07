@@ -857,6 +857,17 @@ impl UpstreamPool {
     }
 }
 
+/// Drop every pooled upstream connection. The original's `HttpClient`
+/// handlers live with the service host, so every acceleration start begins
+/// with empty pools; the process-wide pool here would otherwise carry
+/// connections across a stop/start boundary.
+pub(crate) fn clear_upstream_pool() {
+    let pool = upstream_pool();
+    let mut state = pool.inner.lock().unwrap();
+    state.connections.clear();
+    state.first_deadline.clear();
+}
+
 fn upstream_pool() -> UpstreamPool {
     static POOL: OnceLock<UpstreamPool> = OnceLock::new();
     POOL.get_or_init(UpstreamPool::new).clone()

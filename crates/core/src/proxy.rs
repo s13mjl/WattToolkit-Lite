@@ -572,6 +572,13 @@ impl ProxyManager {
         if g.running {
             return Err("proxy already running".into());
         }
+        // `StartProxyCore` builds a new service host - and with it new DNS
+        // caches and connection pools - for every start, so a stop/start must
+        // not carry answers or connections across runs. (The plain leg's pool
+        // already lives in this run's `FwdRuntime`; the DoH/plain DNS cache and
+        // the decrypting pool are process-wide.)
+        crate::dns::clear_cache();
+        crate::mitm::clear_upstream_pool();
 
         // `DomainResolver.CheckIpv6SupportAsync` is called from the HTTPS
         // reverse proxy listener setup only (`ListenHttpsReverseProxy`, i.e.
