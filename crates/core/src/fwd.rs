@@ -5216,7 +5216,7 @@ async fn dial_http_upstream(
     }
     if connect_host != host {
         if initial_served {
-            upstream = dial_resolved(
+            let (stream, stage_aborted) = dial_resolved(
                 cfg,
                 connect_host,
                 true,
@@ -5229,7 +5229,8 @@ async fn dial_http_upstream(
                 rt,
             )
             .await;
-            if upstream.is_some() {
+            upstream = stream;
+            if upstream.is_some() || stage_aborted {
                 return upstream;
             }
         }
@@ -5240,7 +5241,7 @@ async fn dial_http_upstream(
             &cfg.custom_doh_address,
         )
         .await;
-        upstream = dial_resolved(
+        let (stream, stage_aborted) = dial_resolved(
             cfg,
             host,
             false,
@@ -5253,11 +5254,12 @@ async fn dial_http_upstream(
             rt,
         )
         .await;
-        if upstream.is_some() {
+        upstream = stream;
+        if upstream.is_some() || stage_aborted {
             return upstream;
         }
         if host_served {
-            upstream = dial_resolved(
+            let (stream, _aborted) = dial_resolved(
                 cfg,
                 host,
                 true,
@@ -5270,9 +5272,10 @@ async fn dial_http_upstream(
                 rt,
             )
             .await;
+            upstream = stream;
         }
     } else if initial_served {
-        upstream = dial_resolved(
+        let (stream, _aborted) = dial_resolved(
             cfg,
             host,
             true,
@@ -5285,6 +5288,7 @@ async fn dial_http_upstream(
             rt,
         )
         .await;
+        upstream = stream;
     }
     upstream
 }
@@ -5302,9 +5306,9 @@ async fn dial_resolved(
     accelerated: bool,
     agent_on: bool,
     rt: &FwdRuntime,
-) -> Option<TcpStream> {
-    let ips = if live {
-        dns::resolve_a_live(
+) -> (Option<TcpStream>, bool) {
+    let resolved = if live {
+        dns::resolve_a_live_checked(
             name,
             &cfg.proxy_master_dns,
             cfg.use_doh,
@@ -5312,7 +5316,7 @@ async fn dial_resolved(
         )
         .await
     } else {
-        dns::resolve_a(
+        dns::resolve_a_checked(
             name,
             &cfg.proxy_master_dns,
             cfg.use_doh,
@@ -5320,7 +5324,8 @@ async fn dial_resolved(
         )
         .await
     };
-    let fresh = fresh_host_endpoints(&ips, tried_ips, port);
+    let stage_aborted = resolved.aborted;
+    let fresh = fresh_host_endpoints(&resolved.ips, tried_ips, port);
     rt.send_log(format!(
         "[HTTP] {} {name} gave {} new endpoints",
         if live {
@@ -5331,9 +5336,9 @@ async fn dial_resolved(
         fresh.len()
     ));
     if fresh.is_empty() {
-        return None;
+        return (None, stage_aborted);
     }
-    dial_forward_upstream(
+    let stream = dial_forward_upstream(
         cfg,
         &fresh,
         system_ips,
@@ -5343,7 +5348,8 @@ async fn dial_resolved(
         port,
         rt,
     )
-    .await
+    .await;
+    (stream, stage_aborted)
 }
 
 /// The requested host's answers that neither the manifest nor the alias attempt

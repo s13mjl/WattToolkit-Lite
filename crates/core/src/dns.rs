@@ -354,9 +354,19 @@ pub async fn resolve_a_live(
     use_doh: bool,
     doh_address: &str,
 ) -> Vec<IpAddr> {
-    resolve_a_with(host, dns, use_doh, doh_address, false)
+    resolve_a_live_checked(host, dns, use_doh, doh_address)
         .await
         .ips
+}
+
+/// `resolve_a_live`, keeping the abort signal for the dialling stages.
+pub async fn resolve_a_live_checked(
+    host: &str,
+    dns: &str,
+    use_doh: bool,
+    doh_address: &str,
+) -> Resolved {
+    resolve_a_with(host, dns, use_doh, doh_address, false).await
 }
 
 async fn resolve_a_with(

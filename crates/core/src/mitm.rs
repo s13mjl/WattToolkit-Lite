@@ -1773,8 +1773,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             resolution_stages(connect_host, host, alias_live_owed, host_live_owed)
         };
         for (name, live) in stages {
-            let ips = if live {
-                dns::resolve_a_live(
+            let resolved = if live {
+                dns::resolve_a_live_checked(
                     name,
                     &cfg.proxy_master_dns,
                     cfg.use_doh,
@@ -1782,7 +1782,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 )
                 .await
             } else {
-                dns::resolve_a(
+                dns::resolve_a_checked(
                     name,
                     &cfg.proxy_master_dns,
                     cfg.use_doh,
@@ -1790,6 +1790,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 )
                 .await
             };
+            let stage_aborted = resolved.aborted;
+            let ips = resolved.ips;
             let mut fresh: Vec<SocketAddr> = Vec::new();
             for ip in ips {
                 if !tried_ips.contains(&ip) {
@@ -1807,6 +1809,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 fresh.len()
             ));
             if fresh.is_empty() {
+                if stage_aborted {
+                    break;
+                }
                 continue;
             }
             outcome = run_attempts(
@@ -1826,6 +1831,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             )
             .await;
             if !matches!(outcome, Err(UpstreamFailure::Connect)) {
+                break;
+            }
+            if stage_aborted {
+                // The original's enumeration threw: no later stage runs.
                 break;
             }
         }
