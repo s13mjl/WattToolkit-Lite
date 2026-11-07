@@ -385,6 +385,9 @@ struct Inner {
     /// upstream lookups read, so one request cannot mix two entries' fields.
     pub manifest: Arc<RwLock<Vec<crate::manifest::Node>>>,
     pub started_at: Option<SystemTime>,
+    /// Stop channel of the certificate-renewal timer (`StopCertificateTimer`
+    /// disposes it): dropping the sender ends the waiter thread.
+    cert_timer_stop: Option<std::sync::mpsc::Sender<()>>,
     /// Bumped by every `start_blocking`; a certificate-renewal timer captured an
     /// older value does not restart a proxy that has since been restarted.
     start_generation: u64,
@@ -457,6 +460,7 @@ impl ProxyManager {
                 domains,
                 manifest,
                 started_at: None,
+                cert_timer_stop: None,
                 start_generation: 0,
             })),
             cert: Arc::new(CertificateManager::new()),
@@ -698,9 +702,10 @@ impl ProxyManager {
         let cert = self.cert.clone();
         // `ReverseProxyServiceImpl.StartProxyAsync` L178 calls
         // `CheckRootCertificate` on every start: the root is generated when
-        // missing and installed into the machine Root store, and a failed
-        // install aborts the start (`TrustRootCertificateFail`). This program
-        // runs elevated, as the original's host does, so it can do the same.
+        // missing and installed into the machine Root store. The Windows host
+        // ignores a failed install and starts anyway; this program aborts
+        // instead - a deliberate, stricter choice, since every locally
+        // decrypted connection would fail with a certificate error.
         if !cert.is_installed() {
             if let Err(e) = cert.install() {
                 self.stop_inner();
@@ -1142,12 +1147,13 @@ impl ProxyManager {
         Ok(())
     }
 
-    /// Stop the proxy and clean up any side effects.
     /// `YarpReverseProxyServiceImpl.CheckRootCertificate` L43-L85: a one-shot
     /// timer at the root's `NotAfter` re-checks/installs the certificate and
     /// restarts the proxy, so a long run stops signing leaves from an expired
-    /// CA. The timer lives on its own thread (the manager's runtime is dropped
-    /// by `stop_inner`) and is cancelled by the generation check.
+    /// CA. Like the original it is armed only while the remaining lifetime fits
+    /// `int.MaxValue` milliseconds; the waiter thread is released through
+    /// `cert_timer_stop` (the original disposes the timer on stop) and the
+    /// generation check guards a stale wake.
     fn schedule_certificate_renewal(
         &self,
         generation: u64,
@@ -1158,24 +1164,42 @@ impl ProxyManager {
         let Ok(root) = self.cert.root() else {
             return;
         };
-        let Ok(wait) = root.not_after.duration_since(SystemTime::now()) else {
+        let Some(wait) = renewal_wait(root.not_after) else {
             return;
         };
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.cert_timer_stop = Some(stop_tx);
+        }
         let this = self.clone();
         let settings = settings.clone();
         let groups = groups.to_vec();
         std::thread::spawn(move || {
-            std::thread::sleep(wait);
+            match stop_rx.recv_timeout(wait) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
             {
                 let g = this.inner.lock().unwrap();
                 if !g.running || g.start_generation != generation {
                     return;
                 }
             }
-            log::info!(
-                target: "wtlite_core::proxy",
-                "根证书到期：重新生成并安装后重启代理"
-            );
+            // `CheckRootCertificate` in the timer callback: the expired root is
+            // regenerated and installed before the proxy restarts. Regenerating
+            // resets the cached trust verdict, so the restart's `is_installed`
+            // probes and installs the fresh certificate.
+            match this.cert.generate() {
+                Ok(_) => log::info!(
+                    target: "wtlite_core::proxy",
+                    "根证书到期：已重新生成，安装后重启代理"
+                ),
+                Err(e) => log::warn!(
+                    target: "wtlite_core::proxy",
+                    "根证书到期：重新生成失败，按原证书重启: {e}"
+                ),
+            }
             this.stop();
             if let Err(e) = this.start_blocking(mode, &settings, &groups) {
                 log::error!(
@@ -1186,6 +1210,7 @@ impl ProxyManager {
         });
     }
 
+    /// Stop the proxy and clean up any side effects.
     pub fn stop(&self) {
         let (mode, _) = {
             let g = self.inner.lock().unwrap();
@@ -1223,6 +1248,7 @@ impl ProxyManager {
 
     fn stop_inner(&self) {
         let mut g = self.inner.lock().unwrap();
+        g.cert_timer_stop.take();
         if let Some(f) = g.windivert_stop.take() {
             f.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1252,6 +1278,15 @@ impl Default for ProxyManager {
     }
 }
 
+/// `CheckRootCertificate`'s timer condition: the original arms the timer only
+/// while the root is still valid and its remaining lifetime fits
+/// `DateTime.Now.AddMilliseconds(int.MaxValue)`; a longer wait is never
+/// scheduled (the next start re-checks instead).
+fn renewal_wait(not_after: SystemTime) -> Option<std::time::Duration> {
+    let wait = not_after.duration_since(SystemTime::now()).ok()?;
+    (wait.as_millis() <= i32::MAX as u128).then_some(wait)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1263,6 +1298,19 @@ mod tests {
 
     fn loopback() -> IpAddr {
         IpAddr::from([127, 0, 0, 1])
+    }
+
+    /// `CheckRootCertificate` arms the renewal timer only while the remaining
+    /// lifetime fits `int.MaxValue` milliseconds; an expired root never does.
+    #[test]
+    fn renewal_wait_only_covers_the_int_millisecond_window() {
+        let now = std::time::SystemTime::now();
+        assert!(super::renewal_wait(now + std::time::Duration::from_secs(3600)).is_some());
+        assert!(super::renewal_wait(
+            now + std::time::Duration::from_millis(i32::MAX as u64 + 1000)
+        )
+        .is_none());
+        assert!(super::renewal_wait(now - std::time::Duration::from_secs(1)).is_none());
     }
 
     /// `FlowAnalyzer`'s arithmetic: the rate is the five-second window's byte sum

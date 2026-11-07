@@ -295,7 +295,14 @@ impl CertificateManager {
     }
 
     /// Remove our root certificate from the LocalMachine Root store (needs admin).
+    /// `DeleteRootCertificate`: only when the store really no longer holds the
+    /// certificate are the in-memory root and both files dropped, so the next setup
+    /// generates a fresh key; a certificate still present is a failure.
     pub fn remove(&self) -> Result<String, String> {
+        let Some(rc) = self.load() else {
+            self.trusted.store(2, Ordering::Relaxed);
+            return Ok("removed".to_string());
+        };
         let ps = format!(
             r"Get-ChildItem Cert:LocalMachineRoot | Where-Object {{ $_.Subject -like 'CN=*{name}*' }} | ForEach-Object {{ Remove-Item $_.PSPath -Force }}",
             name = ROOT_CERT_NAME
@@ -304,15 +311,23 @@ impl CertificateManager {
             .args(["-NoProfile", "-Command", &ps])
             .output()
             .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            self.trusted.store(2, Ordering::Relaxed);
-            Ok("removed".to_string())
-        } else {
-            Err(format!(
+        if !out.status.success() {
+            return Err(format!(
                 "remove failed: {}",
                 String::from_utf8_lossy(&out.stderr)
-            ))
+            ));
         }
+        if SystemTime::now() < rc.not_after && store_has_cert(&rc.der) {
+            self.trusted.store(1, Ordering::Relaxed);
+            return Err("certificate is still installed".to_string());
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            *g = None;
+        }
+        let _ = std::fs::remove_file(cer_path());
+        let _ = std::fs::remove_file(key_path());
+        self.trusted.store(2, Ordering::Relaxed);
+        Ok("removed".to_string())
     }
 
     /// Whether the system trusts **our** root certificate, i.e. whether the leaf
