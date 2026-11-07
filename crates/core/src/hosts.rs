@@ -9,12 +9,13 @@
 //! and replaced.
 //!
 //! Entries that already existed for a managed domain are moved into a backup
-//! block (like the original) and restored when acceleration stops, so starting
-//! and stopping the proxy does not destroy the user's own hosts mappings.
+//! block in the original's `#{line_number} {line_value}` form and restored when
+//! acceleration stops, so starting and stopping the proxy does not destroy the
+//! user's own hosts mappings - and a file managed alternately by the original
+//! and this program still restores correctly in either direction.
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 const MARK_START: &str = "# Steam++ Start";
@@ -111,44 +112,94 @@ fn is_mark(line: &str, mark: &str) -> bool {
     normalized.eq_ignore_ascii_case(mark)
 }
 
-fn is_blank_or_comment(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.is_empty() || trimmed.starts_with('#')
+/// How the original's `HandleLineV2` classifies one hosts line.
+enum HostsLine<'a> {
+    /// Written back untouched: blanks, comments, malformed entries and lines
+    /// with more than one host name (the original only ever looks at the
+    /// second token and rejects a third, non-comment one).
+    Keep,
+    /// Dropped without restoring: the original's V1 marker form
+    /// `"{ip} {domain} #Steam++"` is a leftover of an older release.
+    Drop,
+    /// An effective mapping; the original matches its managers against this
+    /// token with the dictionary's ordinal (case-sensitive) comparison.
+    Mapping { domain: &'a str },
 }
 
-/// The domains of a hosts line, lowercased. A line with an invalid address or
-/// no host names yields `None` (comments, blanks and malformed lines are kept
-/// verbatim by the caller).
-fn line_domains(line: &str) -> Option<Vec<String>> {
-    if is_blank_or_comment(line) {
+fn classify_hosts_line(line: &str) -> HostsLine<'_> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 2 || tokens[0].starts_with('#') {
+        return HostsLine::Keep;
+    }
+    if tokens.len() > 2 && !tokens[2].starts_with('#') {
+        return HostsLine::Keep;
+    }
+    if tokens.len() == 3 && tokens[2] == "#Steam++" {
+        return HostsLine::Drop;
+    }
+    HostsLine::Mapping { domain: tokens[1] }
+}
+
+/// A backup-block entry in the original's format: `#{line_number} {line_value}`;
+/// the value is every token after the number joined by single spaces.
+fn parse_backup_line(line: &str) -> Option<(usize, String)> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 3 {
         return None;
     }
-    let mut parts = line.trim().split_whitespace();
-    let ip = parts.next()?;
-    if ip.parse::<IpAddr>().is_err() {
-        return None;
+    let number = tokens[0].strip_prefix('#')?.parse::<usize>().ok()?;
+    Some((number, tokens[1..].join(" ")))
+}
+
+/// The original removes one blank line directly in front of a start marker.
+fn drop_trailing_blank(lines: &mut Vec<String>) {
+    if lines
+        .last()
+        .map(|line| line.trim().is_empty())
+        .unwrap_or(false)
+    {
+        lines.pop();
     }
-    let mut domains = Vec::new();
-    for token in parts {
-        if token.starts_with('#') {
-            break;
-        }
-        domains.push(token.to_lowercase());
-    }
-    if domains.is_empty() {
-        None
+}
+
+/// `backup_insert_mark_datas[domain] = ...`: a later duplicate replaces the
+/// earlier one.
+fn fresh_record(
+    fresh: &mut Vec<(String, usize, String)>,
+    domain: &str,
+    line_number: usize,
+    text: &str,
+) {
+    if let Some(slot) = fresh
+        .iter_mut()
+        .find(|(seen, _, _)| seen.as_str() == domain)
+    {
+        slot.1 = line_number;
+        slot.2 = text.to_string();
     } else {
-        Some(domains)
+        fresh.push((domain.to_string(), line_number, text.to_string()));
     }
 }
 
-fn push_unique(lines: &mut Vec<String>, seen: &mut HashSet<String>, line: String) {
-    if line.trim().is_empty() {
-        return;
+/// `backup_datas.TryAdd(domain, ...)`: the first occurrence of a domain wins
+/// and later duplicates are dropped.
+fn carried_record(carried: &mut Vec<(Option<usize>, String)>, number: Option<usize>, text: String) {
+    let domain = match classify_hosts_line(&text) {
+        HostsLine::Mapping { domain } => Some(domain.to_string()),
+        _ => None,
+    };
+    if let Some(domain) = domain {
+        let duplicate = carried.iter().any(|(_, seen)| {
+            matches!(
+                classify_hosts_line(seen),
+                HostsLine::Mapping { domain: other } if other == domain.as_str()
+            )
+        });
+        if duplicate {
+            return;
+        }
     }
-    if seen.insert(line.clone()) {
-        lines.push(line);
-    }
+    carried.push((number, text));
 }
 
 fn join_hosts(lines: &[String]) -> String {
@@ -174,7 +225,14 @@ fn write_hosts_at(path: &Path, text: &str) -> Result<(), String> {
         permissions.set_readonly(false);
         std::fs::set_permissions(path, permissions).map_err(|e| e.to_string())?;
     }
-    let result = std::fs::write(path, text.as_bytes()).map_err(|e| {
+    // `HostsFileServiceImpl` writes with `Encoding.UTF8` on Windows (its
+    // default branch), and .NET's `Encoding.UTF8` emits the BOM, so the file
+    // keeps the marker this program's predecessor and the original both write.
+    const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let mut bytes = Vec::with_capacity(BOM.len() + text.len());
+    bytes.extend_from_slice(BOM);
+    bytes.extend_from_slice(text.as_bytes());
+    let result = std::fs::write(path, &bytes).map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!("拒绝访问：修改 hosts 需要管理员权限（请以管理员身份运行本程序）: {e}")
         } else {
@@ -212,45 +270,52 @@ enum Phase {
 }
 
 /// Replace our block with `entries`, preserving unrelated lines and moving
-/// conflicting user entries into the backup block.
+/// conflicting user entries into the backup block in the original's
+/// `#{line_number} {line_value}` form.
 fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), String> {
     let content = read_hosts_at(path).unwrap_or_default();
+    // The original's dictionary is ordinal: matching is case-sensitive.
     let managed: HashSet<String> = entries
         .iter()
-        .map(|(domain, _)| domain.trim().to_lowercase())
+        .map(|(domain, _)| domain.trim().to_string())
         .filter(|domain| !domain.is_empty())
         .collect();
     let mut main_lines: Vec<String> = Vec::new();
-    let mut backup_lines: Vec<String> = Vec::new();
-    let mut backup_seen: HashSet<String> = HashSet::new();
+    // `backup_insert_mark_datas`: conflicts found outside the block this run.
+    let mut fresh: Vec<(String, usize, String)> = Vec::new();
+    // `backup_datas`: entries read from an existing backup block.
+    let mut carried: Vec<(Option<usize>, String)> = Vec::new();
     let mut phase = Phase::Main;
 
-    for raw in content.lines() {
-        let line = raw.trim_end_matches('\r').to_string();
+    for (index, raw) in content.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
         match phase {
             Phase::Main => {
-                if mark_kind(&line) == Some(MarkKind::MainStart) {
+                if mark_kind(line) == Some(MarkKind::MainStart) {
+                    drop_trailing_blank(&mut main_lines);
                     phase = Phase::Block;
-                } else if mark_kind(&line) == Some(MarkKind::BackupStart) {
+                } else if mark_kind(line) == Some(MarkKind::BackupStart) {
+                    drop_trailing_blank(&mut main_lines);
                     phase = Phase::Backup;
                 } else if matches!(
-                    mark_kind(&line),
+                    mark_kind(line),
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     // Stray end marker: do not copy it.
-                } else if let Some(domains) = line_domains(&line) {
-                    if domains.iter().any(|domain| managed.contains(domain)) {
-                        push_unique(&mut backup_lines, &mut backup_seen, line);
-                    } else {
-                        main_lines.push(line);
-                    }
                 } else {
-                    main_lines.push(line);
+                    match classify_hosts_line(line) {
+                        HostsLine::Keep => main_lines.push(line.to_string()),
+                        HostsLine::Drop => {}
+                        HostsLine::Mapping { domain } if managed.contains(domain) => {
+                            fresh_record(&mut fresh, domain, index + 1, line);
+                        }
+                        HostsLine::Mapping { .. } => main_lines.push(line.to_string()),
+                    }
                 }
             }
             Phase::Block => {
                 if matches!(
-                    mark_kind(&line),
+                    mark_kind(line),
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     phase = Phase::Main;
@@ -259,36 +324,45 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
             }
             Phase::Backup => {
                 if matches!(
-                    mark_kind(&line),
+                    mark_kind(line),
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     phase = Phase::Main;
-                } else if let Some(domains) = line_domains(&line) {
-                    if domains.iter().any(|domain| managed.contains(domain)) {
-                        push_unique(&mut backup_lines, &mut backup_seen, line);
-                    } else {
-                        // No longer managed: restore the user's original entry.
-                        main_lines.push(line);
-                    }
-                } else {
-                    // Backup comments/blank structure are kept.
-                    push_unique(&mut backup_lines, &mut backup_seen, line);
+                } else if let Some((number, text)) = parse_backup_line(line) {
+                    carried_record(&mut carried, Some(number), text);
+                } else if let HostsLine::Mapping { .. } = classify_hosts_line(line) {
+                    carried_record(&mut carried, None, line.to_string());
                 }
+                // Comments and malformed lines inside the backup block are
+                // dropped: the original writes neither.
             }
         }
     }
 
-    while main_lines
-        .last()
-        .map(|line| line.trim().is_empty())
-        .unwrap_or(false)
-    {
-        main_lines.pop();
+    let mut restore: Vec<(Option<usize>, String)> = Vec::new();
+    let mut backup_lines: Vec<String> = fresh
+        .iter()
+        .map(|(_, number, text)| format!("#{number} {text}"))
+        .collect();
+    for (number, text) in carried {
+        match classify_hosts_line(&text) {
+            HostsLine::Mapping { domain } if managed.contains(domain) => {
+                // A carried-over entry loses its recorded number, exactly like
+                // the original's `insert_or_remove_backup_datas`.
+                backup_lines.push(text);
+            }
+            _ => restore.push((number, text)),
+        }
     }
+    for (number, text) in restore {
+        let index = number
+            .map(|line| line.saturating_sub(1).min(main_lines.len()))
+            .unwrap_or(main_lines.len());
+        main_lines.insert(index, text);
+    }
+
     let mut out = main_lines;
-    if !out.is_empty() {
-        out.push(String::new());
-    }
+    out.push(String::new());
     out.push(MARK_START.to_string());
     for (domain, ip) in entries {
         let domain = domain.trim();
@@ -304,7 +378,6 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
         out.extend(backup_lines);
         out.push(BACKUP_MARK_END.to_string());
     }
-    out.push(String::new());
     write_hosts_at(path, &join_hosts(&out))
 }
 
@@ -341,29 +414,30 @@ fn block_is_intact_at(path: &Path, entries: &[(String, String)]) -> bool {
 fn remove_hosts_at(path: &Path) -> Result<(), String> {
     let content = read_hosts_at(path).unwrap_or_default();
     let mut main_lines: Vec<String> = Vec::new();
-    let mut backup_lines: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut carried: Vec<(Option<usize>, String)> = Vec::new();
     let mut phase = Phase::Main;
     for raw in content.lines() {
-        let line = raw.trim_end_matches('\r').to_string();
+        let line = raw.trim_end_matches('\r');
         match phase {
             Phase::Main => {
-                if mark_kind(&line) == Some(MarkKind::MainStart) {
+                if mark_kind(line) == Some(MarkKind::MainStart) {
+                    drop_trailing_blank(&mut main_lines);
                     phase = Phase::Block;
-                } else if mark_kind(&line) == Some(MarkKind::BackupStart) {
+                } else if mark_kind(line) == Some(MarkKind::BackupStart) {
+                    drop_trailing_blank(&mut main_lines);
                     phase = Phase::Backup;
                 } else if matches!(
-                    mark_kind(&line),
+                    mark_kind(line),
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     // Stray end marker.
-                } else {
-                    main_lines.push(line);
+                } else if !matches!(classify_hosts_line(line), HostsLine::Drop) {
+                    main_lines.push(line.to_string());
                 }
             }
             Phase::Block => {
                 if matches!(
-                    mark_kind(&line),
+                    mark_kind(line),
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     phase = Phase::Main;
@@ -371,28 +445,23 @@ fn remove_hosts_at(path: &Path) -> Result<(), String> {
             }
             Phase::Backup => {
                 if matches!(
-                    mark_kind(&line),
+                    mark_kind(line),
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     phase = Phase::Main;
-                } else {
-                    push_unique(&mut backup_lines, &mut seen, line);
+                } else if let Some((number, text)) = parse_backup_line(line) {
+                    carried_record(&mut carried, Some(number), text);
+                } else if let HostsLine::Mapping { .. } = classify_hosts_line(line) {
+                    carried_record(&mut carried, None, line.to_string());
                 }
             }
         }
     }
-    while main_lines
-        .last()
-        .map(|line| line.trim().is_empty())
-        .unwrap_or(false)
-    {
-        main_lines.pop();
-    }
-    if !backup_lines.is_empty() {
-        if !main_lines.is_empty() {
-            main_lines.push(String::new());
-        }
-        main_lines.extend(backup_lines);
+    for (number, text) in carried {
+        let index = number
+            .map(|line| line.saturating_sub(1).min(main_lines.len()))
+            .unwrap_or(main_lines.len());
+        main_lines.insert(index, text);
     }
     write_hosts_at(path, &join_hosts(&main_lines))
 }
@@ -500,7 +569,8 @@ mod tests {
         assert!(updated.contains("127.0.0.1 example.com"), "{updated}");
         assert!(updated.contains("127.0.0.1 new.example"), "{updated}");
         assert!(updated.contains(BACKUP_MARK_START), "{updated}");
-        assert!(updated.contains("1.2.3.4 example.com"), "{updated}");
+        // The original's numbered form: line 2 of the input file.
+        assert!(updated.contains("#2 1.2.3.4 example.com"), "{updated}");
         assert!(updated.contains("127.0.0.1 localhost"), "{updated}");
         assert!(updated.contains("# keep me"), "{updated}");
 
@@ -511,6 +581,76 @@ mod tests {
         assert!(restored.contains("1.2.3.4 example.com"), "{restored}");
         assert!(restored.contains("127.0.0.1 localhost"), "{restored}");
         assert!(restored.contains("# keep me"), "{restored}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The original's `#2 1.2.3.4 example.com` backup form is understood and
+    /// restored without its line-number prefix.
+    #[test]
+    fn original_numbered_backup_entries_are_restored() {
+        let path = temp_hosts();
+        write_hosts_at(
+            &path,
+            "# header\r\n\r\n# Steam++ Start\r\n127.0.0.1 example.com\r\n# Steam++ End\r\n\r\n# Steam++ Backup Start\r\n#2 1.2.3.4 example.com\r\n# Steam++ Backup End\r\n",
+        )
+        .unwrap();
+        remove_hosts_at(&path).unwrap();
+        let restored = read_hosts_at(&path).unwrap();
+        assert!(restored.contains("1.2.3.4 example.com"), "{restored}");
+        assert!(!restored.contains("#2 1.2.3.4"), "{restored}");
+        assert!(!restored.contains("Steam++ Start"), "{restored}");
+        assert!(!restored.contains("Steam++ Backup"), "{restored}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `HandleLineV2` drops a V1-tagged line (`ip domain #Steam++`) instead of
+    /// writing it back.
+    #[test]
+    fn v1_tagged_lines_are_dropped_like_the_original() {
+        let path = temp_hosts();
+        write_hosts_at(
+            &path,
+            "127.0.0.1 localhost\r\n1.2.3.4 old.example #Steam++\r\n",
+        )
+        .unwrap();
+        update_hosts_at(
+            &path,
+            &[("other.example".to_string(), "127.0.0.1".to_string())],
+        )
+        .unwrap();
+        let updated = read_hosts_at(&path).unwrap();
+        assert!(!updated.contains("old.example"), "{updated}");
+        assert!(updated.contains("127.0.0.1 localhost"), "{updated}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A line with two host names has a third, non-comment token; the
+    /// original leaves it untouched even when its second token is managed.
+    #[test]
+    fn a_multi_host_line_is_left_untouched() {
+        let path = temp_hosts();
+        write_hosts_at(&path, "1.2.3.4 a.example b.example\r\n").unwrap();
+        update_hosts_at(&path, &[("a.example".to_string(), "127.0.0.1".to_string())]).unwrap();
+        let updated = read_hosts_at(&path).unwrap();
+        assert!(updated.contains("1.2.3.4 a.example b.example"), "{updated}");
+        assert!(!updated.contains("#1 1.2.3.4"), "{updated}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The original's dictionary is ordinal: a differently-cased host is not
+    /// the managed name and stays outside the block.
+    #[test]
+    fn host_matching_is_ordinal_like_the_originals_dictionary() {
+        let path = temp_hosts();
+        write_hosts_at(&path, "1.2.3.4 EXAMPLE.com\r\n").unwrap();
+        update_hosts_at(
+            &path,
+            &[("example.com".to_string(), "127.0.0.1".to_string())],
+        )
+        .unwrap();
+        let updated = read_hosts_at(&path).unwrap();
+        assert!(updated.contains("1.2.3.4 EXAMPLE.com"), "{updated}");
+        assert!(!updated.contains("#1 1.2.3.4"), "{updated}");
         let _ = std::fs::remove_file(&path);
     }
 
