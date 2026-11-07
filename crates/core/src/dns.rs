@@ -498,6 +498,11 @@ fn parse_servers(dns: &str) -> Vec<IpAddr> {
 /// (both families, no filter) and only after they fail queries the machine's
 /// DNS servers; here the first part returns the OS answers and the DnsClient
 /// leg is the lazy continuation run by the dial layer (`resolve_a_live`).
+///
+/// A thrown failure (socket/timeout errors exhausted on the last server, or a
+/// truncated TCP answer) ends the enumeration: the later family is not queried,
+/// while answers already yielded stay dialable - exactly like the original's
+/// async iterator propagating the exception.
 async fn plain_then_system(
     host: &str,
     configured: &[IpAddr],
@@ -507,17 +512,18 @@ async fn plain_then_system(
     if !configured.is_empty() {
         let mut ips = Vec::new();
         if v6 {
-            ips.extend(
-                plain_lookup(host, configured, QType::Aaaa, use_cache)
-                    .await
-                    .unwrap_or_default(),
-            );
+            match plain_lookup(host, configured, QType::Aaaa, use_cache).await {
+                PlainLookup::Served(found) => ips.extend(found),
+                PlainLookup::NoAnswer => {}
+                // A thrown failure ends the enumeration: the A query is never
+                // issued (the addresses already yielded stay dialable).
+                PlainLookup::Aborted => return ips,
+            }
         }
-        ips.extend(
-            plain_lookup(host, configured, QType::A, use_cache)
-                .await
-                .unwrap_or_default(),
-        );
+        match plain_lookup(host, configured, QType::A, use_cache).await {
+            PlainLookup::Served(found) => ips.extend(found),
+            PlainLookup::NoAnswer | PlainLookup::Aborted => {}
+        }
         return ips;
     }
     let ips = system_addresses(host).await;
@@ -550,17 +556,16 @@ async fn system_addresses(host: &str) -> Vec<IpAddr> {
 async fn plain_system_servers(host: &str, v6: bool, use_cache: bool) -> Vec<IpAddr> {
     let mut ips = Vec::new();
     if v6 {
-        ips.extend(
-            plain_lookup(host, &[], QType::Aaaa, use_cache)
-                .await
-                .unwrap_or_default(),
-        );
+        match plain_lookup(host, &[], QType::Aaaa, use_cache).await {
+            PlainLookup::Served(found) => ips.extend(found),
+            PlainLookup::NoAnswer => {}
+            PlainLookup::Aborted => return ips,
+        }
     }
-    ips.extend(
-        plain_lookup(host, &[], QType::A, use_cache)
-            .await
-            .unwrap_or_default(),
-    );
+    match plain_lookup(host, &[], QType::A, use_cache).await {
+        PlainLookup::Served(found) => ips.extend(found),
+        PlainLookup::NoAnswer | PlainLookup::Aborted => {}
+    }
     ips
 }
 
@@ -648,6 +653,15 @@ fn shuffled_servers(servers: &[IpAddr]) -> Vec<IpAddr> {
     out
 }
 
+/// Result of a plain-DNS server chain: an answer (possibly empty for a
+/// CNAME-only reply), no answer (the original returns an empty response), or a
+/// thrown failure that ends the remaining legs of the enumeration.
+enum PlainLookup {
+    Served(Vec<IpAddr>),
+    NoAnswer,
+    Aborted,
+}
+
 /// Plain-DNS lookup that always uses the exempted fixed source port. With
 /// configured servers only they are asked - the original's `dnsServers` branch
 /// never falls back to the machine's own servers - in the per-query random
@@ -658,12 +672,16 @@ async fn plain_lookup(
     configured: &[IpAddr],
     qtype: QType,
     use_cache: bool,
-) -> Option<Vec<IpAddr>> {
+) -> PlainLookup {
     let (servers, kind) = if configured.is_empty() {
         (shuffled_servers(&system_dns_servers()), "system")
     } else {
         (shuffled_servers(configured), "configured")
     };
+    // `ResolveQueryAsync` throws only when the *last* server's attempt ends in
+    // a socket/timeout error (or a TCP parse error); an empty or RCODE answer is
+    // returned, and the next family still runs.
+    let mut last_failed = false;
     for srv in &servers {
         match resolve_udp_outcome(host, *srv, qtype, use_cache).await {
             UdpOutcome::Served(ips) => {
@@ -671,11 +689,19 @@ async fn plain_lookup(
                     "[dns] plain lookup {host} ({}) via {kind} {srv} -> {ips:?}",
                     qtype.url_name()
                 );
-                return Some(ips);
+                return PlainLookup::Served(ips);
             }
             UdpOutcome::Miss => {
+                last_failed = false;
                 log::debug!(
                     "[dns] plain lookup {host} ({}) via {kind} {srv} -> no answer",
+                    qtype.url_name()
+                );
+            }
+            UdpOutcome::Failed => {
+                last_failed = true;
+                log::debug!(
+                    "[dns] plain lookup {host} ({}) via {kind} {srv} -> failed",
                     qtype.url_name()
                 );
             }
@@ -687,11 +713,28 @@ async fn plain_lookup(
                     "[dns] plain lookup {host} ({}) truncated via {kind} {srv}; retrying over TCP",
                     qtype.url_name()
                 );
-                return resolve_tcp_outcome(host, &servers, qtype, use_cache).await;
+                return match resolve_tcp_outcome(host, &servers, qtype, use_cache).await {
+                    TcpOutcome::Served(ips) => PlainLookup::Served(ips),
+                    TcpOutcome::Empty => PlainLookup::NoAnswer,
+                    TcpOutcome::Failed => PlainLookup::Aborted,
+                };
             }
         }
     }
-    None
+    if last_failed {
+        PlainLookup::Aborted
+    } else {
+        PlainLookup::NoAnswer
+    }
+}
+
+/// What the TCP fallback pass produced: an answer, an empty answer on the last
+/// server (returned without throwing), or a thrown failure on the last server
+/// (socket/timeout/parse), which ends the enumeration.
+enum TcpOutcome {
+    Served(Vec<IpAddr>),
+    Empty,
+    Failed,
 }
 
 /// The TCP fallback pass: every server again, in the same order, with the same
@@ -701,13 +744,14 @@ async fn resolve_tcp_outcome(
     servers: &[IpAddr],
     qtype: QType,
     use_cache: bool,
-) -> Option<Vec<IpAddr>> {
+) -> TcpOutcome {
+    let mut last = TcpOutcome::Empty;
     for srv in servers {
         // `ResolveQueryAsync` consults the cache again for every server of the
         // TCP pass (a concurrent request may have filled it meanwhile).
         if use_cache {
             if let Some(ips) = cache_get(&(host.to_string(), CacheSource::Plain, qtype)) {
-                return Some(ips);
+                return TcpOutcome::Served(ips);
             }
         }
         let srv = *srv;
@@ -726,6 +770,7 @@ async fn resolve_tcp_outcome(
         match result {
             Ok(answer) => {
                 if answer.ips.is_empty() && !answer.cname {
+                    last = TcpOutcome::Empty;
                     continue;
                 }
                 let ttl = cache_ttl(&CacheSource::Plain, answer.min_ttl);
@@ -736,23 +781,29 @@ async fn resolve_tcp_outcome(
                     qtype.url_name(),
                     answer.ips
                 );
-                return Some(answer.ips);
+                return TcpOutcome::Served(answer.ips);
             }
             Err(DnsQueryError::Failed(e)) => {
                 log::warn!("TCP DNS resolve failed for {} via {}: {}", host, srv, e);
+                last = TcpOutcome::Failed;
             }
             Err(DnsQueryError::Aborted) => {
                 // `Unexpected truncated result from TCP response`: the original
                 // throws and the query ends instead of asking another server.
                 log::warn!("TCP DNS response from {} was truncated", srv);
-                return None;
+                return TcpOutcome::Failed;
+            }
+            Err(DnsQueryError::Rcode(code)) => {
+                log::warn!("TCP DNS response from {} answered rcode {}", srv, code);
+                last = TcpOutcome::Empty;
             }
             Err(DnsQueryError::Truncated) => {
                 log::warn!("TCP DNS response from {} was truncated", srv);
+                last = TcpOutcome::Failed;
             }
         }
     }
-    None
+    last
 }
 
 /// Race the known DoH endpoints other than `skip` - the configured one, which
@@ -988,11 +1039,15 @@ pub async fn resolve_udp(host: &str, server: Option<IpAddr>) -> Vec<IpAddr> {
 
 /// What one plain server gave us, mirroring `ProcessResponseMessage`: a response
 /// that answers the question (for A/AAAA a CNAME in the answer section counts,
-/// even without addresses), no usable answer (ask the next server), or the TC
-/// flag (switch the whole query to TCP).
+/// even without addresses), no usable answer (ask the next server), a failed
+/// exchange (which throws on the last server), or the TC flag (switch the whole
+/// query to TCP).
 enum UdpOutcome {
     Served(Vec<IpAddr>),
     Miss,
+    /// A socket/timeout failure: the original throws once the last server has
+    /// exhausted its retries, aborting the rest of the enumeration.
+    Failed,
     Truncated,
 }
 
@@ -1010,7 +1065,7 @@ async fn resolve_udp_typed(
     };
     match resolve_udp_outcome(host, srv, qtype, use_cache).await {
         UdpOutcome::Served(ips) => ips,
-        UdpOutcome::Miss | UdpOutcome::Truncated => Vec::new(),
+        UdpOutcome::Miss | UdpOutcome::Failed | UdpOutcome::Truncated => Vec::new(),
     }
 }
 
@@ -1055,9 +1110,20 @@ async fn resolve_udp_outcome(
         // Only the TCP path can abort; the UDP exchange maps it like any other
         // failed server.
         Err(DnsQueryError::Aborted) => UdpOutcome::Miss,
+        // An RCODE error is returned as a response (no exception), so the next
+        // server is asked.
+        Err(DnsQueryError::Rcode(code)) => {
+            log::debug!(
+                "UDP DNS resolve for {} via {} answered rcode {}",
+                host,
+                server,
+                code
+            );
+            UdpOutcome::Miss
+        }
         Err(DnsQueryError::Failed(e)) => {
             log::warn!("UDP DNS resolve failed for {} via {}: {}", host, server, e);
-            UdpOutcome::Miss
+            UdpOutcome::Failed
         }
     }
 }
@@ -1158,12 +1224,14 @@ enum DnsAttemptError {
     Fatal(String),
 }
 
-/// A failed query: TC switches transports; `Aborted` stops the whole query;
-/// everything else just moves on.
+/// A failed query: TC switches transports; `Aborted` stops the whole query
+/// (and its remaining legs); `Rcode` is an error response the original returns
+/// instead of throwing; the rest just moves on.
 #[derive(Debug)]
 enum DnsQueryError {
     Truncated,
     Aborted,
+    Rcode(u16),
     Failed(String),
 }
 
@@ -1212,6 +1280,7 @@ fn with_retries(
     mut attempt: impl FnMut(Duration) -> Result<ParsedAnswer, DnsAttemptError>,
 ) -> Result<ParsedAnswer, DnsQueryError> {
     let mut last_err = String::new();
+    let mut last_error: Option<DnsQueryError> = None;
     for try_index in 0..=retries {
         match attempt(timeout) {
             Ok(answer) => return Ok(answer),
@@ -1222,10 +1291,18 @@ fn with_retries(
             }
             Err(DnsAttemptError::Fatal(e)) => return Err(DnsQueryError::Failed(e)),
             Err(DnsAttemptError::Response(code)) if !retry_same_server(code) => {
-                return Err(DnsQueryError::Failed(format!("dns rcode {code}")));
+                // `HandleDnsResponseException` returns the error response; only
+                // socket/timeout errors throw.
+                return Err(DnsQueryError::Rcode(code));
             }
-            Err(DnsAttemptError::Response(code)) => last_err = format!("dns rcode {code}"),
-            Err(DnsAttemptError::Transient(e)) => last_err = e,
+            Err(DnsAttemptError::Response(code)) => {
+                last_err = format!("dns rcode {code}");
+                last_error = Some(DnsQueryError::Rcode(code));
+            }
+            Err(DnsAttemptError::Transient(e)) => {
+                last_err = e.clone();
+                last_error = Some(DnsQueryError::Failed(e));
+            }
         }
         if try_index < retries {
             log::debug!(
@@ -1235,7 +1312,7 @@ fn with_retries(
             );
         }
     }
-    Err(DnsQueryError::Failed(last_err))
+    Err(last_error.unwrap_or_else(|| DnsQueryError::Failed(last_err)))
 }
 
 /// `HandleDnsResponseException`: with `ContinueOnDnsError` (the default) only
@@ -1791,6 +1868,21 @@ mod tests {
         );
         assert!(matches!(result, Err(DnsQueryError::Aborted)));
         assert_eq!(calls.get(), 1);
+    }
+
+    /// A non-retryable RCODE is an error *response*, not a thrown failure: the
+    /// original returns it (so the next family still runs), while socket and
+    /// timeout failures end the enumeration on the last server.
+    #[test]
+    fn an_rcode_error_is_returned_not_thrown() {
+        let result = with_retries(
+            "rcode.test",
+            "127.0.0.1".parse().unwrap(),
+            Duration::from_secs(1),
+            0,
+            |_| Err(DnsAttemptError::Response(3)),
+        );
+        assert!(matches!(result, Err(DnsQueryError::Rcode(3))));
     }
 
     /// `QueryId.NewId` never yields zero and does not hand out a countable
