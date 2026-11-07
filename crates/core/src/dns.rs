@@ -1003,6 +1003,13 @@ async fn doh_query_once(
             // `Proxy = HttpNoProxy.Instance`. ureq's default config would pick
             // proxies up from the environment, which the original never does.
             .proxy(None)
+            // A plain `HttpClient` sends neither User-Agent nor Accept on its
+            // own; ureq would add both. The request below still carries the
+            // DoH Accept value explicitly.
+            .user_agent("")
+            .accept("")
+            // `HttpClientHandler.MaxAutomaticRedirections` defaults to 50.
+            .max_redirects(50)
             .build();
         let agent: ureq::Agent = config.into();
         let mut resp = agent
@@ -1044,6 +1051,11 @@ async fn doh_probe_text(host: &str, doh_address: &str) -> Result<String, String>
             // `TestDNSOverHttpsAsync` builds its own `HttpClientHandler` with
             // `UseProxy = false` and `Proxy = HttpNoProxy.Instance` too.
             .proxy(None)
+            // Same plain `HttpClient` defaults: no User-Agent/Accept, 50
+            // automatic redirects.
+            .user_agent("")
+            .accept("")
+            .max_redirects(50)
             .build();
         let agent: ureq::Agent = config.into();
         let mut resp = agent.get(&url).call().map_err(|e| e.to_string())?;
