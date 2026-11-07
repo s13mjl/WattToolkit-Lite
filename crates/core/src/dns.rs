@@ -581,13 +581,22 @@ async fn resolve_a_for_family(
 fn doh_endpoint(doh_address: &str) -> &str {
     let trimmed = doh_address.trim();
     let absolute = trimmed.split_once("://").is_some_and(|(scheme, rest)| {
-        !scheme.is_empty() && !rest.is_empty() && !rest.starts_with('/')
+        valid_scheme(scheme) && !rest.is_empty() && !rest.starts_with('/')
     });
     if absolute {
         trimmed
     } else {
         dns_const::DNSPOD_DOH2
     }
+}
+
+/// RFC 3986 `scheme` (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`):
+/// `new Uri` rejects anything else as not absolute, so the setting falls back
+/// to the built-in default endpoint.
+fn valid_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 /// Whether the dialling legs still owe a second resolution pass for `host`.
@@ -2263,7 +2272,8 @@ mod tests {
     }
 
     /// `GetDohAddres`: blank or non-absolute values fall back to the built-in
-    /// default; any absolute URI is used as written (the scheme is not checked).
+    /// default; any absolute URI is used as written (the scheme itself is not
+    /// restricted, but it must be a syntactically valid RFC 3986 scheme).
     #[test]
     fn an_unset_or_non_absolute_doh_address_falls_back_to_the_default() {
         assert_eq!(doh_endpoint(""), dns_const::DNSPOD_DOH2);
@@ -2276,10 +2286,23 @@ mod tests {
             doh_endpoint("  https://doh.pub/resolve  "),
             "https://doh.pub/resolve"
         );
-        // `new Uri` accepts any absolute URI, not just http(s).
+        // `new Uri` accepts any absolute URI, not just http(s), but throws on a
+        // malformed scheme.
         assert_eq!(
             doh_endpoint("ftp://example/resolve"),
             "ftp://example/resolve"
+        );
+        assert_eq!(
+            doh_endpoint("h+t-t.p://doh.pub/resolve"),
+            "h+t-t.p://doh.pub/resolve"
+        );
+        assert_eq!(
+            doh_endpoint("1https://doh.pub/resolve"),
+            dns_const::DNSPOD_DOH2
+        );
+        assert_eq!(
+            doh_endpoint("ht_tps://doh.pub/resolve"),
+            dns_const::DNSPOD_DOH2
         );
     }
 
