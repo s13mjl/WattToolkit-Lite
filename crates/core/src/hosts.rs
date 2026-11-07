@@ -269,10 +269,57 @@ enum Phase {
     Backup,
 }
 
+/// A repeated `# Steam++ Start`/`End` marker makes the original throw; its
+/// caller then backs the file up, writes the default sample and retries once.
+///
+/// The original's scan never leaves the backup phase (a `Backup End` line is
+/// swallowed as backup content), so markers after a `Backup Start` cannot be
+/// seen as duplicates - this check stops there too.
+fn has_duplicate_markers(content: &str) -> bool {
+    let mut start = false;
+    let mut end = false;
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        match mark_kind(line) {
+            Some(MarkKind::BackupStart) => break,
+            Some(MarkKind::MainStart) => {
+                if start {
+                    return true;
+                }
+                start = true;
+            }
+            Some(MarkKind::MainEnd) => {
+                // An end without its start is skipped, not recorded.
+                if !start {
+                    continue;
+                }
+                if end {
+                    return true;
+                }
+                end = true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `HandleHosts`' recovery: copy the file to `{hosts}.spp.bak`, write the
+/// default content and let the caller retry the operation once.
+fn recover_duplicate_markers(path: &Path) -> Result<(), String> {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".spp.bak");
+    std::fs::copy(path, PathBuf::from(backup)).map_err(|e| format!("备份 hosts 失败: {e}"))?;
+    write_hosts_at(path, DEFAULT_HOSTS)
+}
+
 /// Replace our block with `entries`, preserving unrelated lines and moving
 /// conflicting user entries into the backup block in the original's
 /// `#{line_number} {line_value}` form.
 fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), String> {
+    if read_hosts_at(path).is_some_and(|content| has_duplicate_markers(&content)) {
+        recover_duplicate_markers(path)?;
+    }
     let content = read_hosts_at(path).unwrap_or_default();
     // The original's dictionary is ordinal: matching is case-sensitive.
     let managed: HashSet<String> = entries
@@ -412,6 +459,9 @@ fn block_is_intact_at(path: &Path, entries: &[(String, String)]) -> bool {
 }
 
 fn remove_hosts_at(path: &Path) -> Result<(), String> {
+    if read_hosts_at(path).is_some_and(|content| has_duplicate_markers(&content)) {
+        recover_duplicate_markers(path)?;
+    }
     let content = read_hosts_at(path).unwrap_or_default();
     let mut main_lines: Vec<String> = Vec::new();
     let mut carried: Vec<(Option<usize>, String)> = Vec::new();
@@ -601,6 +651,34 @@ mod tests {
         assert!(!restored.contains("Steam++ Start"), "{restored}");
         assert!(!restored.contains("Steam++ Backup"), "{restored}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A repeated start marker makes the original back the file up, reset it to
+    /// the default sample and retry once.
+    #[test]
+    fn duplicate_markers_are_backed_up_and_reset_like_the_original() {
+        let path = temp_hosts();
+        write_hosts_at(
+            &path,
+            "127.0.0.1 localhost\r\n# Steam++ Start\r\n127.0.0.1 a.test\r\n# Steam++ Start\r\n# Steam++ End\r\n",
+        )
+        .unwrap();
+        update_hosts_at(&path, &[("b.test".to_string(), "127.0.0.1".to_string())]).unwrap();
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".spp.bak");
+        let backup = PathBuf::from(backup);
+        let saved = read_hosts_at(&backup).unwrap();
+        assert!(saved.contains("# Steam++ Start"), "{saved}");
+        assert!(saved.contains("127.0.0.1 a.test"), "{saved}");
+        let updated = read_hosts_at(&path).unwrap();
+        assert!(
+            updated.contains("# Copyright (c) 1993-2009 Microsoft Corp."),
+            "{updated}"
+        );
+        assert!(updated.contains("127.0.0.1 b.test"), "{updated}");
+        assert_eq!(updated.matches("# Steam++ Start").count(), 1, "{updated}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&backup);
     }
 
     /// `HandleLineV2` drops a V1-tagged line (`ip domain #Steam++`) instead of
