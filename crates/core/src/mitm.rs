@@ -1235,25 +1235,50 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             ));
             let refusal =
                 format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
+            // `HttpResponseWritingExtensions.WriteAsync(string, Encoding)` sets
+            // neither Content-Type nor Content-Length, so Kestrel frames the body
+            // itself: chunked on HTTP/1.1, close-delimited on HTTP/1.0, and a HEAD
+            // response carries no body. Unknown headers (the PNA one) follow the
+            // known block in insertion order.
+            let bodyless = req.method.eq_ignore_ascii_case("HEAD");
+            let close_after = !bodyless && http10;
+            let connection = if close_after {
+                "Connection: close\r\n".to_string()
+            } else {
+                http1::connection_header(http10, client_close)
+                    .map(|value| format!("Connection: {value}\r\n"))
+                    .unwrap_or_default()
+            };
+            let framing_header = if bodyless || http10 {
+                ""
+            } else {
+                "Transfer-Encoding: chunked\r\n"
+            };
             let pna = if crate::fwd::allow_private_network(req) {
                 "Access-Control-Allow-Private-Network: true\r\n"
             } else {
                 ""
             };
-            let connection = http1::connection_header(http10, client_close)
-                .map(|value| format!("Connection: {value}\r\n"))
-                .unwrap_or_default();
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\n{connection}Content-Type: text/plain; charset=utf-8\r\n\
-                 Content-Length: {}\r\n\r\n",
-                http1::http_date_now(),
-                refusal.len()
+                "HTTP/1.1 500 Internal Server Error\r\n{connection}Date: {}\r\n{framing_header}{pna}\r\n",
+                http1::http_date_now()
             );
             let _ = write_half.write_all(head.as_bytes()).await;
-            let _ = write_half.write_all(refusal.as_bytes()).await;
+            if !bodyless {
+                if http10 {
+                    let _ = write_half.write_all(refusal.as_bytes()).await;
+                } else {
+                    let _ = write_half
+                        .write_all(format!("{:x}\r\n", refusal.len()).as_bytes())
+                        .await;
+                    let _ = write_half.write_all(refusal.as_bytes()).await;
+                    let _ = write_half.write_all(b"\r\n0\r\n\r\n").await;
+                }
+            }
             // The refusal did not read the request body; drain a streamed body
-            // so the connection can serve the next request.
-            if !client_close {
+            // so the connection can serve the next request (a close-delimited 500
+            // on HTTP/1.0 cannot keep it alive).
+            if !close_after && !client_close {
                 if let BodySource::Streamed(framing) = &body {
                     if http1::drain_request_body(write_half, Some(*framing))
                         .await
@@ -1263,9 +1288,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             }
-            // The refusal carries a length, so Kestrel keeps the connection
-            // unless the client asked to close it.
-            return !client_close;
+            return !close_after;
         }
     }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();

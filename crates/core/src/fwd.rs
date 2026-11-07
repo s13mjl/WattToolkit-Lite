@@ -1891,6 +1891,14 @@ mod tests {
             "unexpected answer: {answer}"
         );
         assert!(answer.contains("DNS 污染"), "unexpected answer: {answer}");
+        // Kestrel's `WriteAsync` sets no Content-Type/Length: the 1.1 body is
+        // chunked and the unknown PNA header would follow the known block.
+        assert!(
+            answer.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(!answer.contains("Content-Type:"), "{answer}");
+        assert!(!answer.contains("Content-Length:"), "{answer}");
     }
 
     #[tokio::test]
@@ -4484,32 +4492,64 @@ async fn handle_http_body(
             // Same message (and same UTF-8 body) the original writes.
             let body =
                 format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
+            // `HttpResponseWritingExtensions.WriteAsync(string, Encoding)` sets
+            // neither Content-Type nor Content-Length, so Kestrel frames the body
+            // itself: chunked on HTTP/1.1, close-delimited on HTTP/1.0, and a HEAD
+            // response carries no body. Unknown headers (the PNA one) are written
+            // after the known block, in insertion order.
+            let bodyless = req2.method.eq_ignore_ascii_case("HEAD");
+            let close_after = !bodyless && http10;
+            let connection = if close_after {
+                "Connection: close\r\n".to_string()
+            } else {
+                http1::connection_header(http10, client_close)
+                    .map(|value| format!("Connection: {value}\r\n"))
+                    .unwrap_or_default()
+            };
+            let framing_header = if bodyless || http10 {
+                ""
+            } else {
+                "Transfer-Encoding: chunked\r\n"
+            };
             let pna = if allow_private_network(&req2) {
                 "Access-Control-Allow-Private-Network: true\r\n"
             } else {
                 ""
             };
-            let connection = http1::connection_header(http10, client_close)
-                .map(|value| format!("Connection: {value}\r\n"))
-                .unwrap_or_default();
             let head = format!(
-                "HTTP/1.1 500 Internal Server Error\r\n{pna}Date: {}\r\n{connection}Content-Type: text/plain; charset=utf-8\r\n\
-                 Content-Length: {}\r\n\r\n",
-                http1::http_date_now(),
-                body.len()
+                "HTTP/1.1 500 Internal Server Error\r\n{connection}Date: {}\r\n{framing_header}{pna}\r\n",
+                http1::http_date_now()
             );
             tcp.write_all(head.as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
-            tcp.write_all(body.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
+            if !bodyless {
+                if http10 {
+                    tcp.write_all(body.as_bytes())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    tcp.write_all(format!("{:x}\r\n", body.len()).as_bytes())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    tcp.write_all(body.as_bytes())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    tcp.write_all(b"\r\n0\r\n\r\n")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             // The guarded answer did not read the request body; drain it so the
-            // connection can serve the next request.
-            if !client_close && http1::drain_request_body(tcp, framing).await.is_err() {
+            // connection can serve the next request (a close-delimited 500 on
+            // HTTP/1.0 cannot keep it alive).
+            if !close_after
+                && !client_close
+                && http1::drain_request_body(tcp, framing).await.is_err()
+            {
                 return Ok(false);
             }
-            return Ok(true);
+            return Ok(!close_after);
         }
     }
     // Same rule as the CONNECT tunnel: with the agent on, the candidate sequence
