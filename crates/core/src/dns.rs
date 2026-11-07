@@ -134,13 +134,24 @@ pub async fn fastest_dns(use_doh: bool) -> Option<String> {
 /// original puts on both the send and the receive - is an invalid result rather
 /// than an error, matching `GetValidDNSAsync`'s `catch` that returns `0`.
 async fn probe_candidate(candidate: &str, use_doh: bool) -> Option<String> {
+    // Every probe is a live query: `TestDNSAsync` sends a fresh UDP packet and
+    // `TestDNSOverHttpsAsync` builds a new `HttpClient`, so neither can be
+    // shortened by a cache. Both honor a 3-second limit (UDP send/receive
+    // timeouts of 3000 ms, the DoH client's `Timeout`), which the shared DoH
+    // query's own 5 s budget does not apply here.
+    let timeout = std::time::Duration::from_secs(3);
     let ips = if use_doh {
-        resolve_doh(DNSCHECK_DOMAIN, candidate).await
+        tokio::time::timeout(
+            timeout,
+            resolve_doh_typed(DNSCHECK_DOMAIN, candidate, QType::A, false),
+        )
+        .await
+        .ok()?
     } else {
         let server = candidate.parse::<IpAddr>().ok()?;
         tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            resolve_udp(DNSCHECK_DOMAIN, Some(server)),
+            timeout,
+            resolve_udp_typed(DNSCHECK_DOMAIN, Some(server), QType::A, false),
         )
         .await
         .ok()?
