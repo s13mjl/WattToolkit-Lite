@@ -768,9 +768,10 @@ const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 /// busy origin is re-dialled at least every 100 s.
 const POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 
-/// `firstLiftTime`: the factory's **first** handler per origin only lives
-/// 10 seconds. Connections dialled under it die with that window; every later
-/// handler lives `nextLifeTime` (100 s).
+/// `SocketsHttpHandler`'s first handler per origin only lives 10 seconds,
+/// measured from its creation on first use - before the connection is dialled.
+/// The pool therefore records the deadline from the executing request's start,
+/// not from the connection's establishment.
 const POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Process-wide pool of idle upstream connections.
@@ -838,13 +839,13 @@ impl UpstreamPool {
         Some(connections.remove(index))
     }
 
-    fn put(&self, connection: PooledUpstream) {
+    fn put(&self, connection: PooledUpstream, first_use_at: std::time::Instant) {
         let now = std::time::Instant::now();
         let mut state = self.inner.lock().unwrap();
         state
             .first_deadline
             .entry(connection.host.clone())
-            .or_insert(connection.created_at + POOL_FIRST_AGE);
+            .or_insert(first_use_at + POOL_FIRST_AGE);
         let PoolState {
             connections,
             first_deadline,
@@ -1961,15 +1962,18 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 started.elapsed(),
             ));
             if keep {
-                pool.put(PooledUpstream {
-                    host: host.to_string(),
-                    port,
-                    sni,
-                    no_sni,
-                    returned_at: std::time::Instant::now(),
-                    created_at,
-                    stream,
-                });
+                pool.put(
+                    PooledUpstream {
+                        host: host.to_string(),
+                        port,
+                        sni,
+                        no_sni,
+                        returned_at: std::time::Instant::now(),
+                        created_at,
+                        stream,
+                    },
+                    started,
+                );
             }
             keep
         }

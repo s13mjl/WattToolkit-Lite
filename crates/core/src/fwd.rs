@@ -62,8 +62,9 @@ const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 /// least every 100 s.
 const PLAIN_POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 
-/// `firstLiftTime`: the factory's first handler per origin only lives 10 s;
-/// connections dialled under it die with that window.
+/// `firstLiftTime`: the factory's first handler per origin only lives 10 s,
+/// measured from its creation on first use - before the connection is dialled -
+/// so the pool bases the deadline on the executing request's start time.
 const PLAIN_POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Idle/max-age rules shared by `take` and `put`: idle < 60 s, a
@@ -122,14 +123,21 @@ impl PlainUpstreamPool {
 
     /// Return a connection whose response was fully read and framed, and whose
     /// upstream did not ask for the connection to close.
-    fn put(&self, host: &str, port: u16, stream: TcpStream, created_at: std::time::Instant) {
+    fn put(
+        &self,
+        host: &str,
+        port: u16,
+        stream: TcpStream,
+        created_at: std::time::Instant,
+        first_use_at: std::time::Instant,
+    ) {
         let now = std::time::Instant::now();
         let mut state = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
         state
             .first_deadline
             .entry(key.clone())
-            .or_insert(created_at + PLAIN_POOL_FIRST_AGE);
+            .or_insert(first_use_at + PLAIN_POOL_FIRST_AGE);
         let PlainPoolState {
             entries,
             first_deadline,
@@ -1861,6 +1869,28 @@ mod tests {
         assert!(seen[1].starts_with("GET /b HTTP/1.1\r\n"), "{}", seen[1]);
     }
 
+    /// The first-generation window is measured from the request that created the
+    /// handler, not from the connection's establishment: a connection dialled
+    /// after that window belongs to the steady-state 100 s generation and stays
+    /// reusable (with the old base it would be retired with the 10 s window).
+    #[tokio::test]
+    async fn the_first_generation_deadline_starts_at_the_first_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = listener.accept().await.unwrap();
+        let pool = super::PlainUpstreamPool::default();
+        let now = std::time::Instant::now();
+        pool.put(
+            "first-generation.test",
+            addr.port(),
+            client,
+            now - std::time::Duration::from_secs(15),
+            now - std::time::Duration::from_secs(40),
+        );
+        assert!(pool.take("first-generation.test", addr.port()).is_some());
+    }
+
     /// A pooled connection can die between the liveness check and the write.
     /// An idempotent request must then redial and succeed once, like
     /// `SocketsHttpHandler`; the client never sees the stale attempt.
@@ -1909,6 +1939,7 @@ mod tests {
             "127.0.0.1",
             real_addr.port(),
             stale_conn,
+            std::time::Instant::now(),
             std::time::Instant::now(),
         );
 
@@ -4926,6 +4957,7 @@ async fn handle_http_body(
                                 *pool_port,
                                 upstream,
                                 upstream_created_at,
+                                started,
                             );
                         }
                     }
