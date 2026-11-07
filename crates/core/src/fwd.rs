@@ -70,8 +70,9 @@ const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const PLAIN_POOL_NEXT_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 
 /// The factory's first handler per origin only lives 10 s, measured from its
-/// creation on first use - before the connection is dialled - so the generation
-/// starts with the executing request's start time.
+/// creation when the first request is sent - before the connection is dialled -
+/// so the generation starts when a request first consults the pool, not when a
+/// connection is returned.
 const PLAIN_POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Idle/generation rules shared by `take` and `put`: idle < 60 s, and the
@@ -113,10 +114,22 @@ impl PlainUpstreamPool {
         let now = std::time::Instant::now();
         let mut state = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
-        // Past the generation's deadline the next request creates a fresh
-        // handler: the new generation starts now and the old connections are
-        // unreachable.
-        if let Some(gen) = state.generation.get_mut(&key) {
+        // The factory creates the origin's first handler when its first
+        // request is sent, whether or not that request ever returns a
+        // connection to the pool; the 10 s first generation therefore starts
+        // here, not on the first successful `put`.
+        if !state.generation.contains_key(&key) {
+            state.generation.insert(
+                key.clone(),
+                PlainGeneration {
+                    started: now,
+                    deadline: now + PLAIN_POOL_FIRST_AGE,
+                },
+            );
+        } else if let Some(gen) = state.generation.get_mut(&key) {
+            // Past the generation's deadline the next request creates a fresh
+            // handler: the new generation starts now and the old connections
+            // are unreachable.
             if now >= gen.deadline {
                 *gen = PlainGeneration {
                     started: now,
@@ -167,14 +180,12 @@ impl PlainUpstreamPool {
             .get(&key)
             .is_some_and(|gen| now >= gen.deadline)
         {
-            state.generation.insert(
-                key.clone(),
-                PlainGeneration {
-                    started: now,
-                    deadline: now + PLAIN_POOL_NEXT_AGE,
-                },
-            );
+            // The handler that sent this request expired while it was in
+            // flight; its connections are retired with it, so this one is not
+            // pooled for the successor. The next request advances the origin
+            // to the 100 s generation in `take`.
             state.entries.remove(&key);
+            return;
         }
         let PlainPoolState {
             entries,

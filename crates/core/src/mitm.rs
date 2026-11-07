@@ -771,9 +771,10 @@ const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 const POOL_NEXT_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 
 /// `SocketsHttpHandler`'s first handler per origin only lives 10 seconds,
-/// measured from its creation on first use - before the connection is dialled.
-/// The pool therefore records the generation start from the executing
-/// request's start, not from the connection's establishment.
+/// measured from its creation when the first request is sent - before the
+/// connection is dialled. The pool therefore starts the generation when a
+/// request first consults it, not when a connection is established or
+/// returned.
 const POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Process-wide pool of idle upstream connections.
@@ -837,10 +838,22 @@ impl UpstreamPool {
     ) -> Option<PooledUpstream> {
         let now = std::time::Instant::now();
         let mut state = self.inner.lock().unwrap();
-        // Past the generation's deadline the next request creates a fresh
-        // handler: the new generation starts now and the old connections are
-        // unreachable.
-        if let Some(gen) = state.generation.get_mut(host) {
+        // The factory creates the origin's first handler when its first
+        // request is sent, whether or not that request ever returns a
+        // connection to the pool; the 10 s first generation therefore starts
+        // here, not on the first successful `put`.
+        if !state.generation.contains_key(host) {
+            state.generation.insert(
+                host.to_string(),
+                Generation {
+                    started: now,
+                    deadline: now + POOL_FIRST_AGE,
+                },
+            );
+        } else if let Some(gen) = state.generation.get_mut(host) {
+            // Past the generation's deadline the next request creates a fresh
+            // handler: the new generation starts now and the old connections
+            // are unreachable.
             if now >= gen.deadline {
                 *gen = Generation {
                     started: now,
@@ -877,14 +890,12 @@ impl UpstreamPool {
             .get(&host)
             .is_some_and(|gen| now >= gen.deadline)
         {
-            state.generation.insert(
-                host.clone(),
-                Generation {
-                    started: now,
-                    deadline: now + POOL_NEXT_AGE,
-                },
-            );
+            // The handler that sent this request expired while it was in
+            // flight; its connections are retired with it, so this one is not
+            // pooled for the successor. The next request advances the origin
+            // to the 100 s generation in `take`.
             state.connections.retain(|p| p.host != host);
+            return;
         }
         let PoolState {
             connections,
