@@ -1864,7 +1864,14 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
     // known-header block with `Upgrade` in its slot, and unknown headers last
     // (probe-confirmed 101 order).
     let mut out = Vec::new();
-    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
+    out.extend_from_slice(
+        format!(
+            "HTTP/1.1 {} {}\r\n",
+            head.status,
+            http1::reason_phrase(&head.reason, head.status)
+        )
+        .as_bytes(),
+    );
     out.extend_from_slice(b"Connection: Upgrade\r\n");
     http1::append_header_values(&mut out, head, "content-type", "Content-Type");
     if !http1::append_header_values(&mut out, head, "date", "Date") {

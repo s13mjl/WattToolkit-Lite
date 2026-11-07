@@ -968,24 +968,34 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
     }
     let text = String::from_utf8_lossy(&buf).to_string();
     let mut lines = text.lines();
-    let status_line = lines.next()?;
-    let mut sl = status_line.splitn(3, ' ');
+    let _ = lines.next()?;
+    // The status line is parsed from the raw bytes: SocketsHttpHandler decodes
+    // the reason phrase as Latin-1 (0xE9 becomes U+00E9; UTF-8 bytes become two
+    // Latin-1 characters) and keeps it verbatim, spaces included
+    // (probe-confirmed: "200 OK  " carries both trailing spaces).
+    let status_line = {
+        let line = buf[..buf.len() - 4].split(|&b| b == b'\n').next()?;
+        line.strip_suffix(b"\r").unwrap_or(line)
+    };
     // .NET's response parser only accepts an HTTP/1.0 or HTTP/1.1 status line
     // with a three-digit status code; anything else is a response failure, not a
     // response to relay.
-    let version = sl.next()?;
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+    let space = status_line.iter().position(|&b| b == b' ')?;
+    let (version, rest) = (&status_line[..space], &status_line[space + 1..]);
+    if version != b"HTTP/1.1" && version != b"HTTP/1.0" {
         return None;
     }
-    let status_text = sl.next()?;
-    if status_text.len() != 3 || !status_text.bytes().all(|b| b.is_ascii_digit()) {
+    let (code, reason) = match rest.iter().position(|&b| b == b' ') {
+        Some(index) => (&rest[..index], latin1(&rest[index + 1..])),
+        None => (rest, String::new()),
+    };
+    if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let status: u16 = status_text.parse().ok()?;
+    let status: u16 = std::str::from_utf8(code).ok()?.parse().ok()?;
     if status < 100 {
         return None;
     }
-    let reason = sl.next().unwrap_or("").to_string();
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -1013,6 +1023,98 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
         reason,
         headers,
     })
+}
+
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| b as char).collect()
+}
+
+/// The standard reason phrases, exactly `ReasonPhrases.GetReasonPhrase` from
+/// `Microsoft.AspNetCore.WebUtilities` (reflection dump of the 8.0.28 shared
+/// framework).
+pub fn standard_reason(status: u16) -> Option<&'static str> {
+    Some(match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        306 => "Switch Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        419 => "Authentication Timeout",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        499 => "Client Closed Request",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => return None,
+    })
+}
+
+/// Kestrel renders the status line from `HttpResponse.ReasonPhrase`: null or
+/// empty falls back to the standard phrase (empty for an unknown code, leaving
+/// the trailing space), and the text is ASCII-encoded with `?` for every
+/// non-ASCII character ("café" goes out as "caf?", probe-confirmed).
+pub fn reason_phrase(reason: &str, status: u16) -> String {
+    let reason = if reason.is_empty() {
+        standard_reason(status).unwrap_or("")
+    } else {
+        reason
+    };
+    reason
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '?' })
+        .collect()
 }
 
 /// Stream the response (head already read) back to the client.
@@ -1585,7 +1687,14 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // response headers follow in Kestrel's generated bit order, and unknown
     // headers keep their insertion order.
     let mut out = Vec::new();
-    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).as_bytes());
+    out.extend_from_slice(
+        format!(
+            "HTTP/1.1 {} {}\r\n",
+            head.status,
+            reason_phrase(&head.reason, head.status)
+        )
+        .as_bytes(),
+    );
     let first_content_length = head
         .headers
         .iter()
@@ -3352,6 +3461,60 @@ mod tests {
             .unwrap();
         assert_eq!(head.status, 204);
         assert_eq!(head.reason, "");
+    }
+
+    /// SocketsHttpHandler decodes the origin reason phrase as Latin-1 and does
+    /// not trim it (probe-confirmed with `caf\xE9` and trailing spaces).
+    #[tokio::test]
+    async fn the_origin_reason_is_decoded_as_latin1_without_trimming() {
+        let mut reader = &b"HTTP/1.1 200 caf\xe9  \r\nContent-Length: 0\r\n\r\n"[..];
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(head.reason, "café  ");
+    }
+
+    /// Kestrel substitutes `?` for every non-ASCII reason character and falls
+    /// back to the standard phrase for an empty one (probe-confirmed: empty 200
+    /// sends "OK", "café" sends "caf?", unknown 599 keeps the trailing space).
+    #[test]
+    fn reason_phrases_render_like_kestrel() {
+        assert_eq!(reason_phrase("", 200), "OK");
+        assert_eq!(reason_phrase("", 418), "I'm a teapot");
+        assert_eq!(reason_phrase("", 599), "");
+        assert_eq!(reason_phrase("Very Custom", 200), "Very Custom");
+        assert_eq!(reason_phrase("café", 200), "caf?");
+        assert_eq!(reason_phrase("中", 200), "?");
+    }
+
+    #[tokio::test]
+    async fn an_empty_reason_reaches_the_client_as_the_standard_phrase() {
+        let wire: &[u8] = b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n";
+        let mut reader = wire;
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let mut writer: Vec<u8> = Vec::new();
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_non_ascii_reason_reaches_the_client_with_question_marks() {
+        let mut reader: &[u8] = b"";
+        let mut writer: Vec<u8> = Vec::new();
+        let head = ResponseHead {
+            status: 200,
+            reason: "café".to_string(),
+            headers: Vec::new(),
+        };
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(writer.starts_with(b"HTTP/1.1 200 caf?\r\n"), "{writer:?}");
     }
 
     /// A malformed upstream response head is a response failure, not something
