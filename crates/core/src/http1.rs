@@ -416,7 +416,9 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     });
     let has_body = matches!(framing, BodyFraming::Length(n) if n > 0)
         || matches!(framing, BodyFraming::Chunked);
-    if expects_continue && has_body {
+    // HTTP/1.0 does not define `Expect`: Kestrel ignores it there and never
+    // sends the interim 100 (probe-confirmed, with and without keep-alive).
+    if expects_continue && has_body && !http10 {
         stream
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .await
@@ -3811,6 +3813,15 @@ mod tests {
             (
                 "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
                 true,
+            ),
+            // HTTP/1.0 does not define Expect: no interim response at all.
+            (
+                "POST / HTTP/1.0\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+                false,
+            ),
+            (
+                "POST / HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+                false,
             ),
         ] {
             let (mut client, mut server) = tokio::io::duplex(64 * 1024);
