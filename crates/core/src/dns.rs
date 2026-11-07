@@ -427,8 +427,10 @@ pub async fn is_support_ipv6() -> bool {
     ok
 }
 
-/// Plain-DNS lookup that always uses the exempted fixed source port: the
-/// configured resolver first, then the machine's own DNS servers.
+/// Plain-DNS lookup that always uses the exempted fixed source port. With a
+/// configured server only that server is asked - the original's `dnsServers`
+/// branch never falls back to the machine's own servers; without one the
+/// machine's DNS servers answer (the `dnsServers == null` branch).
 async fn plain_lookup(host: &str, configured: Option<IpAddr>, qtype: QType) -> Option<Vec<IpAddr>> {
     if let Some(srv) = configured {
         let ips = resolve_udp_typed(host, Some(srv), qtype).await;
@@ -436,14 +438,9 @@ async fn plain_lookup(host: &str, configured: Option<IpAddr>, qtype: QType) -> O
             "[dns] plain lookup {host} ({}) via configured {srv} -> {ips:?}",
             qtype.url_name()
         );
-        if !ips.is_empty() {
-            return Some(ips);
-        }
+        return (!ips.is_empty()).then_some(ips);
     }
     for srv in system_dns_servers() {
-        if Some(srv) == configured {
-            continue;
-        }
         let ips = resolve_udp_typed(host, Some(srv), qtype).await;
         log::debug!(
             "[dns] plain lookup {host} ({}) via system {srv} -> {ips:?}",

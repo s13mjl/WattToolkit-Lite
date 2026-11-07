@@ -262,23 +262,6 @@ async fn run_http_redirect_on(
     }
 }
 
-/// The hostnames the proxy dials rather than intercepts: a `ForwardDestination`
-/// alias and a `Redirect` destination. Both must resolve to their real addresses,
-/// or the DNS hook would answer them with the local address and the proxy would
-/// connect to itself. Children are walked too - a child's alias is used exactly
-/// like its parent's.
-fn collect_dial_targets(nodes: &[crate::manifest::Node], out: &mut Vec<String>) {
-    for node in nodes {
-        if let Some(alias) = &node.config().alias {
-            out.push(alias.clone());
-        }
-        if let Some((dest, _, _)) = &node.config().destination {
-            out.push(dest.clone());
-        }
-        collect_dial_targets(node.children(), out);
-    }
-}
-
 /// The patterns of every entry that asks to tolerate an upstream name mismatch
 /// (`ignore_ssl_cert_verification`, the original's `TlsIgnoreNameMismatch`), for
 /// the startup log.
@@ -643,26 +626,31 @@ impl ProxyManager {
                 }
             }
         }
-        // Connect aliases and Redirect destinations are dialled, not intercepted:
-        // answering them with the local address would make the proxy connect to
-        // itself - but that can only happen while the dial may fall back to the
-        // system resolver (no DNS server configured). With a configured/DoH
-        // resolver the dial never reads the hosts file, so a self-alias (an
-        // entry whose ForwardDestination is its own match host, e.g. three
-        // Github items) stays accelerated exactly like the original.
-        if settings.proxy_master_dns.trim().parse::<IpAddr>().is_err() {
-            let mut dial_targets: Vec<String> = Vec::new();
-            collect_dial_targets(&manifest, &mut dial_targets);
-            for target in &dial_targets {
-                let star = format!("*.{target}");
-                domains.retain(|p| p != target && p != &star);
-                let bare = target.strip_prefix("*.").unwrap_or(target.as_str());
-                hosts_entries.retain(|(h, _)| h.as_str() != target.as_str() && h.as_str() != bare);
-            }
+        // Connect aliases and Redirect destinations need no interception: the
+        // dial resolves them through the configured/DoH resolver, never the
+        // hosts file, so a self-alias (an entry whose ForwardDestination is its
+        // own match host, e.g. three Github items) stays accelerated exactly
+        // like the original. (The empty-DNS case is covered by the pod servers
+        // substituted above for the modes that write hosts.)
+        //
+        // `DomainResolver.ResolveAsync`'s server precedence: a configured server;
+        // otherwise DNS_Dnspods in Hosts/DnsIntercept mode; otherwise the system
+        // resolver. The setting is free text whose "System Default"/empty value
+        // parses to none, so the pods stand in for these two modes here; System
+        // and Pac keep none and `resolve_a` takes the system branch.
+        let mut runtime_settings = settings.clone();
+        if runtime_settings
+            .proxy_master_dns
+            .trim()
+            .parse::<IpAddr>()
+            .is_err()
+            && matches!(mode, ProxyMode::Hosts | ProxyMode::DnsIntercept)
+        {
+            runtime_settings.proxy_master_dns = "119.29.29.29".to_string();
         }
         *g.domains.write().unwrap() = domains.clone();
         *g.manifest.write().unwrap() = manifest.clone();
-        *g.config.write().unwrap() = settings.clone();
+        *g.config.write().unwrap() = runtime_settings;
         log::info!(
             target: "wtlite_core::proxy",
             "starting proxy: mode={mode:?} port={} domains={} manifest_entries={}",
