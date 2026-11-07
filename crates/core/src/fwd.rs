@@ -49,39 +49,46 @@ struct PlainPoolState {
         (String, u16),
         Vec<(TcpStream, std::time::Instant, std::time::Instant)>,
     >,
-    /// `LifeTimeKey`'s first handler deadline per origin: the first pool lives
-    /// `firstLiftTime` (10 s), every later one `nextLifeTime` (100 s).
-    first_deadline: std::collections::HashMap<(String, u16), std::time::Instant>,
+    /// Current handler generation per origin (see `PLAIN_POOL_FIRST_AGE`).
+    generation: std::collections::HashMap<(String, u16), PlainGeneration>,
+}
+
+/// One handler generation for an origin: the factory replaces the
+/// `LifetimeHttpHandler` when its timer fires (10 s for the first, 100 s for
+/// every later one), and the next request uses the new, empty pool.
+#[derive(Clone, Copy)]
+struct PlainGeneration {
+    started: std::time::Instant,
+    deadline: std::time::Instant,
 }
 
 /// `SocketsHttpHandler.PooledConnectionIdleTimeout` default (1 minute), the same
 /// idle rule the decrypting leg's pool follows.
 const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
-/// `ReverseProxyHttpClientFactory`'s steady-state handler lifetime (100 s): a
-/// connection older than this is not reused, so a busy origin is re-dialled at
-/// least every 100 s.
-const PLAIN_POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
+/// `LifetimeHttpHandler`'s steady-state lifetime: every handler after the first
+/// lives 100 s, so the next request after its expiry dials a fresh connection.
+const PLAIN_POOL_NEXT_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 
-/// `firstLiftTime`: the factory's first handler per origin only lives 10 s,
-/// measured from its creation on first use - before the connection is dialled -
-/// so the pool bases the deadline on the executing request's start time.
+/// The factory's first handler per origin only lives 10 s, measured from its
+/// creation on first use - before the connection is dialled - so the generation
+/// starts with the executing request's start time.
 const PLAIN_POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Idle/max-age rules shared by `take` and `put`: idle < 60 s, a
-/// first-generation connection dies with the origin's first-handler deadline,
-/// and every later connection has the 100 s cap.
+/// Idle/generation rules shared by `take` and `put`: idle < 60 s, and the
+/// connection must belong to the origin's current, unexpired handler
+/// generation.
 fn plain_reusable(
     returned: &std::time::Instant,
     created: &std::time::Instant,
-    deadline: Option<&std::time::Instant>,
+    generation: Option<&PlainGeneration>,
     now: std::time::Instant,
 ) -> bool {
     if returned.elapsed() >= PLAIN_POOL_IDLE {
         return false;
     }
-    match deadline {
-        Some(deadline) if created < deadline => now < *deadline,
-        _ => created.elapsed() < PLAIN_POOL_MAX_AGE,
+    match generation {
+        Some(gen) => now < gen.deadline && *created >= gen.started,
+        None => false,
     }
 }
 const PLAIN_POOL_PER_KEY: usize = 4;
@@ -92,23 +99,36 @@ impl Default for PlainUpstreamPool {
         Self {
             idle: Mutex::new(PlainPoolState {
                 entries: std::collections::HashMap::new(),
-                first_deadline: std::collections::HashMap::new(),
+                generation: std::collections::HashMap::new(),
             }),
         }
     }
 }
 
 impl PlainUpstreamPool {
-    /// Pop a live, idle connection for `host:port`, with the time it was
-    /// established so reuse can keep the pool's max-age.
+    /// Pop a live, idle connection for `host:port` from its current handler
+    /// generation, with the time it was established so reuse can keep the
+    /// pool's max-age.
     fn take(&self, host: &str, port: u16) -> Option<(TcpStream, std::time::Instant)> {
         let now = std::time::Instant::now();
         let mut state = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
-        let deadline = state.first_deadline.get(&key).copied();
+        // Past the generation's deadline the next request creates a fresh
+        // handler: the new generation starts now and the old connections are
+        // unreachable.
+        if let Some(gen) = state.generation.get_mut(&key) {
+            if now >= gen.deadline {
+                *gen = PlainGeneration {
+                    started: now,
+                    deadline: now + PLAIN_POOL_NEXT_AGE,
+                };
+                state.entries.remove(&key);
+            }
+        }
+        let generation = state.generation.get(&key).copied();
         let entries = state.entries.get_mut(&key)?;
         while let Some((stream, returned, created)) = entries.pop() {
-            if plain_reusable(&returned, &created, deadline.as_ref(), now)
+            if plain_reusable(&returned, &created, generation.as_ref(), now)
                 && connection_is_idle(&stream)
             {
                 if entries.is_empty() {
@@ -134,21 +154,47 @@ impl PlainUpstreamPool {
         let now = std::time::Instant::now();
         let mut state = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
-        state
-            .first_deadline
-            .entry(key.clone())
-            .or_insert(first_use_at + PLAIN_POOL_FIRST_AGE);
+        if !state.generation.contains_key(&key) {
+            state.generation.insert(
+                key.clone(),
+                PlainGeneration {
+                    started: first_use_at,
+                    deadline: first_use_at + PLAIN_POOL_FIRST_AGE,
+                },
+            );
+        } else if state
+            .generation
+            .get(&key)
+            .is_some_and(|gen| now >= gen.deadline)
+        {
+            state.generation.insert(
+                key.clone(),
+                PlainGeneration {
+                    started: now,
+                    deadline: now + PLAIN_POOL_NEXT_AGE,
+                },
+            );
+            state.entries.remove(&key);
+        }
         let PlainPoolState {
             entries,
-            first_deadline,
+            generation,
         } = &mut *state;
         entries.retain(|entry_key, list| {
-            let deadline = first_deadline.get(entry_key).copied();
+            let gen = generation.get(entry_key).copied();
             list.retain(|(_, returned, created)| {
-                plain_reusable(returned, created, deadline.as_ref(), now)
+                plain_reusable(returned, created, gen.as_ref(), now)
             });
             !list.is_empty()
         });
+        let Some(gen) = generation.get(&key).copied() else {
+            return;
+        };
+        // A connection created under an expired generation (a slow dial across
+        // the deadline) belongs to the retired handler.
+        if now >= gen.deadline || created_at < gen.started {
+            return;
+        }
         let total: usize = entries.values().map(Vec::len).sum();
         if total >= PLAIN_POOL_TOTAL {
             return;
@@ -1869,26 +1915,34 @@ mod tests {
         assert!(seen[1].starts_with("GET /b HTTP/1.1\r\n"), "{}", seen[1]);
     }
 
-    /// The first-generation window is measured from the request that created the
-    /// handler, not from the connection's establishment: a connection dialled
-    /// after that window belongs to the steady-state 100 s generation and stays
-    /// reusable (with the old base it would be retired with the 10 s window).
+    /// Handler generations: the first handler lives 10 s from its first use, and
+    /// a request after the deadline starts a new generation whose pool is empty -
+    /// the old connection is not reused even though it is young.
     #[tokio::test]
-    async fn the_first_generation_deadline_starts_at_the_first_request() {
+    async fn an_expired_handler_generation_retires_its_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).await.unwrap();
         let (_server, _) = listener.accept().await.unwrap();
         let pool = super::PlainUpstreamPool::default();
         let now = std::time::Instant::now();
+        // The first generation began 15 s ago; its 10 s window is over, so the
+        // connection (created 5 s ago) belongs to a retired handler.
         pool.put(
-            "first-generation.test",
+            "generation.test",
             addr.port(),
             client,
+            now - std::time::Duration::from_secs(5),
             now - std::time::Duration::from_secs(15),
-            now - std::time::Duration::from_secs(40),
         );
-        assert!(pool.take("first-generation.test", addr.port()).is_some());
+        assert!(pool.take("generation.test", addr.port()).is_none());
+
+        // A connection established under the current generation is reusable.
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = listener.accept().await.unwrap();
+        let fresh = std::time::Instant::now();
+        pool.put("generation.test", addr.port(), client, fresh, fresh);
+        assert!(pool.take("generation.test", addr.port()).is_some());
     }
 
     /// A pooled connection can die between the liveness check and the write.
