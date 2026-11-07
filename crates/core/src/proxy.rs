@@ -551,22 +551,7 @@ impl ProxyManager {
         if settings.proxy_before_dns_check {
             let use_doh = settings.use_doh;
             let outcome = crate::dns::fastest_dns(use_doh).await;
-            let msg = match outcome {
-                Some(winner) => {
-                    let (label, slot) = if use_doh {
-                        ("DoH", &mut settings.custom_doh_address)
-                    } else {
-                        ("DNS", &mut settings.proxy_master_dns)
-                    };
-                    *slot = winner.clone();
-                    format!(
-                        "启动前 {label} 竞速：{winner} 最先给出结果，本次运行使用它（不写回设置）"
-                    )
-                }
-                // The original returns `null` here and the configured value stays in
-                // use, including when the first probe to finish was the invalid one.
-                None => "启动前 DNS 竞速未取得有效结果，继续使用设置值".to_string(),
-            };
+            let msg = apply_dns_race(&mut settings, outcome, use_doh);
             log::info!(target: "wtlite_core::proxy", "{msg}");
             let _ = self.log_tx.send(msg);
         }
@@ -1287,6 +1272,39 @@ fn renewal_wait(not_after: SystemTime) -> Option<std::time::Duration> {
     (wait.as_millis() <= i32::MAX as u128).then_some(wait)
 }
 
+/// `ProxyBeforeDNSCheck`: the fastest probe is used for this run only. The
+/// original assigns the result over the configured value - including the
+/// `null` a failed race returns, which clears the setting so the DoH leg uses
+/// the built-in default endpoint and the plain leg falls back to the
+/// mode-specific resolver (DNS_Dnspods for Hosts/DnsIntercept, the OS resolver
+/// otherwise).
+fn apply_dns_race(settings: &mut ProxySettings, outcome: Option<String>, use_doh: bool) -> String {
+    let label = if use_doh { "DoH" } else { "DNS" };
+    match outcome {
+        Some(winner) => {
+            if use_doh {
+                settings.custom_doh_address = winner.clone();
+            } else {
+                settings.proxy_master_dns = winner.clone();
+            }
+            format!("启动前 {label} 竞速：{winner} 最先给出结果，本次运行使用它（不写回设置）")
+        }
+        None => {
+            if use_doh {
+                settings.custom_doh_address.clear();
+            } else {
+                settings.proxy_master_dns.clear();
+            }
+            let fallback = if use_doh {
+                "内置默认 DoH 端点"
+            } else {
+                "按模式选择的解析器"
+            };
+            format!("启动前 {label} 竞速未取得有效结果，本次运行改用{fallback}（不写回设置）")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1311,6 +1329,24 @@ mod tests {
         )
         .is_none());
         assert!(super::renewal_wait(now - std::time::Duration::from_secs(1)).is_none());
+    }
+
+    /// A failed start-time DNS race clears the setting exactly like assigning
+    /// the original's `null`: DoH falls back to the built-in endpoint, plain
+    /// DNS to the mode-specific resolver; a winner is used for this run only.
+    #[test]
+    fn a_failed_dns_race_clears_the_setting_like_the_original() {
+        let mut settings = crate::settings::ProxySettings::default();
+        settings.custom_doh_address = "https://doh.example/resolve".to_string();
+        settings.proxy_master_dns = "1.1.1.1".to_string();
+        assert!(super::apply_dns_race(&mut settings, None, true).contains("默认"));
+        assert!(settings.custom_doh_address.is_empty());
+        assert_eq!(settings.proxy_master_dns, "1.1.1.1");
+        assert!(super::apply_dns_race(&mut settings, None, false).contains("模式"));
+        assert!(settings.proxy_master_dns.is_empty());
+        super::apply_dns_race(&mut settings, Some("223.5.5.5".to_string()), false);
+        assert_eq!(settings.proxy_master_dns, "223.5.5.5");
+        assert!(settings.custom_doh_address.is_empty());
     }
 
     /// `FlowAnalyzer`'s arithmetic: the rate is the five-second window's byte sum

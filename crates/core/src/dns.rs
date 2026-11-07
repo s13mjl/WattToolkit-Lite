@@ -107,9 +107,10 @@ pub const DNSCHECK_DOMAIN: &str = "dnscheck-test.steampp.net";
 /// The original awaits `Task.WhenAny` and then tests `delayMs > 0` on **that one
 /// task**, so an invalid answer that happens to finish first - a server that
 /// answers nothing, or one whose probe threw - makes the whole check return
-/// nothing and the configured server stays in use. Reproduced here, quirk
-/// included: dropping the set cancels the rest, which is its
-/// `cts.CancelAsync()`.
+/// null; the caller assigns it over the configured value, so the DoH leg falls
+/// back to the built-in default endpoint and the plain leg to the mode-specific
+/// resolver. Reproduced here, quirk included: dropping the set cancels the
+/// rest, which is its `cts.CancelAsync()`.
 ///
 /// `use_doh` picks the list and the transport, exactly like the original's two
 /// branches: `DohAddress` over DNS-over-HTTPS, or `ProxyDNSs.Skip(1)` over
