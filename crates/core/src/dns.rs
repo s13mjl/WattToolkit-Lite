@@ -929,8 +929,9 @@ async fn doh_query_once(
 
 /// `NetworkTestService.TestDNSOverHttpsAsync`: the speed probe talks to the
 /// JSON API (`{server}?name=...&type=A`) with a 3s `HttpClient.Timeout`, not to
-/// the resolver's wire-format client.
-async fn doh_probe(host: &str, doh_address: &str) -> bool {
+/// the resolver's wire-format client. The stopwatch covers the request and the
+/// full body read (`GetAsync(ResponseContentRead)`), not the JSON parse.
+async fn doh_probe_text(host: &str, doh_address: &str) -> Result<String, String> {
     let url = format!("{}?name={}&type={}", doh_address, host, QType::A.url_name());
     let body: Result<String, String> = tokio::task::spawn_blocking(move || {
         let config = ureq::Agent::config_builder()
@@ -942,13 +943,23 @@ async fn doh_probe(host: &str, doh_address: &str) -> bool {
     })
     .await
     .unwrap_or_else(|e| Err(format!("doh task failed: {e}")));
-    let Ok(text) = body else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    body
+}
+
+/// Whether a JSON answer carries at least one address - the probe's own
+/// validity test (`GetValidDNSAsync` treats an empty address list as invalid).
+fn doh_json_answered(text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
         return false;
     };
     !parse_doh_json_ips(&value, QType::A).is_empty()
+}
+
+async fn doh_probe(host: &str, doh_address: &str) -> bool {
+    match doh_probe_text(host, doh_address).await {
+        Ok(text) => doh_json_answered(&text),
+        Err(_) => false,
+    }
 }
 
 /// Addresses of the requested family in a JSON API response
@@ -1556,15 +1567,15 @@ fn doh_query_url(doh_address: &str) -> String {
     format!("{scheme}://{authority}/dns-query")
 }
 
-/// `TestDNSOverHttpsAsync`: a JSON query with a 3s timeout; a failed probe is
-/// `None` (`GetValidDNSAsync` treats it as invalid).
+/// `TestDNSOverHttpsAsync`: a JSON query with a 3s timeout. The elapsed time is
+/// taken right after the body has been read (`GetAsync(ResponseContentRead)`,
+/// before the JSON parse), like the original's stopwatch; a failed or
+/// address-less probe is `None` (`GetValidDNSAsync` treats it as invalid).
 pub async fn doh_latency(host: &str, doh_address: &str) -> Option<u128> {
     let start = Instant::now();
-    if doh_probe(host, doh_address).await {
-        Some(start.elapsed().as_millis())
-    } else {
-        None
-    }
+    let text = doh_probe_text(host, doh_address).await.ok()?;
+    let elapsed = start.elapsed().as_millis();
+    doh_json_answered(&text).then_some(elapsed)
 }
 
 #[cfg(test)]
