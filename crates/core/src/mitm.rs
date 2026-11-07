@@ -1676,6 +1676,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // Whether the first attempt was answered entirely from the DNS cache, i.e.
     // whether the original's lazy live query is still owed.
     let mut cache_served = false;
+    // The first resolution aborted (the original's enumeration would throw):
+    // no later alias/host stage may run.
+    let mut resolution_aborted = false;
     let addrs: Vec<SocketAddr> = if agent_on && !socks4_address_needed {
         vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)]
     } else if socks4_address_needed && !preferred.is_empty() {
@@ -1690,15 +1693,18 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             &cfg.custom_doh_address,
         )
         .await;
-        ips = dns::resolve_a(
+        let resolved = dns::resolve_a_checked(
             connect_host,
             &cfg.proxy_master_dns,
             cfg.use_doh,
             &cfg.custom_doh_address,
         )
         .await;
+        resolution_aborted = resolved.aborted;
+        ips = resolved.ips;
         // Last resort: DNS-over-TCP (TCP:53 is not matched by the UDP interceptor).
-        if ips.is_empty() {
+        // A thrown resolution is left alone - the original never queries further.
+        if ips.is_empty() && !resolution_aborted {
             for srv in dns::tcp_dns_servers(&cfg.proxy_master_dns) {
                 ips = dns::resolve_tcp(connect_host, srv).await;
                 if !ips.is_empty() {
@@ -1759,7 +1765,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         } else {
             cache_served
         };
-        let stages = resolution_stages(connect_host, host, alias_live_owed, host_live_owed);
+        // A thrown resolution ends the original's enumeration: the later
+        // alias/host stages never run.
+        let stages = if resolution_aborted {
+            Vec::new()
+        } else {
+            resolution_stages(connect_host, host, alias_live_owed, host_live_owed)
+        };
         for (name, live) in stages {
             let ips = if live {
                 dns::resolve_a_live(

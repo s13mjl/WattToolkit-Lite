@@ -445,17 +445,23 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
             &cfg.custom_doh_address,
         )
         .await;
-        let ips = dns::resolve_a(
+        let resolved = dns::resolve_a_checked(
             host,
             &cfg.proxy_master_dns,
             cfg.use_doh,
             &cfg.custom_doh_address,
         )
         .await;
+        let ips = resolved.ips;
         rt.send_log(format!("[TUNNEL] {host}:{port} resolved to {ips:?}"));
         let addrs = http1::candidate_endpoints(&[], port, &ips);
         if let Some(stream) = http1::connect_upstream(&addrs).await {
             return Some(stream);
+        }
+        if resolved.aborted {
+            // The original's enumeration threw, so its lazy live query never
+            // runs.
+            return None;
         }
         if !cache_served {
             // The first resolution already queried the network; the original's
@@ -4699,14 +4705,17 @@ async fn handle_http_body(
     } else {
         false
     };
+    let mut resolution_aborted = false;
     let ips = if accelerated {
-        dns::resolve_a(
+        let resolved = dns::resolve_a_checked(
             connect_host,
             &cfg.proxy_master_dns,
             cfg.use_doh,
             &cfg.custom_doh_address,
         )
-        .await
+        .await;
+        resolution_aborted = resolved.aborted;
+        resolved.ips
     } else {
         Vec::new()
     };
@@ -4852,6 +4861,7 @@ async fn handle_http_body(
             connect_host,
             &host,
             initial_served,
+            resolution_aborted,
             port,
             &mut tried_ips,
             &system_ips,
@@ -5032,6 +5042,7 @@ async fn handle_http_body(
                             connect_host,
                             &host,
                             initial_served,
+                            resolution_aborted,
                             port,
                             &mut tried_ips,
                             &system_ips,
@@ -5181,6 +5192,7 @@ async fn dial_http_upstream(
     connect_host: &str,
     host: &str,
     initial_served: bool,
+    resolution_aborted: bool,
     port: u16,
     tried_ips: &mut Vec<IpAddr>,
     system_ips: &[IpAddr],
@@ -5199,7 +5211,7 @@ async fn dial_http_upstream(
         rt,
     )
     .await;
-    if upstream.is_some() || agent_on {
+    if upstream.is_some() || agent_on || resolution_aborted {
         return upstream;
     }
     if connect_host != host {

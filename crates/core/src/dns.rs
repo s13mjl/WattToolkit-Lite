@@ -314,6 +314,24 @@ fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration, store_empty: bool) {
 /// below is the deliberate exception - it asks the original's own test domain,
 /// because that is exactly how the original decides `isIPv6`.
 pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> Vec<IpAddr> {
+    resolve_a_checked(host, dns, use_doh, doh_address).await.ips
+}
+
+/// A resolution plus the original's abort signal: the enumeration would have
+/// thrown (a failed system lookup or a thrown plain query), so the dialling
+/// stages after this one must not run.
+pub struct Resolved {
+    pub ips: Vec<IpAddr>,
+    pub aborted: bool,
+}
+
+/// `resolve_a`, keeping the abort signal for the dialling stages.
+pub async fn resolve_a_checked(
+    host: &str,
+    dns: &str,
+    use_doh: bool,
+    doh_address: &str,
+) -> Resolved {
     resolve_a_with(host, dns, use_doh, doh_address, true).await
 }
 
@@ -336,7 +354,9 @@ pub async fn resolve_a_live(
     use_doh: bool,
     doh_address: &str,
 ) -> Vec<IpAddr> {
-    resolve_a_with(host, dns, use_doh, doh_address, false).await
+    resolve_a_with(host, dns, use_doh, doh_address, false)
+        .await
+        .ips
 }
 
 async fn resolve_a_with(
@@ -345,10 +365,11 @@ async fn resolve_a_with(
     use_doh: bool,
     doh_address: &str,
     use_cache: bool,
-) -> Vec<IpAddr> {
+) -> Resolved {
     let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
     if !use_doh && !use_cache && !has_configured_servers(dns) {
-        return plain_system_servers(host, v6, true).await;
+        let (ips, aborted) = plain_system_servers(host, v6, true).await;
+        return Resolved { ips, aborted };
     }
     resolve_a_for_family(host, dns, use_doh, doh_address, use_cache, v6).await
 }
@@ -360,7 +381,7 @@ async fn resolve_a_for_family(
     doh_address: &str,
     use_cache: bool,
     v6: bool,
-) -> Vec<IpAddr> {
+) -> Resolved {
     let configured = parse_servers(dns);
     // DoH falls back to A only for empty AAAA answers; plain DNS queries both families.
     let qtype = if v6 { QType::Aaaa } else { QType::A };
@@ -378,7 +399,10 @@ async fn resolve_a_for_family(
                 ips.len(),
                 t0.elapsed()
             );
-            return ips;
+            return Resolved {
+                ips,
+                aborted: false,
+            };
         }
         log::warn!(
             "[dns] DoH {doh} gave nothing for {host} in {:?}; racing the other endpoints",
@@ -394,19 +418,22 @@ async fn resolve_a_for_family(
                 ips.len(),
                 t1.elapsed()
             );
-            return ips;
+            return Resolved {
+                ips,
+                aborted: false,
+            };
         }
         log::warn!(
             "[dns] every DoH endpoint failed for {host} (configured {doh}, {:?}); falling back to plain DNS",
             t1.elapsed()
         );
-        let ips = plain_then_system(host, &configured, v6, use_cache).await;
+        let (ips, aborted) = plain_then_system(host, &configured, v6, use_cache).await;
         log::warn!("[dns] plain-DNS fallback for {host} -> {} addrs", ips.len());
-        return ips;
+        return Resolved { ips, aborted };
     }
-    let ips = plain_then_system(host, &configured, v6, use_cache).await;
+    let (ips, aborted) = plain_then_system(host, &configured, v6, use_cache).await;
     log::info!("[dns] {host} -> {} addrs via plain DNS", ips.len());
-    ips
+    Resolved { ips, aborted }
 }
 
 /// The DoH endpoint a settings value selects.
@@ -513,7 +540,7 @@ async fn plain_then_system(
     configured: &[IpAddr],
     v6: bool,
     use_cache: bool,
-) -> Vec<IpAddr> {
+) -> (Vec<IpAddr>, bool) {
     if !configured.is_empty() {
         let mut ips = Vec::new();
         if v6 {
@@ -522,23 +549,24 @@ async fn plain_then_system(
                 PlainLookup::NoAnswer => {}
                 // A thrown failure ends the enumeration: the A query is never
                 // issued (the addresses already yielded stay dialable).
-                PlainLookup::Aborted => return ips,
+                PlainLookup::Aborted => return (ips, true),
             }
         }
         match plain_lookup(host, configured, QType::A, use_cache).await {
             PlainLookup::Served(found) => ips.extend(found),
-            PlainLookup::NoAnswer | PlainLookup::Aborted => {}
+            PlainLookup::NoAnswer => {}
+            PlainLookup::Aborted => return (ips, true),
         }
-        return ips;
+        return (ips, false);
     }
     let ips = match system_addresses(host).await {
         Ok(ips) => ips,
         // `Dns.GetHostAddressesAsync` throws on a failed lookup; the original's
         // enumeration aborts before any DnsClient query.
-        Err(()) => return Vec::new(),
+        Err(()) => return (Vec::new(), true),
     };
     if !ips.is_empty() {
-        return ips;
+        return (ips, false);
     }
     plain_system_servers(host, v6, use_cache).await
 }
@@ -564,20 +592,21 @@ async fn system_addresses(host: &str) -> Result<Vec<IpAddr>, ()> {
 
 /// The DnsClient leg of the unconfigured plain enumeration: the machine's DNS
 /// servers, AAAA first when the dual-stack probe passed, then A.
-async fn plain_system_servers(host: &str, v6: bool, use_cache: bool) -> Vec<IpAddr> {
+async fn plain_system_servers(host: &str, v6: bool, use_cache: bool) -> (Vec<IpAddr>, bool) {
     let mut ips = Vec::new();
     if v6 {
         match plain_lookup(host, &[], QType::Aaaa, use_cache).await {
             PlainLookup::Served(found) => ips.extend(found),
             PlainLookup::NoAnswer => {}
-            PlainLookup::Aborted => return ips,
+            PlainLookup::Aborted => return (ips, true),
         }
     }
     match plain_lookup(host, &[], QType::A, use_cache).await {
         PlainLookup::Served(found) => ips.extend(found),
-        PlainLookup::NoAnswer | PlainLookup::Aborted => {}
+        PlainLookup::NoAnswer => {}
+        PlainLookup::Aborted => return (ips, true),
     }
-    ips
+    (ips, false)
 }
 
 /// `DomainResolver.isIpv6`: false until the Hosts/DNSIntercept listener setup
@@ -2280,7 +2309,9 @@ mod tests {
         let host = "dual-stack-doh.test";
         let expected = vec!["2001:db8::9".parse::<IpAddr>().unwrap()];
         for (use_cache, requests) in [(true, 1), (true, 1), (false, 2)] {
-            let ips = resolve_a_for_family(host, "", true, &doh, use_cache, true).await;
+            let ips = resolve_a_for_family(host, "", true, &doh, use_cache, true)
+                .await
+                .ips;
             assert_eq!(ips, expected);
             assert_eq!(hits.load(Ordering::Relaxed), requests);
         }
@@ -2292,18 +2323,23 @@ mod tests {
         let host = "dual-stack-fallback.test";
         let expected = vec![IpAddr::from([203, 0, 113, 12])];
         for (use_cache, requests) in [(true, 2), (true, 2), (false, 4)] {
-            let ips = resolve_a_for_family(host, "", true, &doh, use_cache, true).await;
+            let ips = resolve_a_for_family(host, "", true, &doh, use_cache, true)
+                .await
+                .ips;
             assert_eq!(ips, expected);
             assert_eq!(hits.load(Ordering::Relaxed), requests);
         }
-        let ipv4 = resolve_a_for_family(host, "", true, &doh, false, false).await;
+        let ipv4 = resolve_a_for_family(host, "", true, &doh, false, false)
+            .await
+            .ips;
         assert_eq!(ipv4, expected);
         assert_eq!(hits.load(Ordering::Relaxed), 5);
     }
 
     /// 续查判据：DoH 端点键命中才算欠一次实时查询（空地址映射到内置默认端点）；
-    /// 未配置服务器的明文腿永远欠一次“系统 DNS 服务器”续查（缓存感知，首次解析
-    /// 已查过时为无操作）；配置服务器的明文腿是一次 QueryAsync，没有续查。
+    /// 未配置服务器的明文腿仅在系统解析器给出地址时欠一次“系统 DNS 服务器”
+    /// 续查（系统解析失败会在首轮中止，不再续查）；配置服务器的明文腿是一次
+    /// QueryAsync，没有续查。
     #[tokio::test]
     async fn the_live_continuation_matches_the_original_legs() {
         let host = "precheck.test";
