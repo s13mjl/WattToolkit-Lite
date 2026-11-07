@@ -291,100 +291,42 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
 /// The upstream dial sequence both TLS entry points share: the CONNECT tunnel
 /// (`handle_connect`) and the DNS-interception bare tunnel (`handle_steered_tunnel`).
 ///
-/// Moved here verbatim from `handle_connect` so the two paths cannot drift apart:
-/// the acceptance for this change is "identical to PAC with the gate closed", and
-/// this is the sequence the later SNI/agent items touch. `host` arrives as a
-/// borrow and is shadowed as an owned name, which is the only shim the move needs.
-/// `None` means every candidate failed.
+/// `TunnelMiddleware.GetUpstreamEndPointsAsync` is the model: an IP literal is
+/// dialled as it is, a host the manifest matches is resolved through the
+/// configured DoH chain, and every other host is handed to the OS resolver. The
+/// manifest's `IPAddress`/`ForwardDestination` are **not** consulted on this
+/// path - they belong to the HTTP forwarding pipeline - and the second-level
+/// agent is not used either (the middleware opens a raw socket). `None` means
+/// the whole sequence failed.
 async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<TcpStream> {
-    let host = host.to_string();
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
-    let accelerated = is_accelerated(&host, &domains);
-    // The tunnel decision has no path to match on, so the subject is the authority
-    // alone: `GetDisplayUrl` minus the scheme, with an empty path.
-    let subject = url_subject(&host, port, "");
-    let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject, None);
-    // Manifest-configured addresses of the *requested* host (the original looks
-    // `ReverseProxyConfig.IPAddress` up by the request host, not by the alias):
-    // the first segment of `GetIPEndPointsAsync`, ahead of the alias answers.
-    let preferred: Vec<IpAddr> = selection
-        .as_ref()
-        .map(|entry| entry.ips.clone())
-        .unwrap_or_default();
-    // `ForwardDestination`: a host that must be dialled through a substitute
-    // hostname keeps doing so on this path too. The alias is only a dial target -
-    // the TLS session still runs between the browser and the alias (the browser's
-    // SNI is the requested host, which is what the alias serves) - so a host whose
-    // certificate is not trusted is tunnelled through its alias rather than
-    // straight to the poisoned IP of the blocked name.
-    let alias: Option<String> = selection.and_then(|entry| entry.alias);
-    let dial_host = alias.clone().unwrap_or_else(|| host.clone());
-    // Accelerated domains resolve through the configured DoH/plain DNS; the rest
-    // keep using the system resolver (mirrors DomainResolver.ResolveAsync).
-    let mut addrs = Vec::new();
-    if accelerated || alias.is_some() {
+    // `IPAddress.TryParse` -> `IPEndPoint`: the literal is dialled directly.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        return http1::connect_upstream(&[addr]).await;
+    }
+    // `reverseProxyConfig.IsMatch(host)` -> `DomainResolver.ResolveAsync`: the
+    // DoH-first chain answers for the requested host itself. The manifest lookup
+    // here is `IReverseProxyConfig.TryGetDomainConfig`, which - unlike the
+    // middleware's wrapper - has no `OnlyEnableProxyScript` gate.
+    if is_accelerated(host, &domains) {
         let ips = dns::resolve_a(
-            &dial_host,
+            host,
             &cfg.proxy_master_dns,
             cfg.use_doh,
             &cfg.custom_doh_address,
         )
         .await;
-        rt.send_log(format!("[TUNNEL] {dial_host}:{port} resolved to {ips:?}"));
-        addrs = http1::candidate_endpoints(&preferred, port, &ips);
+        rt.send_log(format!("[TUNNEL] {host}:{port} resolved to {ips:?}"));
+        let addrs = http1::candidate_endpoints(&[], port, &ips);
+        return http1::connect_upstream(&addrs).await;
     }
-    // Ordered endpoint sequence, tried one by one (each under its own timeout)
-    // until one accepts the connection. With the second-level agent on, that
-    // sequence is not dialled at all: the tunnel is established through the agent
-    // (mirroring `ConnectCallback`, which hands every dial to the proxy), and the
-    // alias fallback below then offers the host's own name as the target.
-    if let Some(agent) = agent_config(&cfg) {
-        rt.send_log(format!(
-            "[TUNNEL] {dial_host}:{port} via agent {}://{}:{}",
-            agent.proxy_type.as_scheme(),
-            agent.host,
-            agent.port
-        ));
-    }
-    let mut upstream = dial_upstream(&cfg, &addrs, &dial_host, port).await;
-    if upstream.is_none() && alias.is_some() && accelerated {
-        // The alias endpoints are exhausted: fall back to the host's own
-        // endpoints, in the order `GetIPEndPointsAsync` yields them (alias first,
-        // then the name itself) and matching the fallback the MITM path performs.
-        // The configured addresses are not repeated here: they were already the
-        // head of the attempt above, exactly as the original yields `IPAddress`
-        // once for the whole sequence.
-        let ips = dns::resolve_a(
-            &host,
-            &cfg.proxy_master_dns,
-            cfg.use_doh,
-            &cfg.custom_doh_address,
-        )
-        .await;
-        rt.send_log(format!(
-            "[TUNNEL] {dial_host} failed, retrying {host}: {ips:?}"
-        ));
-        let fallback: Vec<SocketAddr> = http1::candidate_endpoints(&[], port, &ips)
-            .into_iter()
-            .filter(|a| !addrs.contains(a))
-            .collect();
-        upstream = dial_upstream(&cfg, &fallback, &host, port).await;
-    }
-    // The manifest knows nothing about this host: the original `TunnelMiddleware`
-    // hands such a `ConnectHost` to `TcpClient.ConnectAsync(new DnsEndPoint(host,
-    // port))`, i.e. the OS resolver - the same branch that covers an IP literal
-    // (`IPAddress.TryParse` -> `IPEndPoint`), which `ToSocketAddrs` also handles
-    // without a lookup. Only reached when the manifest is silent, the host has no
-    // alias and the agent is off: an accelerated host keeps the DoH-first
-    // resolver, and with the agent on every dial goes through it (P1-7b).
-    if upstream.is_none() && !accelerated && alias.is_none() && agent_config(&cfg).is_none() {
-        rt.send_log(format!(
-            "[TUNNEL] {host}:{port} is not in the manifest, dialling it by name"
-        ));
-        upstream = dial_by_name(&host, port).await;
-    }
-    upstream
+    // `TcpClient.ConnectAsync(new DnsEndPoint(host, port))`: the OS resolver.
+    rt.send_log(format!(
+        "[TUNNEL] {host}:{port} is not in the manifest, dialling it by name"
+    ));
+    dial_by_name(host, port).await
 }
 
 /// Handle one connection the DNS hook steered to `127.0.0.1:443` while the root
@@ -977,18 +919,13 @@ async fn connect_agent(
 /// is on, `addrs` (the manifest addresses plus B's own DNS answers) is not dialled
 /// at all - the original never reaches `GetIPEndPointsAsync` on that path either.
 ///
-/// `target_host` follows the caller's dial name, and the two callers differ:
-///
-/// - The MITM upstream leg passes the current SNI candidate, whose first entry is
-///   the requested host (or the manifest's `fake_server_name`). That is the name
-///   the original hands over (`context.DnsEndPoint.Host`, its
-///   `ConnectThroughProxyAsync` sends `CONNECT {DnsEndPoint.Host}:{port}`), so that
-///   leg matches the original.
-/// - The bare tunnel leg (`dial_tunnel_upstream`) passes the `ForwardDestination`
-///   alias where one applies. Deliberate deviation from the original, which asks
-///   for the request host and skips its own name resolution entirely
-///   (`context.DnsEndPoint`): the alias is the only name B knows to be reachable
-///   there, and the agent is used as the transport only.
+/// `target_host` follows the caller's dial name: the MITM upstream leg passes
+/// the current SNI candidate, whose first entry is the requested host (or the
+/// manifest's `fake_server_name`). That is the name the original hands over
+/// (`context.DnsEndPoint.Host`, its `ConnectThroughProxyAsync` sends
+/// `CONNECT {DnsEndPoint.Host}:{port}`), so that leg matches the original. The
+/// bare tunnel does not use this helper: `TunnelMiddleware` opens a raw socket
+/// and never consults the agent.
 pub(crate) async fn dial_upstream(
     cfg: &ProxySettings,
     addrs: &[SocketAddr],
