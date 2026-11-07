@@ -687,7 +687,7 @@ async fn plain_lookup(
                     "[dns] plain lookup {host} ({}) truncated via {kind} {srv}; retrying over TCP",
                     qtype.url_name()
                 );
-                return resolve_tcp_outcome(host, &servers, qtype).await;
+                return resolve_tcp_outcome(host, &servers, qtype, use_cache).await;
             }
         }
     }
@@ -696,8 +696,20 @@ async fn plain_lookup(
 
 /// The TCP fallback pass: every server again, in the same order, with the same
 /// response handling (a CNAME-only answer counts as answered and is cached).
-async fn resolve_tcp_outcome(host: &str, servers: &[IpAddr], qtype: QType) -> Option<Vec<IpAddr>> {
+async fn resolve_tcp_outcome(
+    host: &str,
+    servers: &[IpAddr],
+    qtype: QType,
+    use_cache: bool,
+) -> Option<Vec<IpAddr>> {
     for srv in servers {
+        // `ResolveQueryAsync` consults the cache again for every server of the
+        // TCP pass (a concurrent request may have filled it meanwhile).
+        if use_cache {
+            if let Some(ips) = cache_get(&(host.to_string(), CacheSource::Plain, qtype)) {
+                return Some(ips);
+            }
+        }
         let srv = *srv;
         let host_owned = host.to_string();
         let result = tokio::task::spawn_blocking(move || {
