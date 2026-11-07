@@ -481,4 +481,38 @@ mod tests {
         assert!(!host_supported("img.youtube.com"));
         assert!(!host_supported("github.com.evil.example"));
     }
+
+    /// The live vendor manifest, filtered: only Steam/Github groups survive and
+    /// every host is inside the allowlist. Ignored (network); run with
+    /// `cargo test -p wtlite-core --lib -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore = "network"]
+    fn the_live_manifest_is_scoped_to_steam_and_github() {
+        let groups = crate::manifest_api::fetch().expect("the live API answered");
+        let scoped = scope_groups(groups);
+        assert!(!scoped.is_empty(), "nothing in scope");
+        fn check(proj: &AccelerateProject) {
+            for pattern in proj.match_domain_names.split(';') {
+                if pattern.trim().is_empty() {
+                    continue;
+                }
+                let host = pattern_host(pattern).expect(pattern);
+                assert!(host_supported(&host), "{host} via {pattern}");
+            }
+            for child in &proj.items {
+                check(child);
+            }
+        }
+        for group in &scoped {
+            let name = group.name.to_lowercase();
+            assert!(
+                name.contains("steam") || name.contains("github"),
+                "{}",
+                group.name
+            );
+            for proj in &group.items {
+                check(proj);
+            }
+        }
+    }
 }
