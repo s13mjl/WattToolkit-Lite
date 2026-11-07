@@ -622,7 +622,7 @@ pub async fn resolve_a_from_cache(host: &str, dns: &str, use_doh: bool, doh_addr
     let doh = doh_endpoint(doh_address);
     cache_get(&(
         host.to_string(),
-        CacheSource::Doh(doh.to_string()),
+        CacheSource::Doh(canonical_doh_endpoint(doh)),
         if v6 { QType::Aaaa } else { QType::A },
     ))
     .is_some()
@@ -1089,7 +1089,7 @@ pub async fn resolve_doh_typed(
         cache_put(
             (
                 host.to_string(),
-                CacheSource::Doh(doh_address.to_string()),
+                CacheSource::Doh(canonical_doh_endpoint(doh_address)),
                 qtype,
             ),
             &fallback,
@@ -1112,7 +1112,7 @@ fn doh_agent(doh_address: &str) -> ureq::Agent {
         .lock()
         .unwrap();
     agents
-        .entry(doh_address.to_string())
+        .entry(canonical_doh_endpoint(doh_address))
         .or_insert_with(|| {
             ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(5)))
@@ -1145,7 +1145,7 @@ async fn doh_query_once(
 ) -> Vec<IpAddr> {
     let key: CacheKey = (
         host.to_string(),
-        CacheSource::Doh(doh_address.to_string()),
+        CacheSource::Doh(canonical_doh_endpoint(doh_address)),
         qtype,
     );
     if use_cache {
@@ -1921,6 +1921,30 @@ fn normalize_authority(scheme: &str, authority: &str) -> String {
     }
 }
 
+/// `new Uri(...).ToString()` for the shapes a DoH endpoint takes: scheme and
+/// host lowercased, the scheme's default port removed, and an empty path (or a
+/// bare query/fragment) written with the leading "/". Path, query and fragment
+/// keep their spelling; percent-encoding and dot segments are not rewritten.
+fn canonical_doh_endpoint(doh_address: &str) -> String {
+    let Some((scheme, rest)) = doh_address.split_once("://") else {
+        return doh_address.to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let path_start = rest.find('/').unwrap_or(end);
+    let split = path_start.min(end);
+    let authority = normalize_authority(&scheme, &rest[..split]);
+    let tail = &rest[split..];
+    let tail = if tail.starts_with(['?', '#']) {
+        format!("/{tail}")
+    } else if tail.is_empty() {
+        "/".to_string()
+    } else {
+        tail.to_string()
+    };
+    format!("{scheme}://{authority}{tail}")
+}
+
 /// `TestDNSOverHttpsAsync`: a JSON query with a 3s timeout. The elapsed time is
 /// taken right after the body has been read (`GetAsync(ResponseContentRead)`,
 /// before the JSON parse), like the original's stopwatch; a failed or
@@ -2382,6 +2406,25 @@ mod tests {
             doh_probe_url("a.test", "doh.pub/resolve"),
             "doh.pub/resolve?name=a.test&type=A"
         );
+    }
+
+    /// `new Uri(...).ToString()`: lowercase scheme/host, default port removed,
+    /// empty path written as "/", path/query/fragment kept verbatim.
+    #[test]
+    fn the_endpoint_key_uses_the_canonical_uri_form() {
+        assert_eq!(
+            canonical_doh_endpoint("HTTPS://DOH.PUB:443"),
+            "https://doh.pub/"
+        );
+        assert_eq!(
+            canonical_doh_endpoint("https://Doh.Pub:8443/x?y=1#z"),
+            "https://doh.pub:8443/x?y=1#z"
+        );
+        assert_eq!(
+            canonical_doh_endpoint("https://doh.pub?y=1"),
+            "https://doh.pub/?y=1"
+        );
+        assert_eq!(canonical_doh_endpoint("doh.pub/resolve"), "doh.pub/resolve");
     }
 
     /// 测速探针走 JSON API：只取所查询族的地址（`DnsQueryJsonResponse`）。
