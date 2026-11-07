@@ -206,8 +206,12 @@ async fn handle_conn(
             None => break,
         };
         let client_close = crate::http1::client_wants_close(&req, http10);
-        let host = match req.host() {
-            Some(h) => h,
+        // The original builds its destination prefix from `context.Request.Host`
+        // (`GetDestinationPrefix` L232-L243), so a port on the Host header is the
+        // upstream dial port; without one the https default (443) applies. The
+        // CONNECT tunnel's own port is not used for the forwarded request.
+        let (host, request_port) = match req.host_port() {
+            Some(pair) => pair,
             None => {
                 write_400(&mut tls).await;
                 break;
@@ -221,7 +225,7 @@ async fn handle_conn(
             crate::fwd::select_manifest(
                 &cfg,
                 &table,
-                &crate::fwd::url_subject(&host, port, &req.path),
+                &crate::fwd::url_subject(&host, request_port, &req.path),
                 Some("https"),
             )
             .and_then(|found| found.alias)
@@ -233,7 +237,7 @@ async fn handle_conn(
             &req,
             &host,
             &connect_host,
-            port,
+            request_port,
             &rt,
             &pool,
             BodySource::Streamed(framing),
@@ -283,7 +287,7 @@ async fn handle_h2_conn(
         let (request, respond) = result.map_err(|e| e.to_string())?;
         let rt = rt.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_h2_request(request, respond, port, rt).await {
+            if let Err(e) = handle_h2_request(request, respond, rt).await {
                 log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
             }
         });
@@ -376,7 +380,6 @@ impl AsyncWrite for H2StreamWriter {
 async fn handle_h2_request(
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
-    port: u16,
     rt: MitmRuntime,
 ) -> Result<(), String> {
     let (parts, body_stream) = request.into_parts();
@@ -397,7 +400,6 @@ async fn handle_h2_request(
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let authority = parts.uri.authority().map(|a| a.as_str().to_string());
-    let request_port = parts.uri.port_u16().unwrap_or(port);
     // Kestrel's h2 `:path` rules (probe-confirmed): origin-form only, `*` just
     // for OPTIONS, CONNECT unsupported - anything else resets the stream.
     if http1::h2_path_rejected(&method, &path) {
@@ -463,8 +465,11 @@ async fn handle_h2_request(
         headers,
         body: Vec::new(),
     };
-    let host = match req.host() {
-        Some(host) => host,
+    // `GetDestinationPrefix` reads `context.Request.Host`: a port there is the
+    // upstream dial port, otherwise the https default (443) applies. The CONNECT
+    // tunnel's own port is not used for the forwarded request.
+    let (host, request_port) = match req.host_port() {
+        Some(pair) => pair,
         None => return send_h2_error(respond, 400).await,
     };
     let connect_host = {
@@ -473,7 +478,7 @@ async fn handle_h2_request(
         crate::fwd::select_manifest(
             &cfg,
             &table,
-            &crate::fwd::url_subject(&host, port, &req.path),
+            &crate::fwd::url_subject(&host, request_port, &req.path),
             Some("https"),
         )
         .and_then(|found| found.alias)
