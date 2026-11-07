@@ -2008,10 +2008,14 @@ where
     let (mut ar, mut aw) = tokio::io::split(a);
     let (mut br, mut bw) = tokio::io::split(b);
     let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+    // A direction that fails ends the whole tunnel at once, the way
+    // `copy_bidirectional` tears both halves down; without it the other
+    // direction would linger until the activity timeout.
+    let failed = std::sync::Arc::new(tokio::sync::Notify::new());
     let pump = async {
         tokio::join!(
-            copy_with_activity(&mut ar, &mut bw, &activity),
-            copy_with_activity(&mut br, &mut aw, &activity),
+            copy_with_activity(&mut ar, &mut bw, &activity, &failed),
+            copy_with_activity(&mut br, &mut aw, &activity, &failed),
         )
     };
     tokio::pin!(pump);
@@ -2028,6 +2032,7 @@ where
             (Ok(up), Ok(down)) => Some((up, down)),
             _ => None,
         },
+        _ = failed.notified() => None,
         _ = watchdog => None,
     }
 }
@@ -2036,6 +2041,7 @@ async fn copy_with_activity<R, W>(
     reader: &mut R,
     writer: &mut W,
     activity: &tokio::sync::Notify,
+    failed: &tokio::sync::Notify,
 ) -> Result<u64, ()>
 where
     R: AsyncReadExt + Unpin,
@@ -2050,9 +2056,13 @@ where
                 return Ok(moved);
             }
             Ok(n) => n,
-            Err(_) => return Err(()),
+            Err(_) => {
+                failed.notify_one();
+                return Err(());
+            }
         };
         if writer.write_all(&buf[..n]).await.is_err() {
+            failed.notify_one();
             return Err(());
         }
         moved += n as u64;
