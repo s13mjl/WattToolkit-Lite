@@ -2594,22 +2594,67 @@ mod tests {
         assert!(answer.contains("FindProxyForURL"), "{answer}");
     }
 
-    /// `HttpClient` refuses non-ASCII request header values; YARP reports the
-    /// send failure as a `Request:...` 502 instead of forwarding anything.
+    /// Both the original Kestrel and its YARP client use UTF-8 header
+    /// encodings, so a non-ASCII request header value is forwarded as its
+    /// UTF-8 bytes instead of failing with a 502 (probe-confirmed).
     #[tokio::test]
-    async fn a_non_ascii_header_is_answered_with_the_originals_502() {
-        let answer =
-            proxy_answer_with_headers("GET http://localhost:1/x HTTP/1.1", &[("X-Test", "café")])
-                .await;
+    async fn a_non_ascii_header_is_forwarded_as_utf8() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            head
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Test: café\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
         assert!(
-            answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
-            "unexpected answer: {answer}"
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{answer:?}"
         );
-        let body = "Request:Request headers must contain only ASCII characters.";
+        let head = seen.await.unwrap();
         assert!(
-            answer.contains(&format!("\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
-            "unexpected answer: {answer}"
+            head.windows(b"X-Test: caf\xc3\xa9\r\n".len())
+                .any(|window| window == b"X-Test: caf\xc3\xa9\r\n"),
+            "{head:?}"
         );
+        task.await.unwrap().unwrap();
     }
 
     /// The outbound request line carries YARP's rebuilt absolute-form path:
@@ -3069,10 +3114,11 @@ mod tests {
         upstream_task.await.unwrap();
     }
 
-    /// An origin response header above 0x7F cannot be written by Kestrel, which
-    /// replaces the whole response with its own empty 500.
+    /// Kestrel's `ResponseHeaderEncodingSelector` is UTF-8 in the original
+    /// service, so a non-ASCII origin header is relayed as its UTF-8 bytes
+    /// (probe-confirmed) instead of becoming Kestrel's empty 500.
     #[tokio::test]
-    async fn a_non_ascii_origin_header_becomes_kestrels_500() {
+    async fn a_non_ascii_origin_header_is_relayed_as_utf8() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = upstream.local_addr().unwrap();
         let upstream_task = tokio::spawn(async move {
@@ -3114,15 +3160,14 @@ mod tests {
             .unwrap();
         let mut answer = Vec::new();
         client.read_to_end(&mut answer).await.unwrap();
-        let text = String::from_utf8_lossy(&answer);
         assert!(
-            text.starts_with(
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n"
-            ),
-            "{text}"
+            answer
+                .windows(b"X-Out: caf\xc3\xa9\r\n".len())
+                .any(|window| window == b"X-Out: caf\xc3\xa9\r\n"),
+            "{answer:?}"
         );
-        assert!(!text.contains("X-Out"), "{text}");
-        assert!(!text.ends_with("ok"), "{text}");
+        assert!(answer.ends_with(b"ok"), "{answer:?}");
+        assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"), "{answer:?}");
         task.await.unwrap().unwrap();
         upstream_task.await.unwrap();
     }
@@ -4528,28 +4573,6 @@ async fn handle_http_body(
             agent.port
         ));
     }
-    // `HttpHeaders` refuses to send a header value above 0x7F ("Request headers
-    // must contain only ASCII characters."), which YARP reports as
-    // `ForwarderError.Request`; local answers above still win.
-    if http1::request_has_non_ascii_header(&req2) {
-        let keep = send_forwarder_error(
-            tcp,
-            http1::ForwarderError::Request,
-            "Request headers must contain only ASCII characters.",
-            allow_private_network(&req2),
-            http10,
-            client_close,
-            true,
-            req2.method.eq_ignore_ascii_case("HEAD"),
-        )
-        .await;
-        // Kestrel drains an unread request body so the 502 can keep the
-        // connection; a drain that stalls closes it instead.
-        if keep && http1::drain_request_body(tcp, framing).await.is_err() {
-            return Ok(false);
-        }
-        return Ok(keep);
-    }
     // `SocketsHttpHandler` keeps idle keep-alive connections per origin; reuse
     // one for an idempotent request when this leg is a direct plain-TCP dial.
     let agent_on = agent_config(&cfg).is_some();
@@ -5086,26 +5109,6 @@ where
             req2.header("Host").unwrap_or(host),
             &req2.path,
             502,
-            started.elapsed(),
-        ));
-        return Ok(TransmitOutcome::Done {
-            keep,
-            reusable: false,
-        });
-    }
-    if http1::response_head_has_non_ascii(&head) {
-        // Kestrel refuses the origin's header, drops the whole response and
-        // writes its own empty 500; the upstream leg is not reused.
-        let (answer, keep) = http1::kestrel_internal_error(http10, client_close);
-        if tcp.write_all(&answer).await.is_err() || tcp.flush().await.is_err() {
-            return Ok(TransmitOutcome::ClientBroken);
-        }
-        rt.send_log(request_log_line(
-            method,
-            scheme,
-            req2.header("Host").unwrap_or(host),
-            &req2.path,
-            500,
             started.elapsed(),
         ));
         return Ok(TransmitOutcome::Done {

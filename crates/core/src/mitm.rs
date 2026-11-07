@@ -279,29 +279,14 @@ async fn handle_h2_conn(
         .await
         .map_err(|e| format!("h2 server handshake failed: {e}"))?;
     rt.send_log(format!("[MITM] HTTP/2 connection on port {port}"));
-    // A request that violates the connection protocol (a header value that is
-    // not valid UTF-8) makes Kestrel send GOAWAY(PROTOCOL_ERROR) and close the
-    // whole connection, not just the stream.
-    let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    loop {
-        tokio::select! {
-            _ = fatal_rx.recv() => {
-                conn.abrupt_shutdown(h2::Reason::PROTOCOL_ERROR);
-                while conn.accept().await.is_some() {}
-                return Ok(());
+    while let Some(result) = conn.accept().await {
+        let (request, respond) = result.map_err(|e| e.to_string())?;
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_h2_request(request, respond, port, rt).await {
+                log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
             }
-            accepted = conn.accept() => {
-                let Some(result) = accepted else { break };
-                let (request, respond) = result.map_err(|e| e.to_string())?;
-                let rt = rt.clone();
-                let fatal = fatal_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = handle_h2_request(request, respond, port, rt, fatal).await {
-                        log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
-                    }
-                });
-            }
-        }
+        });
     }
     Ok(())
 }
@@ -393,7 +378,6 @@ async fn handle_h2_request(
     mut respond: h2::server::SendResponse<bytes::Bytes>,
     port: u16,
     rt: MitmRuntime,
-    fatal: tokio::sync::mpsc::UnboundedSender<()>,
 ) -> Result<(), String> {
     let (parts, body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
@@ -432,13 +416,12 @@ async fn handle_h2_request(
         if name.as_str().eq_ignore_ascii_case("host") {
             has_host = true;
         }
-        // Kestrel decodes HTTP/2 header values as UTF-8; bytes that are not
-        // valid UTF-8 abort the whole connection with GOAWAY(PROTOCOL_ERROR).
-        let Ok(value) = std::str::from_utf8(value.as_bytes()) else {
-            let _ = fatal.send(());
-            return Err(format!("header {} is not valid UTF-8", name.as_str()));
-        };
-        headers.push((name.as_str().to_string(), value.to_string()));
+        // The original Kestrel's `RequestHeaderEncodingSelector` is UTF-8, with
+        // the replacement fallback: bytes that are not valid UTF-8 reach the
+        // application as U+FFFD; neither the stream nor the connection is
+        // aborted (probe-confirmed).
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        headers.push((name.as_str().to_string(), value));
     }
     // RFC 9113 requires `:authority` and a `Host` header to agree; a mismatch
     // is a malformed request that Kestrel resets on the stream.
@@ -547,12 +530,6 @@ async fn handle_h2_request(
             return send_h2_error(respond, 502).await;
         }
     };
-    if http1::response_head_has_non_ascii(&head) {
-        // Kestrel's h2 writer rejects the origin's header too and answers with
-        // its own empty 500 on the stream.
-        task.abort();
-        return send_h2_error(respond, 500).await;
-    }
     let interesting: Vec<String> = head
         .headers
         .iter()
@@ -670,7 +647,12 @@ async fn send_h2_response_head(
         if http1::is_excluded_header(&lower) || lower == "trailer" {
             continue;
         }
-        builder = builder.header(name.as_str(), value.as_str());
+        // Kestrel writes response header values with UTF-8; the `http` crate's
+        // `&str` conversion only accepts visible ASCII, so the value's UTF-8
+        // bytes are handed through `from_bytes` instead.
+        let value =
+            http::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|e| e.to_string())?;
+        builder = builder.header(name.as_str(), value);
     }
     if let Some(cl) = content_length {
         // `HttpTransformer`: copy the origin's `Content-Length`, dropping only a
@@ -1281,36 +1263,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             return !client_close;
         }
     }
-    // `HttpHeaders` refuses to send a header value above 0x7F ("Request headers
-    // must contain only ASCII characters."), which YARP reports as
-    // `ForwarderError.Request`; local answers above still win, as they do in the
-    // original's middleware.
-    if http1::request_has_non_ascii_header(req) {
-        // YARP fails before reading the body; Kestrel drains it so the 502 can
-        // keep the connection.
-        let keep = write_forwarder_error(
-            write_half,
-            http1::ForwarderError::Request,
-            "Request headers must contain only ASCII characters.",
-            crate::fwd::allow_private_network(req),
-            http10,
-            client_close,
-            true,
-            req.method.eq_ignore_ascii_case("HEAD"),
-        )
-        .await;
-        if keep {
-            if let BodySource::Streamed(framing) = &body {
-                if http1::drain_request_body(write_half, Some(*framing))
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        return keep;
-    }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
     // The original `ConnectCallback` hand-builds the TLS stream and never sets
     // `SslClientAuthenticationOptions.ApplicationProtocols`
@@ -1748,21 +1700,6 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             client_host(req, host),
             &req.path,
             502,
-            started.elapsed(),
-        ));
-        return keep;
-    }
-    if http1::response_head_has_non_ascii(&head) {
-        // Kestrel refuses to write the origin's header and replaces the whole
-        // response with its own empty 500; nothing is relayed or pooled.
-        let (answer, keep) = http1::kestrel_internal_error(http10, client_close);
-        let _ = write_half.write_all(&answer).await;
-        rt.send_log(crate::fwd::request_log_line(
-            &req.method,
-            "https",
-            client_host(req, host),
-            &req.path,
-            500,
             started.elapsed(),
         ));
         return keep;
@@ -3173,14 +3110,37 @@ mod tests {
         );
     }
 
-    /// A non-ASCII header value makes HttpClient refuse the request; YARP
-    /// reports it as a `Request:...` 502 and nothing is dialled.
+    /// Both the original Kestrel and its YARP client use UTF-8 header
+    /// encodings, so a non-ASCII request header value reaches the origin as
+    /// UTF-8 bytes instead of failing with a 502 (probe-confirmed).
     #[tokio::test]
-    async fn a_non_ascii_header_is_answered_with_the_originals_502() {
+    async fn a_non_ascii_header_is_forwarded_as_utf8() {
+        let server_cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            head
+        });
         let root = crate::cert::test_root();
-        let agent = test_agent(None).await;
+        let agent = test_agent(Some(up_addr)).await;
         let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
-        let addr = test_mitm_listener(rt, 443).await;
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
         let connector = test_client(&root);
         let mut tls = connect_test_client(&connector, addr).await;
         tls.write_all(
@@ -3190,23 +3150,23 @@ mod tests {
         .await
         .unwrap();
         let answer = read_until(&mut tls, None).await;
-        let text = String::from_utf8_lossy(&answer);
-        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         assert!(
-            text.contains("\r\nTransfer-Encoding: chunked\r\n"),
-            "{text}"
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{answer:?}"
         );
-        let body = "Request:Request headers must contain only ASCII characters.";
+        let head = upstream.await.unwrap();
         assert!(
-            text.contains(&format!("\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
-            "{text}"
+            head.windows(b"X-Test: caf\xc3\xa9\r\n".len())
+                .any(|window| window == b"X-Test: caf\xc3\xa9\r\n"),
+            "{head:?}"
         );
     }
 
-    /// An origin response header above 0x7F cannot be written by Kestrel, which
-    /// replaces the response with its own empty 500 instead of relaying it.
+    /// Kestrel's `ResponseHeaderEncodingSelector` is UTF-8 in the original
+    /// service, so a non-ASCII origin header is relayed as its UTF-8 bytes
+    /// (probe-confirmed) instead of becoming Kestrel's empty 500.
     #[tokio::test]
-    async fn a_non_ascii_origin_header_becomes_kestrels_500() {
+    async fn a_non_ascii_origin_header_is_relayed_as_utf8() {
         let server_cfg = test_tls_server_config();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = listener.local_addr().unwrap();
@@ -3235,14 +3195,14 @@ mod tests {
             .await
             .unwrap();
         let answer = read_until(&mut tls, None).await;
-        let text = String::from_utf8_lossy(&answer);
         assert!(
-            text.starts_with(
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n"
-            ),
-            "{text}"
+            answer
+                .windows(b"X-Out: caf\xc3\xa9\r\n".len())
+                .any(|window| window == b"X-Out: caf\xc3\xa9\r\n"),
+            "{answer:?}"
         );
-        assert!(!text.contains("X-Out"), "{text}");
+        assert!(answer.ends_with(b"ok"), "{answer:?}");
+        assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"), "{answer:?}");
         upstream.await.unwrap();
     }
 
@@ -3276,10 +3236,10 @@ mod tests {
         (send, driver)
     }
 
-    /// Kestrel's h2 writer refuses a non-ASCII response header as well: the
-    /// stream carries its own empty 500 instead of the origin's response.
+    /// Kestrel's `ResponseHeaderEncodingSelector` is UTF-8, so an h2 client
+    /// receives a non-ASCII origin header as its UTF-8 bytes (probe-confirmed).
     #[tokio::test]
-    async fn an_h2_client_gets_kestrels_500_for_a_non_ascii_origin_header() {
+    async fn an_h2_client_receives_a_non_ascii_header_as_utf8() {
         let server_cfg = test_tls_server_config();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = listener.local_addr().unwrap();
@@ -3310,10 +3270,11 @@ mod tests {
             .unwrap();
         let (response, _) = send.send_request(request, true).unwrap();
         let response = response.await.unwrap();
-        assert_eq!(response.status(), 500);
-        assert_eq!(response.headers().get("content-length").unwrap(), "0");
-        assert!(response.headers().get("date").is_some());
-        assert!(response.headers().get("x-out").is_none());
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers().get("x-out").unwrap().as_bytes(),
+            b"caf\xc3\xa9"
+        );
         let mut body = response.into_body();
         let mut data = Vec::new();
         while let Some(chunk) = body.data().await {
@@ -3321,19 +3282,42 @@ mod tests {
             let _ = body.flow_control().release_capacity(chunk.len());
             data.extend_from_slice(&chunk);
         }
-        assert!(data.is_empty());
+        assert_eq!(&data, b"ok");
         upstream.await.unwrap();
     }
 
-    /// A header value that is not valid UTF-8 is a protocol error in Kestrel's
-    /// h2 parser: GOAWAY(PROTOCOL_ERROR) and the whole connection closes.
+    /// The original Kestrel decodes h2 header values as UTF-8 with the
+    /// replacement fallback: a value that is not valid UTF-8 reaches the origin
+    /// as U+FFFD and the stream continues (probe-confirmed).
     #[tokio::test]
-    async fn an_h2_header_that_is_not_utf8_closes_the_connection() {
+    async fn an_h2_header_that_is_not_utf8_is_replaced() {
+        let server_cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            head
+        });
         let root = crate::cert::test_root();
-        let agent = test_agent(None).await;
+        let agent = test_agent(Some(up_addr)).await;
         let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
-        let addr = test_mitm_listener(rt, 443).await;
-        let (mut send, driver) = test_h2_client(&root, addr).await;
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
         let request = http::Request::builder()
             .method("GET")
             .uri("https://upstream.test/hello")
@@ -3341,12 +3325,14 @@ mod tests {
             .body(())
             .unwrap();
         let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let head = upstream.await.unwrap();
         assert!(
-            response.await.is_err(),
-            "the stream must fail with the connection"
+            head.windows(b"x-test: caf\xef\xbf\xbd\r\n".len())
+                .any(|window| window == b"x-test: caf\xef\xbf\xbd\r\n"),
+            "{head:?}"
         );
-        let driver = driver.await.unwrap();
-        assert!(driver.is_err(), "the connection must end with the GOAWAY");
     }
 
     /// The MITM listener is TLS-only, so Kestrel accepts only `:scheme https`;

@@ -299,13 +299,11 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         method.to_string(),
         String::from_utf8_lossy(target).into_owned(),
     );
-    // Kestrel decodes header values as UTF-8 and rejects the request when the
-    // bytes are not valid UTF-8 (a raw Latin-1 0xE9 is a 400, while the UTF-8
-    // sequence for the same character is accepted).
-    let Ok(header_text) = std::str::from_utf8(&buf[line_end + 2..]) else {
-        write_reject(stream, "400 Bad Request").await;
-        return None;
-    };
+    // The original Kestrel sets `RequestHeaderEncodingSelector = UTF8`, whose
+    // replacement fallback turns a byte sequence that is not valid UTF-8 into
+    // U+FFFD and keeps the request (probe-confirmed: a raw 0xE9 reaches the
+    // application as U+FFFD instead of a 400).
+    let header_text = String::from_utf8_lossy(&buf[line_end + 2..]);
     let mut hosts = 0usize;
     let mut headers = Vec::new();
     for line in header_text.lines() {
@@ -1312,20 +1310,6 @@ fn is_content_header(name: &str) -> bool {
     CONTENT_HEADERS
         .iter()
         .any(|header| name.eq_ignore_ascii_case(header))
-}
-
-/// Whether `HttpClient` would refuse to serialize this request's headers: any
-/// value above 0x7F fails with "Request headers must contain only ASCII
-/// characters.", which YARP reports as `ForwarderError.Request` (502). Headers
-/// YARP never copies, and the `Host` it rewrites, are exempt.
-pub fn request_has_non_ascii_header(req: &HttpRequest) -> bool {
-    req.headers.iter().any(|(name, value)| {
-        !name.eq_ignore_ascii_case("Host")
-            && !name.eq_ignore_ascii_case("Expect")
-            && !name.eq_ignore_ascii_case("Trailer")
-            && !is_excluded_header(name)
-            && value.chars().any(|c| c > '\u{7f}')
-    })
 }
 
 /// .NET's `KnownHeaders` spellings: any casing of a known header is stored and
@@ -2338,31 +2322,6 @@ pub fn invalid_content_length(head: &ResponseHead) -> Option<String> {
     Some(format!(
         "Invalid Content-Length: \"{joined}\". Value must be a positive integral number."
     ))
-}
-
-/// Whether Kestrel would refuse to write this response: the headers YARP
-/// copies are Latin-1 decoded, and a character above 0x7F makes Kestrel
-/// replace the whole response with its own empty 500.
-pub fn response_head_has_non_ascii(head: &ResponseHead) -> bool {
-    head.headers
-        .iter()
-        .any(|(name, value)| !is_excluded_header(name) && value.chars().any(|c| c > '\u{7f}'))
-}
-
-/// Kestrel's fallback when producing the response headers throws: an empty
-/// 500 with only the automatic date (the app's own headers, PNA included, are
-/// lost). The connection follows the client's keep-alive intent.
-pub fn kestrel_internal_error(http10: bool, client_close: bool) -> (Vec<u8>, bool) {
-    let keep = !http10 && !client_close;
-    let connection = if keep { "" } else { "Connection: close\r\n" };
-    (
-        format!(
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
-            http_date_now()
-        )
-        .into_bytes(),
-        keep,
-    )
 }
 
 /// How long an upstream may take to produce the first response bytes after the
@@ -3741,20 +3700,20 @@ mod tests {
         assert!(task.await.unwrap().is_some());
     }
 
-    /// Kestrel decodes header values as UTF-8: an invalid byte is a 400, while
-    /// a valid multi-byte value is accepted and preserved.
+    /// Kestrel's `RequestHeaderEncodingSelector` is UTF-8 in the original
+    /// service: a byte sequence that is not valid UTF-8 is decoded with the
+    /// replacement fallback (U+FFFD) and the request continues - probe-confirmed
+    /// on h1 and h2 - while a valid multi-byte value is preserved.
     #[tokio::test]
-    async fn header_values_must_be_utf8() {
+    async fn header_values_are_decoded_as_utf8_with_replacement() {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { read_request(&mut server).await });
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Test: caf\xe9\r\n\r\n")
             .await
             .unwrap();
-        let mut answer = Vec::new();
-        client.read_to_end(&mut answer).await.unwrap();
-        assert_reject(&answer, "400 Bad Request");
-        assert!(task.await.unwrap().is_none());
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.header("X-Test"), Some("caf\u{fffd}"));
 
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(async move { read_request_head(&mut server).await });
@@ -3766,57 +3725,23 @@ mod tests {
         assert_eq!(req.header("X-Test"), Some("café"));
     }
 
-    /// The HttpClient serialization guard ignores the Host YARP rewrites and the
-    /// headers YARP never copies.
-    #[test]
-    fn non_ascii_header_detection_skips_rewritten_and_excluded_headers() {
-        let mut req = HttpRequest {
-            method: "GET".to_string(),
-            path: "/".to_string(),
-            headers: vec![
-                ("Host".to_string(), "café".to_string()),
-                ("Connection".to_string(), "café".to_string()),
-            ],
-            body: Vec::new(),
-        };
-        assert!(!request_has_non_ascii_header(&req));
-        req.headers.push(("X-Test".to_string(), "café".to_string()));
-        assert!(request_has_non_ascii_header(&req));
-        req.headers[2].1 = "plain".to_string();
-        assert!(!request_has_non_ascii_header(&req));
-    }
-
-    /// A non-ASCII header from the origin makes Kestrel replace the whole
-    /// response with its own empty 500 (probe-confirmed shape).
-    #[test]
-    fn a_non_ascii_response_header_triggers_kestrels_empty_500() {
+    /// The original Kestrel writes response headers with UTF-8, so a non-ASCII
+    /// value reaches the client as its UTF-8 bytes (probe-confirmed on h1 and
+    /// h2) instead of Kestrel's default empty 500.
+    #[tokio::test]
+    async fn a_non_ascii_response_header_is_written_as_utf8() {
+        let mut reader: &[u8] = b"";
+        let mut writer: Vec<u8> = Vec::new();
         let head = response_head(200, &[("X-Out", "café")]);
-        assert!(response_head_has_non_ascii(&head));
-        let ascii = response_head(200, &[("X-Out", "plain")]);
-        assert!(!response_head_has_non_ascii(&ascii));
-        let excluded = response_head(200, &[("Connection", "café")]);
-        assert!(!response_head_has_non_ascii(&excluded));
-
-        let (answer, keep) = kestrel_internal_error(false, false);
-        let text = String::from_utf8(answer).unwrap();
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
         assert!(
-            text.starts_with("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"),
-            "{text}"
+            writer
+                .windows(b"X-Out: caf\xc3\xa9\r\n".len())
+                .any(|w| w == b"X-Out: caf\xc3\xa9\r\n"),
+            "{writer:?}"
         );
-        assert!(!text.contains("Connection"), "{text}");
-        assert!(
-            text.lines()
-                .any(|line| line.starts_with("Date: ") && line.ends_with(" GMT")),
-            "{text}"
-        );
-        assert!(keep);
-
-        let (answer, keep) = kestrel_internal_error(false, true);
-        let text = String::from_utf8(answer).unwrap();
-        assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
-        assert!(!keep);
-        let (_, keep) = kestrel_internal_error(true, false);
-        assert!(!keep);
     }
 
     /// Kestrel's `PathNormalizer.DecodePath` + YARP's `EncodePath` and
