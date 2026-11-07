@@ -638,7 +638,7 @@ impl ProxyManager {
         // resolver. The setting is free text whose "System Default"/empty value
         // parses to none, so the pods stand in for these two modes here; System
         // and Pac keep none and `resolve_a` takes the system branch.
-        let mut runtime_settings = settings.clone();
+        let mut runtime_settings = (*settings).clone();
         if runtime_settings
             .proxy_master_dns
             .trim()

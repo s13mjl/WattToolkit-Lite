@@ -341,11 +341,11 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
             "[dns] every DoH endpoint failed for {host} (configured {doh}, {:?}); falling back to plain DNS",
             t1.elapsed()
         );
-        let ips = plain_then_system(host, configured, v6).await;
+        let ips = plain_then_system(host, &configured, v6).await;
         log::warn!("[dns] plain-DNS fallback for {host} -> {} addrs", ips.len());
         return ips;
     }
-    let ips = plain_then_system(host, configured, v6).await;
+    let ips = plain_then_system(host, &configured, v6).await;
     log::info!("[dns] {host} -> {} addrs via plain DNS", ips.len());
     ips
 }
