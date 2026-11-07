@@ -197,7 +197,9 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         let method = req.method.clone();
         let target = req.path.clone();
 
-        if method.eq_ignore_ascii_case("CONNECT") {
+        // HTTP method tokens are case-sensitive: `connect` is an unknown method,
+        // not the CONNECT tunnel (the proxy middleware's enum comparison is exact).
+        if method == "CONNECT" {
             return handle_connect(tcp, &target, &rt).await;
         }
         // The original `HttpProxyPacMiddleware` answers **every** request whose
