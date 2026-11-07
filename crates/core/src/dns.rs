@@ -137,26 +137,25 @@ async fn probe_candidate(candidate: &str, use_doh: bool) -> Option<String> {
     // Every probe is a live query: `TestDNSAsync` sends a fresh UDP packet and
     // `TestDNSOverHttpsAsync` builds a new `HttpClient`, so neither can be
     // shortened by a cache. Both honor a 3-second limit (UDP send/receive
-    // timeouts of 3000 ms, the DoH client's `Timeout`), which the shared DoH
-    // query's own 5 s budget does not apply here.
+    // timeouts of 3000 ms, the DoH client's `Timeout`).
     let timeout = std::time::Duration::from_secs(3);
-    let ips = if use_doh {
-        tokio::time::timeout(
-            timeout,
-            resolve_doh_typed(DNSCHECK_DOMAIN, candidate, QType::A, false),
-        )
-        .await
-        .ok()?
+    let answered = if use_doh {
+        // `TestDNSOverHttpsAsync` queries the JSON API, not the resolver's
+        // `DnsHttpClient` wire format.
+        tokio::time::timeout(timeout, doh_probe(DNSCHECK_DOMAIN, candidate))
+            .await
+            .ok()?
     } else {
         let server = candidate.parse::<IpAddr>().ok()?;
-        tokio::time::timeout(
+        let ips = tokio::time::timeout(
             timeout,
             resolve_udp_typed(DNSCHECK_DOMAIN, Some(server), QType::A, false),
         )
         .await
-        .ok()?
+        .ok()?;
+        !ips.is_empty()
     };
-    (!ips.is_empty()).then(|| candidate.to_string())
+    answered.then(|| candidate.to_string())
 }
 
 /// Plain DNS server choices (mirrors ProxySettingsWindowViewModel.ProxyDNSs).
@@ -878,67 +877,90 @@ async fn doh_query_once(
             return ips;
         }
     }
-    let url = format!(
-        "{}?name={}&type={}",
-        doh_address.trim_end_matches('/'),
-        urlencoding(host),
-        qtype.url_name()
-    );
-    // `ureq` is blocking: running it directly inside a task would occupy a
-    // runtime worker for the whole request (up to the 5s timeout), and the
-    // concurrent DoH probe below launches several at once - that starves the
-    // runtime and stalls unrelated connections (including CONNECT replies).
-    let body: Result<Value, String> = tokio::task::spawn_blocking(move || {
+    let url = doh_query_url(doh_address);
+    let host_owned = host.to_string();
+    // `DnsHttpClient.Query`: POST the wire query as `application/dns-message`
+    // and read the wire answer back. `ureq` is blocking: running it directly
+    // inside a task would occupy a runtime worker for the whole request (up to
+    // the 5s timeout), and the concurrent DoH probe launches several at once -
+    // that starves the runtime and stalls unrelated connections.
+    let body: Result<Vec<u8>, String> = tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 512];
+        let id = next_query_id();
+        let query = build_a_query_with_id(&host_owned, id, qtype, false, &mut buf)
+            .map_err(|e| e.to_string())?;
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
             .build();
         let agent: ureq::Agent = config.into();
-        let mut resp = agent.get(&url).call().map_err(|e| e.to_string())?;
-        let text = resp
-            .body_mut()
-            .read_to_string()
+        let mut resp = agent
+            .post(&url)
+            .header("Content-Type", "application/dns-message")
+            .header("Accept", "application/dns-message")
+            .send(query)
             .map_err(|e| e.to_string())?;
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        resp.body_mut().read_to_vec().map_err(|e| e.to_string())
     })
     .await
     .unwrap_or_else(|e| Err(format!("doh task failed: {e}")));
-    let (ips, min_ttl) = match body {
-        Ok(v) => parse_doh_answer(&v, qtype),
+    let ips = match body {
+        Ok(bytes) => match parse_a_response(&bytes, qtype) {
+            Ok(answer) => answer.ips,
+            Err(e) => {
+                log::warn!("DoH response parse failed for {}: {}", host, e);
+                Vec::new()
+            }
+        },
         Err(e) => {
             log::warn!("DoH resolve failed for {}: {}", host, e);
-            (Vec::new(), 0)
+            Vec::new()
         }
     };
-    let ttl = cache_ttl(&key.1, min_ttl);
-    cache_put(key, &ips, ttl, false);
+    cache_put(key, &ips, CACHE_TTL_CAP, false);
     ips
 }
 
-/// Answers of the requested family plus the smallest TTL they carry, from a DoH
-/// JSON response.
-fn parse_doh_answer(v: &Value, qtype: QType) -> (Vec<IpAddr>, u32) {
-    let Some(answers) = v.get("Answer").and_then(|a| a.as_array()) else {
-        return (Vec::new(), 0);
+/// `NetworkTestService.TestDNSOverHttpsAsync`: the speed probe talks to the
+/// JSON API (`{server}?name=...&type=A`) with a 3s `HttpClient.Timeout`, not to
+/// the resolver's wire-format client.
+async fn doh_probe(host: &str, doh_address: &str) -> bool {
+    let url = format!("{}?name={}&type={}", doh_address, host, QType::A.url_name());
+    let body: Result<String, String> = tokio::task::spawn_blocking(move || {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .build();
+        let agent: ureq::Agent = config.into();
+        let mut resp = agent.get(&url).call().map_err(|e| e.to_string())?;
+        resp.body_mut().read_to_string().map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("doh task failed: {e}")));
+    let Ok(text) = body else {
+        return false;
     };
-    let mut ips = Vec::new();
-    let mut min_ttl = u32::MAX;
-    for a in answers {
-        if a.get("type").and_then(|t| t.as_i64()) != Some(i64::from(qtype.code())) {
-            continue;
-        }
-        if let Some(ip) = a
-            .get("data")
-            .and_then(|d| d.as_str())
-            .and_then(|d| d.parse::<IpAddr>().ok())
-        {
-            ips.push(ip);
-        }
-        if let Some(ttl) = a.get("TTL").and_then(|t| t.as_u64()) {
-            min_ttl = min_ttl.min(u32::try_from(ttl).unwrap_or(u32::MAX));
-        }
-    }
-    let min_ttl = if min_ttl == u32::MAX { 0 } else { min_ttl };
-    (ips, min_ttl)
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    !parse_doh_json_ips(&value, QType::A).is_empty()
+}
+
+/// Addresses of the requested family in a JSON API response
+/// (`DnsQueryJsonResponse.GetAddresses`).
+fn parse_doh_json_ips(v: &Value, qtype: QType) -> Vec<IpAddr> {
+    v.get("Answer")
+        .and_then(|a| a.as_array())
+        .map(|answers| {
+            answers
+                .iter()
+                .filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(i64::from(qtype.code())))
+                .filter_map(|a| {
+                    a.get("data")
+                        .and_then(|d| d.as_str())
+                        .and_then(|d| d.parse::<IpAddr>().ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Resolve via plain UDP DNS query (or system resolver when no server).
@@ -1243,7 +1265,7 @@ fn dns_query_udp_once(
     let mut buf = [0u8; 4096];
     let id = next_query_id();
     let packet =
-        build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
+        build_a_query_with_id(host, id, qtype, true, &mut buf).map_err(DnsAttemptError::Fatal)?;
     let target = std::net::SocketAddr::new(server, 53);
     sock.send_to(&packet, target).map_err(io_attempt_error)?;
     let (n, _) = sock.recv_from(&mut buf).map_err(io_attempt_error)?;
@@ -1279,7 +1301,8 @@ fn dns_query_tcp_once(
     use std::net::TcpStream;
     let mut buf = [0u8; 512];
     let id = next_query_id();
-    let query = build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
+    let query =
+        build_a_query_with_id(host, id, qtype, true, &mut buf).map_err(DnsAttemptError::Fatal)?;
     let mut packet = Vec::with_capacity(query.len() + 2);
     packet.extend_from_slice(&(query.len() as u16).to_be_bytes());
     packet.extend_from_slice(query);
@@ -1309,11 +1332,13 @@ fn dns_query_tcp_once(
     parse_a_response(&response, qtype).map_err(DnsAttemptError::Fatal)
 }
 
-/// Build a DNS query packet for the requested record type.
+/// Build a DNS query packet for the requested record type. `with_edns` adds
+/// the DnsClient-style OPT record (the original's DoH client sends none).
 fn build_a_query_with_id<'a>(
     host: &str,
     id: u16,
     qtype: QType,
+    with_edns: bool,
     buf: &'a mut [u8],
 ) -> Result<&'a [u8], String> {
     let mut w = 0usize;
@@ -1339,8 +1364,8 @@ fn build_a_query_with_id<'a>(
     w += 1; // NSCOUNT
     buf[w] = 0x00;
     w += 1;
-    buf[w] = 0x01;
-    w += 1; // ARCOUNT=1 (OPT)
+    buf[w] = if with_edns { 0x01 } else { 0x00 };
+    w += 1; // ARCOUNT (1 when EDNS0 is used)
     for label in host.split('.') {
         if w >= buf.len() {
             return Err("packet too large".into());
@@ -1370,29 +1395,32 @@ fn build_a_query_with_id<'a>(
     buf[w] = 0x01;
     w += 1; // QCLASS=IN
 
-    // EDNS0 OPT: the original's requests advertise a 4096-byte UDP payload and
-    // leave DO unset (root NAME, TYPE=41, CLASS=4096, TTL=0, no RDATA).
-    if w + 11 > buf.len() {
-        return Err("packet too large".into());
-    }
-    buf[w] = 0x00;
-    w += 1; // NAME root
-    buf[w] = 0x00;
-    w += 1;
-    buf[w] = 0x29;
-    w += 1; // TYPE=OPT
-    buf[w] = 0x10;
-    w += 1;
-    buf[w] = 0x00;
-    w += 1; // CLASS=4096
-    for _ in 0..4 {
+    if with_edns {
+        // EDNS0 OPT: the original's DnsClient requests advertise a 4096-byte
+        // UDP payload and leave DO unset (root NAME, TYPE=41, CLASS=4096,
+        // TTL=0, no RDATA).
+        if w + 11 > buf.len() {
+            return Err("packet too large".into());
+        }
         buf[w] = 0x00;
-        w += 1; // TTL=0
+        w += 1; // NAME root
+        buf[w] = 0x00;
+        w += 1;
+        buf[w] = 0x29;
+        w += 1; // TYPE=OPT
+        buf[w] = 0x10;
+        w += 1;
+        buf[w] = 0x00;
+        w += 1; // CLASS=4096
+        for _ in 0..4 {
+            buf[w] = 0x00;
+            w += 1; // TTL=0
+        }
+        buf[w] = 0x00;
+        w += 1;
+        buf[w] = 0x00;
+        w += 1; // RDLENGTH=0
     }
-    buf[w] = 0x00;
-    w += 1;
-    buf[w] = 0x00;
-    w += 1; // RDLENGTH=0
     Ok(&buf[..w])
 }
 
@@ -1480,25 +1508,26 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
     })
 }
 
-/// Percent-encode a hostname for a DoH URL query.
-fn urlencoding(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
+/// `DnsHttpClient` posts to `HttpClient.BaseAddress` with the request path
+/// replaced by `DnsHttpClientOptions.Path` (`/dns-query`): the configured
+/// endpoint only contributes scheme, host and port.
+fn doh_query_url(doh_address: &str) -> String {
+    let (scheme, rest) = doh_address
+        .split_once("://")
+        .unwrap_or(("https", doh_address));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    format!("{scheme}://{authority}/dns-query")
 }
 
-/// Measure latency of resolving a host via the given DoH endpoint.
+/// `TestDNSOverHttpsAsync`: a JSON query with a 3s timeout; a failed probe is
+/// `None` (`GetValidDNSAsync` treats it as invalid).
 pub async fn doh_latency(host: &str, doh_address: &str) -> Option<u128> {
     let start = Instant::now();
-    let _ = resolve_doh(host, doh_address).await;
-    Some(start.elapsed().as_millis())
+    if doh_probe(host, doh_address).await {
+        Some(start.elapsed().as_millis())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1712,7 +1741,7 @@ mod tests {
     #[test]
     fn a_query_packet_carries_the_requested_type() {
         let mut buf = [0u8; 256];
-        let a = build_a_query_with_id("www.example.com", 1, QType::A, &mut buf).unwrap();
+        let a = build_a_query_with_id("www.example.com", 1, QType::A, true, &mut buf).unwrap();
         // header(12) + labels+root(17) + QTYPE/QCLASS(4) + OPT(11).
         assert_eq!(a.len(), 33 + 11);
         assert_eq!(&a[10..12], &[0x00, 0x01]); // ARCOUNT=1 (OPT)
@@ -1723,8 +1752,14 @@ mod tests {
             &[0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
         let mut buf = [0u8; 256];
-        let aaaa = build_a_query_with_id("www.example.com", 1, QType::Aaaa, &mut buf).unwrap();
+        let aaaa =
+            build_a_query_with_id("www.example.com", 1, QType::Aaaa, true, &mut buf).unwrap();
         assert_eq!(&aaaa[29..31], &[0x00, 0x1C]); // QTYPE=AAAA
+                                                  // The original's DoH client (Ae.Dns) sends no OPT record.
+        let mut buf = [0u8; 256];
+        let bare = build_a_query_with_id("www.example.com", 1, QType::A, false, &mut buf).unwrap();
+        assert_eq!(bare.len(), 33);
+        assert_eq!(&bare[10..12], &[0x00, 0x00]); // ARCOUNT=0
     }
 
     /// `GetDohAddres`: blank or non-absolute values fall back to the built-in
@@ -1830,33 +1865,43 @@ mod tests {
         assert!(cache_get(&aaaa).is_none());
     }
 
+    /// `DnsHttpClient` posts to the base address with the path replaced by
+    /// `DnsHttpClientOptions.Path` (`/dns-query`).
     #[test]
-    fn parse_doh_answer_takes_the_lowest_a_record_ttl() {
+    fn doh_posts_to_dns_query_like_the_original_client() {
+        assert_eq!(
+            doh_query_url("https://doh.pub/resolve"),
+            "https://doh.pub/dns-query"
+        );
+        assert_eq!(
+            doh_query_url("https://101.6.6.6:8443/resolve"),
+            "https://101.6.6.6:8443/dns-query"
+        );
+        assert_eq!(
+            doh_query_url("https://dns.google/resolve?x=1"),
+            "https://dns.google/dns-query"
+        );
+    }
+
+    /// 测速探针走 JSON API：只取所查询族的地址（`DnsQueryJsonResponse`）。
+    #[test]
+    fn the_json_probe_takes_only_the_asked_family() {
         let v: Value = serde_json::from_str(
             r#"{"Status":0,"Answer":[
                 {"name":"a.test","type":1,"TTL":300,"data":"1.2.3.4"},
-                {"name":"a.test","type":28,"TTL":10,"data":"::1"},
-                {"name":"a.test","type":1,"TTL":90,"data":"5.6.7.8"}]}"#,
+                {"name":"a.test","type":28,"TTL":10,"data":"::1"}]}"#,
         )
         .unwrap();
-        // 只取 A 记录（type=1）：AAAA 既不计入地址，也不参与最小 TTL。
         assert_eq!(
-            parse_doh_answer(&v, QType::A),
-            (
-                vec![IpAddr::from([1, 2, 3, 4]), IpAddr::from([5, 6, 7, 8])],
-                90
-            )
+            parse_doh_json_ips(&v, QType::A),
+            vec![IpAddr::from([1, 2, 3, 4])]
         );
-        // 同一份报文按 AAAA 解析只取 type=28 的记录（DoH 响应按端点缓存，
-        // 键含查询类型，两族结果不得互相顶替）。
         assert_eq!(
-            parse_doh_answer(&v, QType::Aaaa),
-            (vec!["::1".parse::<IpAddr>().unwrap()], 10)
+            parse_doh_json_ips(&v, QType::Aaaa),
+            vec!["::1".parse::<IpAddr>().unwrap()]
         );
-
         let no_answer: Value = serde_json::from_str(r#"{"Status":2}"#).unwrap();
-        assert_eq!(parse_doh_answer(&no_answer, QType::A), (Vec::new(), 0));
-        assert_eq!(parse_doh_answer(&no_answer, QType::Aaaa), (Vec::new(), 0));
+        assert!(parse_doh_json_ips(&no_answer, QType::A).is_empty());
     }
 
     /// 进程内日志捕获：“DoH 全失败回落明文时必须打 warn”这条要求的可验证出口。
@@ -1887,27 +1932,88 @@ mod tests {
         });
     }
 
-    /// 一次性本地 DoH stub（HTTP + JSON），返回它的地址；每个测试用随机端口，
-    /// 故两个测试的缓存键互不干扰。
-    async fn doh_stub(answer: &'static str) -> String {
+    /// 本地 DoH stub（RFC 8484 线格式）：读取 POST 的查询报文，按 QTYPE 选择
+    /// A/AAAA 记录集，返回二进制 `application/dns-message` 响应；同时统计实际
+    /// 到达的请求数，供缓存命中测试使用。每个测试用随机端口，缓存键互不干扰。
+    async fn spawn_doh_wire(
+        aaaa: &'static [(u32, u16, &'static [u8])],
+        a: &'static [(u32, u16, &'static [u8])],
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let body = answer.as_bytes();
+                counter.fetch_add(1, Ordering::Relaxed);
+                let mut buf = Vec::new();
+                let mut head_end = None;
+                let mut content_len = 0usize;
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if head_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| {
+                            w[0] == b'\r' && w[1] == b'\n' && w[2] == b'\r' && w[3] == b'\n'
+                        }) {
+                            head_end = Some(pos + 4);
+                            content_len = String::from_utf8_lossy(&buf[..pos])
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                        }
+                    }
+                    if let Some(end) = head_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let qtype = head_end
+                    .and_then(|end| {
+                        let body = buf.get(end..end + content_len)?;
+                        (body.len() >= 4).then(|| {
+                            u16::from_be_bytes([body[body.len() - 4], body[body.len() - 3]])
+                        })
+                    })
+                    .unwrap_or(1);
+                let records = if qtype == 28 { aaaa } else { a };
+                let response = response_with(records);
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
                 );
                 let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(body).await;
+                let _ = sock.write_all(&response).await;
                 let _ = sock.flush().await;
             }
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), hits)
+    }
+
+    async fn doh_stub(
+        aaaa: &'static [(u32, u16, &'static [u8])],
+        a: &'static [(u32, u16, &'static [u8])],
+    ) -> String {
+        spawn_doh_wire(aaaa, a).await.0
+    }
+
+    /// Like `doh_stub`, but hands back the request counter so a test can tell a
+    /// cache hit from a live query.
+    async fn counted_doh_stub(
+        aaaa: &'static [(u32, u16, &'static [u8])],
+        a: &'static [(u32, u16, &'static [u8])],
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        spawn_doh_wire(aaaa, a).await
     }
 
     /// `use_doh=true` 时 DoH 在明文之前被采用：`System Default` 一定能把
@@ -1915,10 +2021,7 @@ mod tests {
     /// DoH 优先（旧的“明文优先”实现会返回 127.0.0.1）。
     #[tokio::test]
     async fn doh_answers_first_even_when_plain_dns_could_answer() {
-        let doh = doh_stub(
-            r#"{"Status":0,"Answer":[{"name":"localhost","type":1,"TTL":60,"data":"203.0.113.7"}]}"#,
-        )
-        .await;
+        let doh = doh_stub(&[], &[(60, 1, &[203, 0, 113, 7])]).await;
         let ips = resolve_a("localhost", "System Default", true, &doh).await;
         assert_eq!(ips, vec![IpAddr::from([203, 0, 113, 7])]);
     }
@@ -1930,7 +2033,7 @@ mod tests {
     async fn every_doh_endpoint_failing_falls_back_to_plain_dns_with_a_warning() {
         install_capture();
         let host = "no-such-host-for-dns-a6f3.invalid";
-        let doh = doh_stub(r#"{"Status":2}"#).await;
+        let doh = doh_stub(&[], &[]).await;
         let ips = resolve_a(host, "System Default", true, &doh).await;
         let logged = CAPTURED.lock().unwrap().clone();
         assert!(
@@ -1942,42 +2045,11 @@ mod tests {
         assert_eq!(ips, resolve_a(host, "System Default", false, "").await);
     }
 
-    /// Like `doh_stub`, but counts the requests that actually reached it, so a
-    /// test can tell a cache hit from a live query.
-    async fn counted_doh_stub(
-        answer: &'static str,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = hits.clone();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::Relaxed);
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let body = answer.as_bytes();
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(body).await;
-                let _ = sock.flush().await;
-            }
-        });
-        (format!("http://{addr}"), hits)
-    }
-
     /// “缓存只做先手、不阻断实时查询”：缓存命中时不发请求；拨号层在缓存端点
     /// 全部失败后走 `resolve_a_live`，必须真正再问一次端点（并把答案写回缓存）。
     #[tokio::test]
     async fn the_live_query_bypasses_a_fresh_doh_cache_entry() {
-        let (doh, hits) = counted_doh_stub(
-            r#"{"Status":0,"Answer":[{"name":"live.test","type":1,"TTL":60,"data":"203.0.113.9"}]}"#,
-        )
-        .await;
+        let (doh, hits) = counted_doh_stub(&[], &[(60, 1, &[203, 0, 113, 9])]).await;
         let cached = resolve_doh_typed("live.test", &doh, QType::A, true).await;
         assert_eq!(cached, vec![IpAddr::from([203, 0, 113, 9])]);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
@@ -2000,10 +2072,7 @@ mod tests {
     /// 不再触达端点。
     #[tokio::test]
     async fn an_aaaa_fallback_is_cached_under_the_aaaa_key() {
-        let (doh, hits) = counted_doh_stub(
-            r#"{"Status":0,"Answer":[{"name":"aaaa.test","type":1,"TTL":60,"data":"203.0.113.11"}]}"#,
-        )
-        .await;
+        let (doh, hits) = counted_doh_stub(&[], &[(60, 1, &[203, 0, 113, 11])]).await;
         let first = resolve_doh_typed("aaaa.test", &doh, QType::Aaaa, true).await;
         assert_eq!(first, vec![IpAddr::from([203, 0, 113, 11])]);
         // AAAA 查询与 A 回退各一次。
@@ -2016,7 +2085,12 @@ mod tests {
     #[tokio::test]
     async fn dual_stack_doh_stops_after_a_successful_aaaa_answer() {
         let (doh, hits) = counted_doh_stub(
-            r#"{"Status":0,"Answer":[{"type":28,"TTL":60,"data":"2001:db8::9"}]}"#,
+            &[(
+                60,
+                28,
+                &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
+            )],
+            &[],
         )
         .await;
         let host = "dual-stack-doh.test";
@@ -2030,10 +2104,7 @@ mod tests {
 
     #[tokio::test]
     async fn dual_stack_doh_returns_the_a_fallback_once() {
-        let (doh, hits) = counted_doh_stub(
-            r#"{"Status":0,"Answer":[{"type":1,"TTL":60,"data":"203.0.113.12"}]}"#,
-        )
-        .await;
+        let (doh, hits) = counted_doh_stub(&[], &[(60, 1, &[203, 0, 113, 12])]).await;
         let host = "dual-stack-fallback.test";
         let expected = vec![IpAddr::from([203, 0, 113, 12])];
         for (use_cache, requests) in [(true, 2), (true, 2), (false, 4)] {
