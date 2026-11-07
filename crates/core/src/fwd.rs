@@ -291,16 +291,28 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
 /// The upstream dial sequence both TLS entry points share: the CONNECT tunnel
 /// (`handle_connect`) and the DNS-interception bare tunnel (`handle_steered_tunnel`).
 ///
-/// `TunnelMiddleware.GetUpstreamEndPointsAsync` is the model: an IP literal is
-/// dialled as it is, a host the manifest matches is resolved through the
-/// configured DoH chain, and every other host is handed to the OS resolver. The
-/// manifest's `IPAddress`/`ForwardDestination` are **not** consulted on this
-/// path - they belong to the HTTP forwarding pipeline - and the second-level
-/// agent is not used either (the middleware opens a raw socket). `None` means
-/// the whole sequence failed.
+/// `TunnelMiddleware.GetUpstreamEndPointsAsync` is the model for the direct
+/// path: an IP literal is dialled as it is, a host the manifest matches is
+/// resolved through the configured DoH chain, and every other host is handed to
+/// the OS resolver. The manifest's `IPAddress`/`ForwardDestination` are **not**
+/// consulted on this path - they belong to the HTTP forwarding pipeline.
+///
+/// A configured second-level agent still carries the tunnel itself (user
+/// ruling keeps that deviation; the middleware opens a raw socket instead). Its
+/// target is the requested host, as on the MITM leg. `None` means every dial
+/// failed.
 async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<TcpStream> {
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
+    if let Some(agent) = agent_config(&cfg) {
+        rt.send_log(format!(
+            "[TUNNEL] {host}:{port} via agent {}://{}:{}",
+            agent.proxy_type.as_scheme(),
+            agent.host,
+            agent.port
+        ));
+        return dial_upstream(&cfg, &[], host, port).await;
+    }
     // `IPAddress.TryParse` -> `IPEndPoint`: the literal is dialled directly.
     if let Ok(ip) = host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, port);
@@ -924,8 +936,8 @@ async fn connect_agent(
 /// manifest's `fake_server_name`). That is the name the original hands over
 /// (`context.DnsEndPoint.Host`, its `ConnectThroughProxyAsync` sends
 /// `CONNECT {DnsEndPoint.Host}:{port}`), so that leg matches the original. The
-/// bare tunnel does not use this helper: `TunnelMiddleware` opens a raw socket
-/// and never consults the agent.
+/// bare tunnel calls this helper only while the second-level agent is
+/// configured (user ruling), handing over the requested host.
 pub(crate) async fn dial_upstream(
     cfg: &ProxySettings,
     addrs: &[SocketAddr],
