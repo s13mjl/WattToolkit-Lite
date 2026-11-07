@@ -1248,6 +1248,11 @@ impl ProxyManager {
         for t in g.tasks.drain(..) {
             t.abort();
         }
+        // The original's service host (and its `DnsDohAnalysisService`) is
+        // disposed on stop, closing the DoH clients; in-flight resolutions keep
+        // their cloned agents, but the cached ones release their connections
+        // at the same boundary.
+        crate::dns::clear_doh_agents();
         g.log_tx = None;
         g.running = false;
         g.mode = None;
