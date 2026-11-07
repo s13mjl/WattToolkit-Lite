@@ -368,7 +368,9 @@ fn qtypes_for(v6: bool) -> &'static [QType] {
 /// when the probe says the network is dual-stack), then A - both families land
 /// in the candidate list, so an unreachable IPv6 endpoint still falls through
 /// to IPv4 instead of failing the whole request. The system resolver is the
-/// last resort (original `dnsServers == null` branch).
+/// original's `dnsServers == null` branch: it is consulted only when no DNS
+/// server is configured at all (`System Default`), never as an extra fallback
+/// for a configured server the original would have given up on.
 async fn plain_then_system(host: &str, configured: Option<IpAddr>, v6: bool) -> Vec<IpAddr> {
     let mut ips = Vec::new();
     if v6 {
@@ -383,7 +385,7 @@ async fn plain_then_system(host: &str, configured: Option<IpAddr>, v6: bool) -> 
             .await
             .unwrap_or_default(),
     );
-    if !ips.is_empty() {
+    if !ips.is_empty() || configured.is_some() {
         return ips;
     }
     if v6 {

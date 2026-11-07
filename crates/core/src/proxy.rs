@@ -645,15 +645,20 @@ impl ProxyManager {
         }
         // Connect aliases and Redirect destinations are dialled, not intercepted:
         // answering them with the local address would make the proxy connect to
-        // itself. They are collected from the whole tree, because a child's alias
-        // is used exactly like its parent's.
-        let mut dial_targets: Vec<String> = Vec::new();
-        collect_dial_targets(&manifest, &mut dial_targets);
-        for target in &dial_targets {
-            let star = format!("*.{target}");
-            domains.retain(|p| p != target && p != &star);
-            let bare = target.strip_prefix("*.").unwrap_or(target.as_str());
-            hosts_entries.retain(|(h, _)| h.as_str() != target.as_str() && h.as_str() != bare);
+        // itself - but that can only happen while the dial may fall back to the
+        // system resolver (no DNS server configured). With a configured/DoH
+        // resolver the dial never reads the hosts file, so a self-alias (an
+        // entry whose ForwardDestination is its own match host, e.g. three
+        // Github items) stays accelerated exactly like the original.
+        if settings.proxy_master_dns.trim().parse::<IpAddr>().is_err() {
+            let mut dial_targets: Vec<String> = Vec::new();
+            collect_dial_targets(&manifest, &mut dial_targets);
+            for target in &dial_targets {
+                let star = format!("*.{target}");
+                domains.retain(|p| p != target && p != &star);
+                let bare = target.strip_prefix("*.").unwrap_or(target.as_str());
+                hosts_entries.retain(|(h, _)| h.as_str() != target.as_str() && h.as_str() != bare);
+            }
         }
         *g.domains.write().unwrap() = domains.clone();
         *g.manifest.write().unwrap() = manifest.clone();
