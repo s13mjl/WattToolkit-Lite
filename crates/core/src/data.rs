@@ -1,12 +1,11 @@
 //! Built-in acceleration project data and the acceleration scope filter.
 //!
 //! The built-in list mirrors the Steam and Github groups of the original's
-//! current manifest (`%LOCALAPPDATA%\Steam++\Plugins\Accelerator\LOCAL_ACCELERATE.json`),
-//! field for field: patterns, listen hosts, forwarding destination, fake SNI /
-//! User-Agent and the per-item checked state. The original loads the manifest
-//! from the official microservice API and rewrites that cache; this secondary
-//! development removes login and cannot rely on the live API, so this snapshot
-//! is the offline fallback.
+//! current manifest (the vendor API's `accelerator/projectgroups`, snapshot
+//! fetched 2026-11-07), field for field: patterns, listen hosts, forwarding
+//! destination, fake SNI / User-Agent and the per-item checked state. The
+//! runtime asks that API first and only falls back to this snapshot (or the
+//! original's own cache) when the request fails.
 //!
 //! Only the Steam and Github services are in scope. Upstream files a few
 //! third-party websites under those groups - YouTube cover images, Hugging
@@ -148,18 +147,6 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
             .checked(true)
             .children(vec![
                 Project::new(
-                    "43059edf-6291-4ac6-8d69-8446a3469b20",
-                    "Steam 讨论/留言 (IPv4)",
-                    29,
-                )
-                .domains("https://steamcommunity.com/comment;https://steamcommunity.com/forum;https://steamcommunity.com/discussions;https://steamcommunity.com/*/discussions;https://steamcommunity.com/tradingforum;https://steamcommunity.com/*/tradingforum;https://steamcommunity.com/eventcomments;https://steamcommunity.com/*/eventcomments;https://steamcommunity.com/chat/beginfileupload/")
-                .listen("steamcommunity.com;www.steamcommunity.com")
-                .forward("https://nl.mossimo.top/")
-                .sni("nl.mossimo.top")
-                .kind(ProxyType::ServerAccelerate)
-                .checked(true)
-                .done(),
-                Project::new(
                     "163eb6b7-9be6-4b62-86c8-90a981ac151b",
                     "Steam 讨论/留言 (IPv6)",
                     30,
@@ -215,80 +202,6 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
         .sni("store.cdn.queniuqe.com")
         .ignore_cert(false)
         .checked(false)
-        .children(vec![
-            Project::new(
-                "53556a54-d8d9-4e5b-870b-0303bd1a46d0",
-                "Steam 视频播放 修复项",
-                99,
-            )
-            .domains("https://video.st.dl.eccdnx.com")
-            .listen("video.st.dl.eccdnx.com")
-            .forward("video.cdn.queniuqe.com")
-            .kind(ProxyType::Redirect)
-            .ignore_cert(true)
-            .checked(false)
-            .done(),
-            Project::new(
-                "48619cb8-373d-413c-858b-7bc805544dd9",
-                "Steam 图片 修复项",
-                99,
-            )
-            .domains("https://shared.st.dl.eccdnx.com")
-            .listen("shared.st.dl.eccdnx.com")
-            .forward("shared.akamai.steamstatic.com")
-            .kind(ProxyType::Redirect)
-            .ignore_cert(true)
-            .checked(false)
-            .done(),
-            Project::new(
-                "adc98902-7fe5-47f1-9f3b-c09f653c19a7",
-                "Steam 静态资源 修复项",
-                99,
-            )
-            .domains("https://store.st.dl.eccdnx.com")
-            .listen("store.st.dl.eccdnx.com")
-            .forward("store.cdn.queniuqe.com")
-            .kind(ProxyType::Redirect)
-            .ignore_cert(true)
-            .checked(false)
-            .done(),
-            Project::new(
-                "f3ce179e-7de7-4bc9-a81b-a0e3fdfee372",
-                "Steam 头像 修复项",
-                99,
-            )
-            .domains("https://avatars.st.dl.eccdnx.com")
-            .listen("avatars.st.dl.eccdnx.com")
-            .forward("avatars.akamai.steamstatic.com")
-            .kind(ProxyType::Redirect)
-            .ignore_cert(true)
-            .checked(false)
-            .done(),
-            Project::new(
-                "ec118c6d-4733-4cc9-b727-2258037e2418",
-                "Steam 媒体 修复项",
-                99,
-            )
-            .domains("https://media.st.dl.eccdnx.com")
-            .listen("media.st.dl.eccdnx.com")
-            .forward("media.cdn.queniuqe.com")
-            .kind(ProxyType::Redirect)
-            .ignore_cert(true)
-            .checked(false)
-            .done(),
-            Project::new(
-                "245eeba0-0c25-4630-b17a-4eee2acad14e",
-                "Steam 图片 修复项2",
-                99,
-            )
-            .domains("https://clan.st.dl.eccdnx.com")
-            .listen("clan.st.dl.eccdnx.com")
-            .forward("clan.cdn.queniuqe.com")
-            .kind(ProxyType::Redirect)
-            .ignore_cert(true)
-            .checked(false)
-            .done(),
-        ])
         .done(),
     ];
 
