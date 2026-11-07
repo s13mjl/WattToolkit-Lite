@@ -1958,14 +1958,16 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
-/// A response body that produces no bytes for this long is treated as dead.
+/// A body that produces no bytes for this long is treated as dead.
 ///
-/// A censored GitHub edge can send the response head (and sometimes a first
-/// 32 KiB) and then stop forwarding. Without an idle bound the client hangs
-/// until its own timeout and the proxy never re-races another edge; closing the
-/// connection lets the client retry, and the retry goes through the endpoint
-/// fallback again.
-const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// `HttpReverseProxyMiddleware` builds its `ForwarderRequestConfig` without an
+/// `ActivityTimeout`, so YARP keeps its 100-second default: a forward that moves
+/// no bytes in either direction for that long is cancelled. This idle bound
+/// reproduces it. A censored GitHub edge that sends the response head (and
+/// sometimes a first 32 KiB) and then stops is therefore cut after 100 s instead
+/// of hanging forever; closing the connection lets the client retry, and the
+/// retry goes through the endpoint fallback again.
+const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
 
 async fn read_body<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> Result<usize, ()> {
     tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read(buf))
