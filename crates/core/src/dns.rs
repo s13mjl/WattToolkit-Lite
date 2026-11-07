@@ -580,6 +580,16 @@ pub async fn is_support_ipv6() -> bool {
             IPV6_PROBE_RETRIES,
         ) {
             Ok(answer) => answer.ips.contains(&server),
+            // `UseTcpFallback` (the default) also applies to this client.
+            Err(DnsQueryError::Truncated) => dns_query_tcp_with(
+                dns_const::IPV6_TEST_DOMAIN,
+                server,
+                QType::Aaaa,
+                IPV6_PROBE_TIMEOUT,
+                IPV6_PROBE_RETRIES,
+            )
+            .map(|answer| answer.ips.contains(&server))
+            .unwrap_or(false),
             Err(e) => {
                 log::debug!("[dns] IPv6 support probe failed: {e:?}");
                 false
@@ -1182,31 +1192,27 @@ fn dns_query_udp_once(
         build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
     let target = std::net::SocketAddr::new(server, 53);
     sock.send_to(&packet, target).map_err(io_attempt_error)?;
-    let id_bytes = id.to_be_bytes();
-    let deadline = Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(DnsAttemptError::Transient("dns timeout".into()));
-        }
-        match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
-                if n >= 2 && buf[0] == id_bytes[0] && buf[1] == id_bytes[1] {
-                    // `ProcessResponseMessage` checks the TC flag before
-                    // anything else, including the RCODE.
-                    if buf[2] & 0x02 != 0 {
-                        return Err(DnsAttemptError::Truncated);
-                    }
-                    let rcode = u16::from(buf[3] & 0x0F);
-                    if rcode != 0 {
-                        return Err(DnsAttemptError::Response(rcode));
-                    }
-                    return parse_a_response(&buf[..n], qtype).map_err(DnsAttemptError::Fatal);
-                }
-            }
-            Err(e) => return Err(io_attempt_error(e)),
-        }
+    let (n, _) = sock.recv_from(&mut buf).map_err(io_attempt_error)?;
+    // `HandleDnsResponeParseException`: a malformed datagram that fits in 512
+    // bytes is treated as a truncation and retried over TCP.
+    if n < 12 {
+        return Err(DnsAttemptError::Truncated);
     }
+    // `ValidateResponse` runs right after the parse: the first datagram is the
+    // response, and a different XID throws so the query is retried.
+    let id_bytes = id.to_be_bytes();
+    if buf[0] != id_bytes[0] || buf[1] != id_bytes[1] {
+        return Err(DnsAttemptError::Transient("dns xid mismatch".into()));
+    }
+    // `ProcessResponseMessage` checks the TC flag before the RCODE.
+    if buf[2] & 0x02 != 0 {
+        return Err(DnsAttemptError::Truncated);
+    }
+    let rcode = u16::from(buf[3] & 0x0F);
+    if rcode != 0 {
+        return Err(DnsAttemptError::Response(rcode));
+    }
+    parse_a_response(&buf[..n], qtype).map_err(DnsAttemptError::Fatal)
 }
 
 fn dns_query_tcp_once(
@@ -1237,7 +1243,7 @@ fn dns_query_tcp_once(
     sock.read_exact(&mut response).map_err(io_attempt_error)?;
     let id_bytes = id.to_be_bytes();
     if response[0] != id_bytes[0] || response[1] != id_bytes[1] {
-        return Err(DnsAttemptError::Fatal("dns xid mismatch".into()));
+        return Err(DnsAttemptError::Transient("dns xid mismatch".into()));
     }
     if response[2] & 0x02 != 0 {
         return Err(DnsAttemptError::Fatal("truncated tcp response".into()));
