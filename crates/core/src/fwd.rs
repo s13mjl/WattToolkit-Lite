@@ -334,6 +334,28 @@ async fn dial_tunnel_upstream(host: &str, port: u16, rt: &FwdRuntime) -> Option<
         .await;
         rt.send_log(format!("[TUNNEL] {host}:{port} resolved to {ips:?}"));
         let addrs = http1::candidate_endpoints(&[], port, &ips);
+        if let Some(stream) = http1::connect_upstream(&addrs).await {
+            return Some(stream);
+        }
+        // `DnsDohAnalysisDomainIpAsync` runs its live query lazily, only after
+        // every cached answer has been consumed - here, after the cached
+        // endpoints failed to connect. Ask again before giving up.
+        let live = dns::resolve_a_live(
+            host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
+        let fresh: Vec<IpAddr> = live.into_iter().filter(|ip| !ips.contains(ip)).collect();
+        rt.send_log(format!(
+            "[TUNNEL] {host}:{port} live DNS gave {} new endpoints",
+            fresh.len()
+        ));
+        if fresh.is_empty() {
+            return None;
+        }
+        let addrs = http1::candidate_endpoints(&[], port, &fresh);
         return http1::connect_upstream(&addrs).await;
     }
     // `TcpClient.ConnectAsync(new DnsEndPoint(host, port))`: the OS resolver.
@@ -4952,13 +4974,16 @@ async fn dial_forward_upstream(
     upstream
 }
 
-/// Dial the plain-HTTP upstream in the original's endpoint order: the manifest
-/// addresses and the entry's `ForwardDestination` answers first
-/// (`GetIPEndPointsAsync` L352-L363), then the requested host's own answers -
-/// that last lookup only runs after every alias endpoint failed, exactly like
-/// the lazy enumeration in `ConnectCallback`. The requested host is only ever
-/// resolved here, so the unmatched-host rules in `dial_forward_upstream` keep
-/// judging the host the client asked for.
+/// Dial the plain-HTTP upstream in the original's endpoint order.
+///
+/// `DnsDohAnalysisDomainIpAsync` yields its cached answers first and runs the
+/// live query only when the enumeration advances past them - after every cached
+/// endpoint failed to connect - and `GetIPEndPointsAsync` lists the alias
+/// (`ForwardDestination`) answers before the requested host's. The stages below
+/// follow that order: alias live, host cached, host live; without an alias the
+/// cached host answers were the first attempt, so only its live query remains.
+/// The requested host is only ever resolved here, so the unmatched-host rules
+/// in `dial_forward_upstream` keep judging the host the client asked for.
 #[allow(clippy::too_many_arguments)]
 async fn dial_http_upstream(
     cfg: &ProxySettings,
@@ -4983,36 +5008,116 @@ async fn dial_http_upstream(
         rt,
     )
     .await;
-    if upstream.is_none() && !agent_on && connect_host != host {
-        // `dnsEndPoint` is the requested host's `DnsEndPoint`; the alias answers
-        // were the earlier sequence of the same enumeration.
-        let host_ips = dns::resolve_a(
+    if upstream.is_some() || agent_on {
+        return upstream;
+    }
+    if connect_host != host {
+        upstream = dial_resolved(
+            cfg,
+            connect_host,
+            true,
             host,
+            port,
+            tried_ips,
+            system_ips,
+            accelerated,
+            agent_on,
+            rt,
+        )
+        .await;
+        if upstream.is_some() {
+            return upstream;
+        }
+        upstream = dial_resolved(
+            cfg,
+            host,
+            false,
+            host,
+            port,
+            tried_ips,
+            system_ips,
+            accelerated,
+            agent_on,
+            rt,
+        )
+        .await;
+        if upstream.is_some() {
+            return upstream;
+        }
+    }
+    if accelerated || connect_host != host {
+        upstream = dial_resolved(
+            cfg,
+            host,
+            true,
+            host,
+            port,
+            tried_ips,
+            system_ips,
+            accelerated,
+            agent_on,
+            rt,
+        )
+        .await;
+    }
+    upstream
+}
+
+/// Resolve `name` (cached or live) and dial the endpoints not tried yet.
+#[allow(clippy::too_many_arguments)]
+async fn dial_resolved(
+    cfg: &ProxySettings,
+    name: &str,
+    live: bool,
+    host: &str,
+    port: u16,
+    tried_ips: &mut Vec<IpAddr>,
+    system_ips: &[IpAddr],
+    accelerated: bool,
+    agent_on: bool,
+    rt: &FwdRuntime,
+) -> Option<TcpStream> {
+    let ips = if live {
+        dns::resolve_a_live(
+            name,
             &cfg.proxy_master_dns,
             cfg.use_doh,
             &cfg.custom_doh_address,
         )
-        .await;
-        let fresh = fresh_host_endpoints(&host_ips, tried_ips, port);
-        rt.send_log(format!(
-            "[HTTP] alias {connect_host} failed, retrying {host} ({} new endpoints)",
-            fresh.len()
-        ));
-        if !fresh.is_empty() {
-            upstream = dial_forward_upstream(
-                cfg,
-                &fresh,
-                system_ips,
-                accelerated,
-                agent_on,
-                host,
-                port,
-                rt,
-            )
-            .await;
-        }
+        .await
+    } else {
+        dns::resolve_a(
+            name,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await
+    };
+    let fresh = fresh_host_endpoints(&ips, tried_ips, port);
+    rt.send_log(format!(
+        "[HTTP] {} {name} gave {} new endpoints",
+        if live {
+            "live DNS for"
+        } else {
+            "cached DNS for"
+        },
+        fresh.len()
+    ));
+    if fresh.is_empty() {
+        return None;
     }
-    upstream
+    dial_forward_upstream(
+        cfg,
+        &fresh,
+        system_ips,
+        accelerated,
+        agent_on,
+        host,
+        port,
+        rt,
+    )
+    .await
 }
 
 /// The requested host's answers that neither the manifest nor the alias attempt

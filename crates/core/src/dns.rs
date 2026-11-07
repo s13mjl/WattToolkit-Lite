@@ -286,6 +286,33 @@ fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration) {
 /// below is the deliberate exception - it asks the original's own test domain,
 /// because that is exactly how the original decides `isIPv6`.
 pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> Vec<IpAddr> {
+    resolve_a_with(host, dns, use_doh, doh_address, true).await
+}
+
+/// Cache-bypassing resolution for the second attempt of a dial sequence.
+///
+/// `DnsDohAnalysisDomainIpAsync` yields its cached answers and only then runs
+/// the live query - lazily, when the enumeration advances past them, i.e. after
+/// every cached endpoint failed to connect (`DnsDohAnalysisService` L175-L209).
+/// The dialling legs reproduce that by asking again through this function once
+/// the cached candidate list is exhausted; the live answer is written back to
+/// the cache exactly as the original does.
+pub async fn resolve_a_live(
+    host: &str,
+    dns: &str,
+    use_doh: bool,
+    doh_address: &str,
+) -> Vec<IpAddr> {
+    resolve_a_with(host, dns, use_doh, doh_address, false).await
+}
+
+async fn resolve_a_with(
+    host: &str,
+    dns: &str,
+    use_doh: bool,
+    doh_address: &str,
+    use_cache: bool,
+) -> Vec<IpAddr> {
     let configured = parse_servers(dns);
     // `DomainResolver.isIpv6` only becomes true when the HTTPS reverse proxy
     // listener setup ran `CheckIpv6SupportAsync`; `ListenHttpProxy` (System /
@@ -309,7 +336,7 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
         let t0 = Instant::now();
         let mut ips = Vec::new();
         for qtype in qtypes.iter().copied() {
-            ips.extend(resolve_doh_typed(host, doh, qtype).await);
+            ips.extend(resolve_doh_typed(host, doh, qtype, use_cache).await);
         }
         if !ips.is_empty() {
             log::info!(
@@ -328,7 +355,7 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
         let t1 = Instant::now();
         let mut ips = Vec::new();
         for qtype in qtypes.iter().copied() {
-            ips.extend(race_doh(host, doh, qtype).await);
+            ips.extend(race_doh(host, doh, qtype, use_cache).await);
         }
         if !ips.is_empty() {
             log::info!(
@@ -342,11 +369,11 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
             "[dns] every DoH endpoint failed for {host} (configured {doh}, {:?}); falling back to plain DNS",
             t1.elapsed()
         );
-        let ips = plain_then_system(host, &configured, v6).await;
+        let ips = plain_then_system(host, &configured, v6, use_cache).await;
         log::warn!("[dns] plain-DNS fallback for {host} -> {} addrs", ips.len());
         return ips;
     }
-    let ips = plain_then_system(host, &configured, v6).await;
+    let ips = plain_then_system(host, &configured, v6, use_cache).await;
     log::info!("[dns] {host} -> {} addrs via plain DNS", ips.len());
     ips
 }
@@ -397,18 +424,23 @@ fn qtypes_for(v6: bool) -> &'static [QType] {
 /// `dnsServers == null` branch yields the **system resolver's** addresses first
 /// and only then queries the machine's DNS servers, so the stages run in that
 /// order here too.
-async fn plain_then_system(host: &str, configured: &[IpAddr], v6: bool) -> Vec<IpAddr> {
+async fn plain_then_system(
+    host: &str,
+    configured: &[IpAddr],
+    v6: bool,
+    use_cache: bool,
+) -> Vec<IpAddr> {
     if !configured.is_empty() {
         let mut ips = Vec::new();
         if v6 {
             ips.extend(
-                plain_lookup(host, configured, QType::Aaaa)
+                plain_lookup(host, configured, QType::Aaaa, use_cache)
                     .await
                     .unwrap_or_default(),
             );
         }
         ips.extend(
-            plain_lookup(host, configured, QType::A)
+            plain_lookup(host, configured, QType::A, use_cache)
                 .await
                 .unwrap_or_default(),
         );
@@ -416,21 +448,21 @@ async fn plain_then_system(host: &str, configured: &[IpAddr], v6: bool) -> Vec<I
     }
     let mut ips = Vec::new();
     if v6 {
-        ips.extend(resolve_udp_typed(host, None, QType::Aaaa).await);
+        ips.extend(resolve_udp_typed(host, None, QType::Aaaa, use_cache).await);
     }
-    ips.extend(resolve_udp_typed(host, None, QType::A).await);
+    ips.extend(resolve_udp_typed(host, None, QType::A, use_cache).await);
     if !ips.is_empty() {
         return ips;
     }
     if v6 {
         ips.extend(
-            plain_lookup(host, configured, QType::Aaaa)
+            plain_lookup(host, configured, QType::Aaaa, use_cache)
                 .await
                 .unwrap_or_default(),
         );
     }
     ips.extend(
-        plain_lookup(host, configured, QType::A)
+        plain_lookup(host, configured, QType::A, use_cache)
             .await
             .unwrap_or_default(),
     );
@@ -489,10 +521,15 @@ pub async fn is_support_ipv6() -> bool {
 /// configured servers they are asked in order and nothing else - the original's
 /// `dnsServers` branch never falls back to the machine's own servers; without
 /// one the machine's DNS servers answer (the `dnsServers == null` branch).
-async fn plain_lookup(host: &str, configured: &[IpAddr], qtype: QType) -> Option<Vec<IpAddr>> {
+async fn plain_lookup(
+    host: &str,
+    configured: &[IpAddr],
+    qtype: QType,
+    use_cache: bool,
+) -> Option<Vec<IpAddr>> {
     if !configured.is_empty() {
         for srv in configured {
-            let ips = resolve_udp_typed(host, Some(*srv), qtype).await;
+            let ips = resolve_udp_typed(host, Some(*srv), qtype, use_cache).await;
             log::debug!(
                 "[dns] plain lookup {host} ({}) via configured {srv} -> {ips:?}",
                 qtype.url_name()
@@ -504,7 +541,7 @@ async fn plain_lookup(host: &str, configured: &[IpAddr], qtype: QType) -> Option
         return None;
     }
     for srv in system_dns_servers() {
-        let ips = resolve_udp_typed(host, Some(srv), qtype).await;
+        let ips = resolve_udp_typed(host, Some(srv), qtype, use_cache).await;
         log::debug!(
             "[dns] plain lookup {host} ({}) via system {srv} -> {ips:?}",
             qtype.url_name()
@@ -519,7 +556,7 @@ async fn plain_lookup(host: &str, configured: &[IpAddr], qtype: QType) -> Option
 /// Race the known DoH endpoints other than `skip` - the configured one, which
 /// was already tried on its own - against `host`, and take the first non-empty
 /// answer.
-async fn race_doh(host: &str, skip: &str, qtype: QType) -> Vec<IpAddr> {
+async fn race_doh(host: &str, skip: &str, qtype: QType, use_cache: bool) -> Vec<IpAddr> {
     // Race every DoH endpoint concurrently, but cap the whole thing at 5s:
     // if none has answered by then (all blocked/timeout in CN), give up so the
     // caller can fall through to plain DNS instead of blocking for up to 50s
@@ -533,7 +570,7 @@ async fn race_doh(host: &str, skip: &str, qtype: QType) -> Vec<IpAddr> {
             }
             let host = host.to_string();
             tasks.push(tokio::spawn(async move {
-                resolve_doh_typed(&host, addr, qtype).await
+                resolve_doh_typed(&host, addr, qtype, use_cache).await
             }));
         }
         for t in tasks {
@@ -590,29 +627,43 @@ pub fn tcp_dns_servers(configured: &str) -> Vec<IpAddr> {
 /// Stays IPv4-only for callers that only want an A answer; `resolve_a` uses the
 /// typed variant below so the dual-stack probe can select AAAA.
 pub async fn resolve_doh(host: &str, doh_address: &str) -> Vec<IpAddr> {
-    resolve_doh_typed(host, doh_address, QType::A).await
+    resolve_doh_typed(host, doh_address, QType::A, true).await
 }
 
 /// `qtype` mirrors the original's `isIPv6` choice, including its fallback: an
 /// empty AAAA answer is retried as an A query on the same endpoint
 /// (`DnsDohAnalysisDomainIpAsync`).
-pub async fn resolve_doh_typed(host: &str, doh_address: &str, qtype: QType) -> Vec<IpAddr> {
-    let ips = doh_query_once(host, doh_address, qtype).await;
+pub async fn resolve_doh_typed(
+    host: &str,
+    doh_address: &str,
+    qtype: QType,
+    use_cache: bool,
+) -> Vec<IpAddr> {
+    let ips = doh_query_once(host, doh_address, qtype, use_cache).await;
     if !ips.is_empty() || qtype == QType::A {
         return ips;
     }
-    doh_query_once(host, doh_address, QType::A).await
+    doh_query_once(host, doh_address, QType::A, use_cache).await
 }
 
-/// One cached DoH query on a single endpoint.
-async fn doh_query_once(host: &str, doh_address: &str, qtype: QType) -> Vec<IpAddr> {
+/// One DoH query on a single endpoint, optionally answered from the cache.
+/// `use_cache == false` is the original's live query, run only after the cached
+/// answers failed at the dial layer; its answer still updates the cache.
+async fn doh_query_once(
+    host: &str,
+    doh_address: &str,
+    qtype: QType,
+    use_cache: bool,
+) -> Vec<IpAddr> {
     let key: CacheKey = (
         host.to_string(),
         CacheSource::Doh(doh_address.to_string()),
         qtype,
     );
-    if let Some(ips) = cache_get(&key) {
-        return ips;
+    if use_cache {
+        if let Some(ips) = cache_get(&key) {
+            return ips;
+        }
     }
     let url = format!(
         "{}?name={}&type={}",
@@ -678,17 +729,24 @@ fn parse_doh_answer(v: &Value, qtype: QType) -> (Vec<IpAddr>, u32) {
 
 /// Resolve via plain UDP DNS query (or system resolver when no server).
 pub async fn resolve_udp(host: &str, server: Option<IpAddr>) -> Vec<IpAddr> {
-    resolve_udp_typed(host, server, QType::A).await
+    resolve_udp_typed(host, server, QType::A, true).await
 }
 
 /// `qtype` selects the family asked of the server; the system-resolver branch
 /// (`server == None`) filters the OS answers down to the same family, so one
 /// cache entry never mixes record types - and the previously hardcoded
 /// IPv4-only filter is lifted once IPv6 is usable.
-async fn resolve_udp_typed(host: &str, server: Option<IpAddr>, qtype: QType) -> Vec<IpAddr> {
+async fn resolve_udp_typed(
+    host: &str,
+    server: Option<IpAddr>,
+    qtype: QType,
+    use_cache: bool,
+) -> Vec<IpAddr> {
     let key: CacheKey = (host.to_string(), CacheSource::Udp(server), qtype);
-    if let Some(ips) = cache_get(&key) {
-        return ips;
+    if use_cache {
+        if let Some(ips) = cache_get(&key) {
+            return ips;
+        }
     }
     let host = host.to_string();
     let (ips, min_ttl) = tokio::task::spawn_blocking(move || -> (Vec<IpAddr>, u32) {
@@ -1292,6 +1350,59 @@ mod tests {
             "missing the plain-DNS fallback warning; captured: {logged:?}"
         );
         assert_eq!(ips, resolve_a(host, "System Default", false, "").await);
+    }
+
+    /// Like `doh_stub`, but counts the requests that actually reached it, so a
+    /// test can tell a cache hit from a live query.
+    async fn counted_doh_stub(
+        answer: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = answer.as_bytes();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.flush().await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// “缓存只做先手、不阻断实时查询”：缓存命中时不发请求；拨号层在缓存端点
+    /// 全部失败后走 `resolve_a_live`，必须真正再问一次端点（并把答案写回缓存）。
+    #[tokio::test]
+    async fn the_live_query_bypasses_a_fresh_doh_cache_entry() {
+        let (doh, hits) = counted_doh_stub(
+            r#"{"Status":0,"Answer":[{"name":"live.test","type":1,"TTL":60,"data":"203.0.113.9"}]}"#,
+        )
+        .await;
+        let cached = resolve_doh_typed("live.test", &doh, QType::A, true).await;
+        assert_eq!(cached, vec![IpAddr::from([203, 0, 113, 9])]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // 缓存命中：不再触达端点。
+        assert_eq!(
+            resolve_doh_typed("live.test", &doh, QType::A, true).await,
+            cached
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // 实时轮：绕开缓存重新查询，答案写回缓存。
+        assert_eq!(
+            resolve_doh_typed("live.test", &doh, QType::A, false).await,
+            cached
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -1544,7 +1544,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     } else {
         &addrs
     };
-    let outcome = run_attempts(
+    let mut outcome = run_attempts(
         &cfg,
         &connector,
         no_sni_tls.as_ref(),
@@ -1560,30 +1560,59 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         te_trailers,
     )
     .await;
-    if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on && connect_host != host {
-        // `GetIPEndPointsAsync` yields `resolve(dnsEndPoint)` only after
-        // `resolve(ForwardDestination)` is exhausted, and it is a lazy sequence: the
-        // request host is looked up only once every alias endpoint has failed.
-        let host_ips = dns::resolve_a(
-            host,
-            &cfg.proxy_master_dns,
-            cfg.use_doh,
-            &cfg.custom_doh_address,
-        )
-        .await;
-        let mut fresh: Vec<SocketAddr> = Vec::new();
-        for ip in host_ips {
-            if !tried_ips.contains(&ip) {
-                tried_ips.push(ip);
-                fresh.push(SocketAddr::new(ip, port));
-            }
+    if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on {
+        // `DnsDohAnalysisDomainIpAsync` yields its cached answers and only runs
+        // the live query when the enumeration advances past them - after every
+        // cached endpoint failed to connect. `GetIPEndPointsAsync` lists the
+        // alias (`ForwardDestination`) answers before the requested host's, so
+        // the cached/live pairs run in that order; a name without an alias
+        // starts with its own live query after the cached first attempt.
+        let mut stages: Vec<(&str, bool)> = Vec::new();
+        if connect_host != host {
+            stages.push((connect_host, true));
+            stages.push((host, false));
+            stages.push((host, true));
+        } else {
+            stages.push((host, true));
         }
-        rt.send_log(format!(
-            "[MITM] alias {connect_host} failed, retrying {host} ({} new endpoints)",
-            fresh.len()
-        ));
-        if !fresh.is_empty() {
-            let outcome = run_attempts(
+        for (name, live) in stages {
+            let ips = if live {
+                dns::resolve_a_live(
+                    name,
+                    &cfg.proxy_master_dns,
+                    cfg.use_doh,
+                    &cfg.custom_doh_address,
+                )
+                .await
+            } else {
+                dns::resolve_a(
+                    name,
+                    &cfg.proxy_master_dns,
+                    cfg.use_doh,
+                    &cfg.custom_doh_address,
+                )
+                .await
+            };
+            let mut fresh: Vec<SocketAddr> = Vec::new();
+            for ip in ips {
+                if !tried_ips.contains(&ip) {
+                    tried_ips.push(ip);
+                    fresh.push(SocketAddr::new(ip, port));
+                }
+            }
+            rt.send_log(format!(
+                "[MITM] {} {name} gave {} new endpoints",
+                if live {
+                    "live DNS for"
+                } else {
+                    "cached DNS for"
+                },
+                fresh.len()
+            ));
+            if fresh.is_empty() {
+                continue;
+            }
+            outcome = run_attempts(
                 &cfg,
                 &connector,
                 no_sni_tls.as_ref(),
@@ -1599,35 +1628,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 te_trailers,
             )
             .await;
-            // A dial that never adopted a connection left a streamed body
-            // unread; drain it so the 502 can keep the connection. A NoResponse
-            // body was pumped already and must not be read again.
-            let body_drained = match &outcome {
-                Ok(_) | Err(UpstreamFailure::NoResponse) | Err(UpstreamFailure::TooLarge) => true,
-                Err(UpstreamFailure::Connect) => match &body {
-                    BodySource::Streamed(framing) => {
-                        http1::drain_request_body(write_half, Some(*framing))
-                            .await
-                            .is_ok()
-                    }
-                    _ => true,
-                },
-            };
-            return finish_response(
-                write_half,
-                req,
-                host,
-                connect_host,
-                port,
-                rt,
-                pool,
-                started,
-                outcome,
-                http10,
-                client_close,
-                body_drained,
-            )
-            .await;
+            if !matches!(outcome, Err(UpstreamFailure::Connect)) {
+                break;
+            }
         }
     }
     // A dial that never adopted a connection left a streamed body unread;
