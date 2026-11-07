@@ -526,7 +526,12 @@ async fn plain_then_system(
         }
         return ips;
     }
-    let ips = system_addresses(host).await;
+    let ips = match system_addresses(host).await {
+        Ok(ips) => ips,
+        // `Dns.GetHostAddressesAsync` throws on a failed lookup; the original's
+        // enumeration aborts before any DnsClient query.
+        Err(()) => return Vec::new(),
+    };
     if !ips.is_empty() {
         return ips;
     }
@@ -535,20 +540,21 @@ async fn plain_then_system(
 
 /// The machine's own resolver (`Dns.GetHostAddressesAsync`) without a family
 /// filter or a cache: the original yields whatever the OS returns - both
-/// families, in OS order - before any DnsClient query.
-async fn system_addresses(host: &str) -> Vec<IpAddr> {
+/// families, in OS order - before any DnsClient query, and a failed lookup
+/// throws (aborting the enumeration).
+async fn system_addresses(host: &str) -> Result<Vec<IpAddr>, ()> {
     let host = host.to_string();
-    tokio::task::spawn_blocking(move || -> Vec<IpAddr> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<IpAddr>, ()> {
         match std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 443u16)) {
-            Ok(addrs) => addrs.map(|a| a.ip()).collect(),
+            Ok(addrs) => Ok(addrs.map(|a| a.ip()).collect()),
             Err(e) => {
                 log::warn!("System resolve failed for {}: {}", host, e);
-                Vec::new()
+                Err(())
             }
         }
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or(Err(()))
 }
 
 /// The DnsClient leg of the unconfigured plain enumeration: the machine's DNS
