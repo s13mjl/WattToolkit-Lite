@@ -724,7 +724,16 @@ async fn plain_lookup(
     use_cache: bool,
 ) -> PlainLookup {
     let (servers, kind) = if configured.is_empty() {
-        (shuffled_servers(&system_dns_servers()), "system")
+        let system = system_dns_servers();
+        if system.is_empty() {
+            // `LookupClient` with no resolvable name servers rejects every
+            // query (`QueryInternal`: "List of configured name servers must
+            // not be empty"); the original's enumeration aborts here instead
+            // of reporting an empty answer.
+            log::warn!("[dns] no DNS servers are configured on this machine");
+            return PlainLookup::Aborted;
+        }
+        (shuffled_servers(&system), "system")
     } else {
         (shuffled_servers(configured), "configured")
     };
