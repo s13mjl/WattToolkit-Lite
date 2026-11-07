@@ -1197,7 +1197,7 @@ async fn doh_query_once(
     .await
     .unwrap_or_else(|e| Err(format!("doh task failed: {e}")));
     let ips = match body {
-        Ok(bytes) => match parse_a_response(&bytes, qtype) {
+        Ok(bytes) => match parse_doh_response(&bytes) {
             Ok(answer) => answer.ips,
             Err(e) => {
                 log::warn!("DoH response parse failed for {}: {}", host, e);
@@ -1825,6 +1825,17 @@ pub async fn resolve_tcp(host: &str, server: IpAddr) -> Vec<IpAddr> {
 /// A declared section or RDATA that runs past the datagram is an error
 /// (`HandleDnsResponeParseException`), not a partial answer.
 fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
+    parse_response(buf, Some(qtype))
+}
+
+/// `DohAnalysisDomainIpAsync` keeps **every** `DnsIpAddressResource` in the
+/// answer section - A and AAAA alike - regardless of the query type, while the
+/// plain leg filters by the type it asked for.
+fn parse_doh_response(buf: &[u8]) -> Result<ParsedAnswer, String> {
+    parse_response(buf, None)
+}
+
+fn parse_response(buf: &[u8], only: Option<QType>) -> Result<ParsedAnswer, String> {
     if buf.len() < 12 {
         return Err("short packet".into());
     }
@@ -1840,6 +1851,8 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
         return Err("truncated question".into());
     }
     i += 5;
+    let want_a = only.is_none() || only == Some(QType::A);
+    let want_aaaa = only.is_none() || only == Some(QType::Aaaa);
     let mut out = Vec::new();
     let mut min_ttl = u32::MAX;
     let mut cname = false;
@@ -1875,10 +1888,10 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
         if in_answers && rtype == 5 {
             cname = true;
         }
-        if in_answers && rtype == qtype.code() {
-            if qtype == QType::A && rdlen == 4 && i + 4 <= buf.len() {
+        if in_answers {
+            if want_a && rtype == 1 && rdlen == 4 && i + 4 <= buf.len() {
                 out.push(IpAddr::from([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]));
-            } else if qtype == QType::Aaaa && rdlen == 16 && i + 16 <= buf.len() {
+            } else if want_aaaa && rtype == 28 && rdlen == 16 && i + 16 <= buf.len() {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&buf[i..i + 16]);
                 out.push(IpAddr::from(octets));
@@ -2123,6 +2136,28 @@ mod tests {
         assert!(cname_only.ips.is_empty());
         assert_eq!(cname_only.min_ttl, 10);
         assert!(cname_only.cname);
+    }
+
+    /// `DohAnalysisDomainIpAsync` keeps every `DnsIpAddressResource` in the
+    /// answer section whatever the query type; only the plain leg filters by
+    /// the type it asked for.
+    #[test]
+    fn the_doh_parser_keeps_both_families_in_the_answers() {
+        let v6 = [0x24, 0x00, 0x32, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let buf = response_with(&[(300, 1, &[1, 2, 3, 4]), (60, 28, &v6)]);
+        let doh = parse_doh_response(&buf).unwrap();
+        assert_eq!(
+            doh.ips,
+            vec![
+                IpAddr::from([1, 2, 3, 4]),
+                "2400:3200::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert_eq!(doh.min_ttl, 60);
+        let a = parse_a_response(&buf, QType::A).unwrap();
+        assert_eq!(a.ips, vec![IpAddr::from([1, 2, 3, 4])]);
+        let aaaa = parse_a_response(&buf, QType::Aaaa).unwrap();
+        assert_eq!(aaaa.ips, vec!["2400:3200::1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
