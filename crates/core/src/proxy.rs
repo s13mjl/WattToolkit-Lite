@@ -1482,6 +1482,28 @@ mod tests {
         assert_eq!(text.matches("HTTP/1.1 302 Found").count(), 1, "{text}");
         assert_eq!(text.matches("HTTP/1.1 404 Not Found").count(), 1, "{text}");
 
+        // Kestrel-level validation applies on this listener: an invalid Host is
+        // answered with its 400 shape and the connection closes.
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: bad host\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "unexpected answer: {text}"
+        );
+
+        // HTTP/1.0 without a Host has nothing to redirect; the connection closes
+        // without an answer (registered edge).
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.is_empty(), "{answer:?}");
+
         task.abort();
     }
 }
