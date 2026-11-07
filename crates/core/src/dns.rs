@@ -441,15 +441,20 @@ fn doh_endpoint(doh_address: &str) -> &str {
 /// (`AnalysisDomainIpAsync`): its response is final and no continuation
 /// exists. Without configured servers the enumeration is lazy in another way:
 /// the OS resolver's answers come first and the machine's DNS servers are
-/// queried through DnsClient only after those fail, so a continuation is
-/// always owed - that pass is cache-aware, so it is a no-op when the first
-/// resolution already ran those queries. The check and the resolution that
-/// follows it are not atomic - a concurrent request can populate or expire an
-/// entry - which only decides whether one extra pass runs on an
-/// all-endpoints-failed path.
+/// queried through DnsClient only after those fail - a continuation is owed
+/// only when the OS resolver actually answered. A failed OS lookup throws in
+/// the first resolution (no continuation), and an empty one already runs the
+/// DnsClient leg there. The check and the resolution that follows it are not
+/// atomic - a concurrent request can populate or expire an entry - which only
+/// decides whether one extra pass runs on an all-endpoints-failed path.
 pub async fn resolve_a_from_cache(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> bool {
     if !use_doh {
-        return !has_configured_servers(dns);
+        if has_configured_servers(dns) {
+            return false;
+        }
+        return system_addresses(host)
+            .await
+            .is_ok_and(|ips| !ips.is_empty());
     }
     let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
     let doh = doh_endpoint(doh_address);
@@ -2317,11 +2322,12 @@ mod tests {
         assert!(resolve_a_from_cache(host, "", true, doh).await);
         // An unset address selects the built-in default endpoint, not this one.
         assert!(!resolve_a_from_cache(host, "", true, "").await);
-        // The unconfigured plain leg is the original's lazy enumeration: after
-        // the OS answers fail, the machine's DNS servers are still owed, so a
-        // continuation always exists. Configured servers are a single
+        // The unconfigured plain leg owes its DnsClient continuation only when
+        // the OS resolver answered; a failed OS lookup aborts the first
+        // resolution (no continuation). Configured servers are a single
         // `QueryAsync` with no continuation.
-        assert!(resolve_a_from_cache(host, "", false, "").await);
+        assert!(resolve_a_from_cache("localhost", "", false, "").await);
+        assert!(!resolve_a_from_cache("no-such-host-for-dns-a6f3.invalid", "", false, "").await);
         assert!(!resolve_a_from_cache(host, "1.1.1.1", false, "").await);
     }
 
