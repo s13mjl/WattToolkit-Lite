@@ -350,6 +350,12 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
     ips
 }
 
+/// Whether the settings string denotes at least one DNS server, using the same
+/// parse `resolve_a` applies (a list is configured too, not just one IP).
+pub fn has_configured_servers(dns: &str) -> bool {
+    !parse_servers(dns).is_empty()
+}
+
 /// The DNS servers a settings string denotes: comma, semicolon or space
 /// separated IPs (`119.29.29.29,182.254.116.116` for the original's DNSPods
 /// list). `System Default`, an empty value or any unparsable token means "no
@@ -1285,5 +1291,8 @@ mod tests {
         assert!(parse_servers("System Default").is_empty());
         assert!(parse_servers("").is_empty());
         assert!(parse_servers("1.1.1.1 bogus").is_empty());
+        assert!(has_configured_servers("119.29.29.29,182.254.116.116"));
+        assert!(has_configured_servers("8.8.8.8"));
+        assert!(!has_configured_servers("System Default"));
     }
 }

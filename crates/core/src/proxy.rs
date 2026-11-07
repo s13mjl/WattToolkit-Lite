@@ -639,11 +639,7 @@ impl ProxyManager {
         // parses to none, so the pods stand in for these two modes here; System
         // and Pac keep none and `resolve_a` takes the system branch.
         let mut runtime_settings = (*settings).clone();
-        if runtime_settings
-            .proxy_master_dns
-            .trim()
-            .parse::<IpAddr>()
-            .is_err()
+        if !crate::dns::has_configured_servers(&runtime_settings.proxy_master_dns)
             && matches!(mode, ProxyMode::Hosts | ProxyMode::DnsIntercept)
         {
             runtime_settings.proxy_master_dns = "119.29.29.29,182.254.116.116".to_string();
