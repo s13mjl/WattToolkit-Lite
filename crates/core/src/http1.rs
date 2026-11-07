@@ -885,6 +885,7 @@ pub fn write_request_head_version(
 }
 
 /// Read a response head (status line + headers) from a stream.
+#[derive(Debug)]
 pub struct ResponseHead {
     pub status: u16,
     pub reason: String,
@@ -895,24 +896,56 @@ pub async fn read_response_head<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     timeout: std::time::Duration,
 ) -> Option<ResponseHead> {
+    read_response_head_checked(reader, timeout).await.ok()
+}
+
+/// Like [`read_response_head`], but distinguishes the header-length limit so
+/// the caller can answer with HttpClient's exact failure message.
+pub async fn read_response_head_checked<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    timeout: std::time::Duration,
+) -> Result<ResponseHead, HeadError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let head = tokio::time::timeout(left, read_one_response_head(reader))
+        let mut too_large = false;
+        let head = tokio::time::timeout(left, read_one_response_head(reader, &mut too_large))
             .await
             .ok()
-            .flatten()?;
+            .flatten();
+        let Some(head) = head else {
+            return Err(if too_large {
+                HeadError::TooLarge
+            } else {
+                HeadError::Malformed
+            });
+        };
         // Every informational response except 101 is interim (HttpClient skips
         // 100, 102, 103 and any other 1xx alike, probe-confirmed with 104/199);
         // treating one as final made the real response look like a new one.
         if (100..200).contains(&head.status) && head.status != 101 {
             continue;
         }
-        return Some(head);
+        return Ok(head);
     }
 }
 
-async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Option<ResponseHead> {
+/// `SocketsHttpHandler.MaxResponseHeadersLength` (64 KiB). Exceeding it is a
+/// specific HttpClient failure whose message YARP hands to the middleware.
+pub const MAX_RESPONSE_HEADERS_LENGTH: usize = 65536;
+
+/// Why no response head could be read: malformed input (generic request 502,
+/// like any other send failure) or the header length limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadError {
+    Malformed,
+    TooLarge,
+}
+
+async fn read_one_response_head<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    too_large: &mut bool,
+) -> Option<ResponseHead> {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut byte = [0u8; 1];
     loop {
@@ -923,7 +956,8 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opti
                 if buf.ends_with(b"\r\n\r\n") {
                     break;
                 }
-                if buf.len() > 65536 {
+                if buf.len() > MAX_RESPONSE_HEADERS_LENGTH {
+                    *too_large = true;
                     return None;
                 }
             }
@@ -3816,6 +3850,32 @@ mod tests {
             .await
             .unwrap();
         assert!(task.await.unwrap().is_some());
+    }
+
+    /// HttpClient rejects a response head over 64 KiB with its own message.
+    #[tokio::test]
+    async fn response_heads_have_httpclients_length_limit() {
+        let big = format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n", "a".repeat(70_000));
+        let mut reader = big.as_bytes();
+        assert_eq!(
+            read_response_head_checked(&mut reader, std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err(),
+            HeadError::TooLarge
+        );
+        let mut reader: &[u8] = b"HTTP/9 200 OK\r\n\r\n";
+        assert_eq!(
+            read_response_head_checked(&mut reader, std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err(),
+            HeadError::Malformed
+        );
+        let mut reader: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert!(
+            read_response_head_checked(&mut reader, std::time::Duration::from_secs(5))
+                .await
+                .is_ok()
+        );
     }
 
     /// Kestrel's h2 `:path` rules (probe): origin-form only, `*` for OPTIONS,

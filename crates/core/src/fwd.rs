@@ -3018,6 +3018,57 @@ mod tests {
         assert!(head.starts_with("GET /ok HTTP/1.1\r\n"), "{head}");
     }
 
+    /// A response head over HttpClient's 64 KiB limit becomes its exact 502.
+    #[tokio::test]
+    async fn an_oversized_response_head_becomes_the_httpclient_502() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let big = format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n", "a".repeat(70_000));
+            sock.write_all(big.as_bytes()).await.unwrap();
+        });
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        let body =
+            "Request:The HTTP response headers length exceeded the set limit of 65536 bytes.";
+        assert!(
+            text.contains(&format!("\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
+            "{text}"
+        );
+        task.await.unwrap().unwrap();
+        upstream_task.await.unwrap();
+    }
+
     /// An origin response header above 0x7F cannot be written by Kestrel, which
     /// replaces the whole response with its own empty 500.
     #[tokio::test]
@@ -4976,10 +5027,43 @@ where
             return Ok(TransmitOutcome::ClientBroken);
         }
     }
-    let mut head = match http1::read_response_head(upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
-        Some(h) => h,
-        None => return Ok(TransmitOutcome::NoResponse),
-    };
+    let mut head =
+        match http1::read_response_head_checked(upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
+            Ok(head) => head,
+            Err(http1::HeadError::TooLarge) => {
+                // HttpClient's own limit, reported as a Request failure. The request
+                // body was written before the response head was read.
+                let message = format!(
+                    "The HTTP response headers length exceeded the set limit of {} bytes.",
+                    http1::MAX_RESPONSE_HEADERS_LENGTH
+                );
+                let keep = !http10 && !client_close;
+                let _ = tcp
+                    .write_all(&http1::forwarder_error(
+                        http1::ForwarderError::Request,
+                        &message,
+                        allow_private_network(req2),
+                        http10,
+                        client_close,
+                        method.eq_ignore_ascii_case("HEAD"),
+                    ))
+                    .await;
+                let _ = tcp.flush().await;
+                rt.send_log(request_log_line(
+                    method,
+                    scheme,
+                    req2.header("Host").unwrap_or(host),
+                    &req2.path,
+                    502,
+                    started.elapsed(),
+                ));
+                return Ok(TransmitOutcome::Done {
+                    keep,
+                    reusable: false,
+                });
+            }
+            Err(http1::HeadError::Malformed) => return Ok(TransmitOutcome::NoResponse),
+        };
     if let Some(message) = http1::invalid_content_length(&head) {
         // YARP copies the headers into Kestrel, whose Content-Length setter
         // rejects duplicate or non-numeric values with a 502 before the

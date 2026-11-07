@@ -706,6 +706,7 @@ const H2_HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(130);
 enum UpstreamFailure {
     Connect,
     NoResponse,
+    TooLarge,
 }
 
 /// Why the exchange on an established connection failed. Both variants end the
@@ -716,6 +717,7 @@ enum UpstreamFailure {
 enum AttemptFailure {
     Write,
     NoResponse,
+    TooLarge,
 }
 
 /// Whether the request is safe to put on a *reused* pooled connection.
@@ -992,9 +994,10 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     if pumped.is_err() || stream.flush().await.is_err() {
         return Err(AttemptFailure::Write);
     }
-    match http1::read_response_head(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
-        Some(head) => Ok(head),
-        None => Err(AttemptFailure::NoResponse),
+    match http1::read_response_head_checked(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
+        Ok(head) => Ok(head),
+        Err(http1::HeadError::TooLarge) => Err(AttemptFailure::TooLarge),
+        Err(http1::HeadError::Malformed) => Err(AttemptFailure::NoResponse),
     }
 }
 
@@ -1144,7 +1147,10 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
                     "[MITM] {host} via {via} {} failed after the handshake: {failure:?}",
                     target.label()
                 ));
-                return Err(UpstreamFailure::NoResponse);
+                return Err(match failure {
+                    AttemptFailure::TooLarge => UpstreamFailure::TooLarge,
+                    _ => UpstreamFailure::NoResponse,
+                });
             }
         }
     }
@@ -1598,7 +1604,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             // unread; drain it so the 502 can keep the connection. A NoResponse
             // body was pumped already and must not be read again.
             let body_drained = match &outcome {
-                Ok(_) | Err(UpstreamFailure::NoResponse) => true,
+                Ok(_) | Err(UpstreamFailure::NoResponse) | Err(UpstreamFailure::TooLarge) => true,
                 Err(UpstreamFailure::Connect) => match &body {
                     BodySource::Streamed(framing) => {
                         http1::drain_request_body(write_half, Some(*framing))
@@ -1629,7 +1635,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // drain it so the 502 can keep the connection. A NoResponse body was
     // pumped already and must not be read again.
     let body_drained = match &outcome {
-        Ok(_) | Err(UpstreamFailure::NoResponse) => true,
+        Ok(_) | Err(UpstreamFailure::NoResponse) | Err(UpstreamFailure::TooLarge) => true,
         Err(UpstreamFailure::Connect) => match &body {
             BodySource::Streamed(framing) => http1::drain_request_body(write_half, Some(*framing))
                 .await
@@ -1680,14 +1686,21 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
 ) -> bool {
     let (mut stream, mut head, _, sni, no_sni) = match outcome {
         Ok(answer) => answer,
-        Err(_) => {
+        Err(failure) => {
             // The specific cause was logged where it was detected; what matters
             // for the client is an explicit 502 instead of a hung connection.
-            // HttpClient surfaces the ConnectCallback's aggregate with the
-            // destination authority appended: `{message} ({host}:{port})`.
-            let message = format!(
-                "Could not find any IP that can be successfully connected. ({host}:{port})"
-            );
+            // A dial exhaustion surfaces the ConnectCallback's aggregate with the
+            // destination authority appended; an oversized response head is
+            // HttpClient's own limit message.
+            let message = match failure {
+                UpstreamFailure::TooLarge => format!(
+                    "The HTTP response headers length exceeded the set limit of {} bytes.",
+                    http1::MAX_RESPONSE_HEADERS_LENGTH
+                ),
+                _ => format!(
+                    "Could not find any IP that can be successfully connected. ({host}:{port})"
+                ),
+            };
             let keep = write_forwarder_error(
                 write_half,
                 http1::ForwarderError::Request,
