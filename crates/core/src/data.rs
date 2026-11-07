@@ -222,6 +222,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                 99,
             )
             .domains("https://video.st.dl.eccdnx.com")
+            .listen("video.st.dl.eccdnx.com")
             .forward("video.cdn.queniuqe.com")
             .kind(ProxyType::Redirect)
             .ignore_cert(true)
@@ -233,6 +234,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                 99,
             )
             .domains("https://shared.st.dl.eccdnx.com")
+            .listen("shared.st.dl.eccdnx.com")
             .forward("shared.akamai.steamstatic.com")
             .kind(ProxyType::Redirect)
             .ignore_cert(true)
@@ -244,6 +246,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                 99,
             )
             .domains("https://store.st.dl.eccdnx.com")
+            .listen("store.st.dl.eccdnx.com")
             .forward("store.cdn.queniuqe.com")
             .kind(ProxyType::Redirect)
             .ignore_cert(true)
@@ -255,6 +258,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                 99,
             )
             .domains("https://avatars.st.dl.eccdnx.com")
+            .listen("avatars.st.dl.eccdnx.com")
             .forward("avatars.akamai.steamstatic.com")
             .kind(ProxyType::Redirect)
             .ignore_cert(true)
@@ -266,6 +270,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                 99,
             )
             .domains("https://media.st.dl.eccdnx.com")
+            .listen("media.st.dl.eccdnx.com")
             .forward("media.cdn.queniuqe.com")
             .kind(ProxyType::Redirect)
             .ignore_cert(true)
@@ -277,6 +282,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                 99,
             )
             .domains("https://clan.st.dl.eccdnx.com")
+            .listen("clan.st.dl.eccdnx.com")
             .forward("clan.cdn.queniuqe.com")
             .kind(ProxyType::Redirect)
             .ignore_cert(true)
