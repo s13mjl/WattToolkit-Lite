@@ -1851,10 +1851,7 @@ mod tests {
             );
         }
         for usable in ["fe80::1", "2400:3200::1", "1.1.1.1", "::1"] {
-            assert!(
-                !is_ipv6_site_local(&usable.parse().unwrap()),
-                "{usable}"
-            );
+            assert!(!is_ipv6_site_local(&usable.parse().unwrap()), "{usable}");
         }
     }
 
