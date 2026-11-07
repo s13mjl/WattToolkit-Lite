@@ -751,18 +751,24 @@ struct PooledUpstream {
     /// `SocketsHttpHandler` keeps an idle connection for
     /// `PooledConnectionIdleTimeout`, left at its 1-minute default by
     /// `CreateSocketsHttpHandler`; its handler lifetime (10 s on first use, 100 s
-    /// afterwards) only retires the whole pool sooner. The earlier 15 s forced a
-    /// new TCP+TLS handshake for every burst of page assets, while 100 s kept
-    /// already-closed sockets around beyond the client's own idle rule.
+    /// afterwards) retires the whole pool on top of that.
     returned_at: std::time::Instant,
+    /// When the connection was established. The original's handler lifetime
+    /// retires a pool (and every connection in it) after 10 s on first use and
+    /// 100 s afterwards; this max-age reproduces the steady-state 100 s rule.
+    created_at: std::time::Instant,
     stream: tokio_rustls::client::TlsStream<TcpStream>,
 }
 
-/// `SocketsHttpHandler.PooledConnectionIdleTimeout` default (1 minute). The
-/// original's per-handler rotation (10 s first use, 100 s after) additionally
-/// caps a connection's total age; that max-age rule is not modelled here and
-/// stays registered.
+/// `SocketsHttpHandler.PooledConnectionIdleTimeout` default (1 minute).
 const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `ReverseProxyHttpClientFactory`'s steady-state handler lifetime
+/// (`nextLifeTime = 100 s`): a connection older than this is not reused, so a
+/// busy origin is re-dialled at least every 100 s. The factory's first handler
+/// only lives `firstLiftTime = 10 s`, a first-use window this pool does not
+/// model and keeps registered.
+const POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 
 /// Process-wide pool of idle upstream connections.
 ///
@@ -789,7 +795,9 @@ impl UpstreamPool {
         allowed: impl Fn(&PooledUpstream) -> bool,
     ) -> Option<PooledUpstream> {
         let mut connections = self.inner.lock().unwrap();
-        connections.retain(|p| p.returned_at.elapsed() < POOL_IDLE_TIMEOUT);
+        connections.retain(|p| {
+            p.returned_at.elapsed() < POOL_IDLE_TIMEOUT && p.created_at.elapsed() < POOL_MAX_AGE
+        });
         let index = connections
             .iter()
             .position(|p| p.host == host && p.port == port && allowed(p))?;
@@ -798,7 +806,9 @@ impl UpstreamPool {
 
     fn put(&self, connection: PooledUpstream) {
         let mut connections = self.inner.lock().unwrap();
-        connections.retain(|p| p.returned_at.elapsed() < POOL_IDLE_TIMEOUT);
+        connections.retain(|p| {
+            p.returned_at.elapsed() < POOL_IDLE_TIMEOUT && p.created_at.elapsed() < POOL_MAX_AGE
+        });
         const POOL_MAX: usize = 64;
         if connections.len() < POOL_MAX {
             connections.push(connection);
@@ -812,13 +822,15 @@ fn upstream_pool() -> UpstreamPool {
 }
 
 /// A completed upstream leg: the stream, its response head, the endpoint
-/// that answered, the SNI the handshake used and whether SNI was omitted.
+/// that answered, the SNI the handshake used, whether SNI was omitted, and when
+/// the connection was established (the pool's max-age is measured from here).
 type UpstreamAnswer = (
     tokio_rustls::client::TlsStream<TcpStream>,
     http1::ResponseHead,
     SocketAddr,
     String,
     bool,
+    std::time::Instant,
 );
 
 /// An `AsyncRead` over an HTTP/2 request body: each DATA frame's flow-control
@@ -1136,6 +1148,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
         else {
             continue;
         };
+        let established_at = std::time::Instant::now();
         let (sni, no_sni) = match &target.mode {
             TlsMode::NoSni => (String::new(), true),
             TlsMode::Sni(sni) => (sni.clone(), false),
@@ -1152,7 +1165,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
         )
         .await
         {
-            Ok(head) => return Ok((stream, head, target.addr, sni, no_sni)),
+            Ok(head) => return Ok((stream, head, target.addr, sni, no_sni, established_at)),
             Err(failure) => {
                 rt.send_log(format!(
                     "[MITM] {host} via {via} {} failed after the handshake: {failure:?}",
@@ -1477,7 +1490,14 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     rt,
                     pool,
                     started,
-                    Ok((stream, head, peer, previous.sni.clone(), previous.no_sni)),
+                    Ok((
+                        stream,
+                        head,
+                        peer,
+                        previous.sni.clone(),
+                        previous.no_sni,
+                        previous.created_at,
+                    )),
                     http10,
                     client_close,
                     bodyless,
@@ -1747,7 +1767,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     client_close: bool,
     bodyless: bool,
 ) -> bool {
-    let (mut stream, mut head, _, sni, no_sni) = match outcome {
+    let (mut stream, mut head, _, sni, no_sni, created_at) = match outcome {
         Ok(answer) => answer,
         Err(failure) => {
             // The specific cause was logged where it was detected; what matters
@@ -1892,6 +1912,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     sni,
                     no_sni,
                     returned_at: std::time::Instant::now(),
+                    created_at,
                     stream,
                 });
             }

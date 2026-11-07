@@ -41,14 +41,22 @@ pub struct FwdRuntime {
 /// are pooled, and only idempotent requests may pick a connection up, so a
 /// request whose bytes already left this process is never re-sent.
 pub struct PlainUpstreamPool {
-    idle: Mutex<std::collections::HashMap<(String, u16), Vec<(TcpStream, std::time::Instant)>>>,
+    idle: Mutex<
+        std::collections::HashMap<
+            (String, u16),
+            Vec<(TcpStream, std::time::Instant, std::time::Instant)>,
+        >,
+    >,
 }
 
 /// `SocketsHttpHandler.PooledConnectionIdleTimeout` default (1 minute), the same
-/// idle rule the decrypting leg's pool follows. The original's per-handler
-/// rotation (10 s first use, 100 s after) adds a max-age cap that is not
-/// modelled here and stays registered.
+/// idle rule the decrypting leg's pool follows.
 const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+/// `ReverseProxyHttpClientFactory`'s steady-state handler lifetime (100 s): a
+/// connection older than this is not reused, so a busy origin is re-dialled at
+/// least every 100 s. The first-use 10 s window is not modelled (the same
+/// registered residual as the decrypting pool).
+const PLAIN_POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 const PLAIN_POOL_PER_KEY: usize = 4;
 const PLAIN_POOL_TOTAL: usize = 32;
 
@@ -61,17 +69,21 @@ impl Default for PlainUpstreamPool {
 }
 
 impl PlainUpstreamPool {
-    /// Pop a live, idle connection for `host:port`.
-    fn take(&self, host: &str, port: u16) -> Option<TcpStream> {
+    /// Pop a live, idle connection for `host:port`, with the time it was
+    /// established so reuse can keep the pool's max-age.
+    fn take(&self, host: &str, port: u16) -> Option<(TcpStream, std::time::Instant)> {
         let mut idle = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
         let entries = idle.get_mut(&key)?;
-        while let Some((stream, returned)) = entries.pop() {
-            if returned.elapsed() < PLAIN_POOL_IDLE && connection_is_idle(&stream) {
+        while let Some((stream, returned, created)) = entries.pop() {
+            if created.elapsed() < PLAIN_POOL_MAX_AGE
+                && returned.elapsed() < PLAIN_POOL_IDLE
+                && connection_is_idle(&stream)
+            {
                 if entries.is_empty() {
                     idle.remove(&key);
                 }
-                return Some(stream);
+                return Some((stream, created));
             }
         }
         idle.remove(&key);
@@ -80,10 +92,12 @@ impl PlainUpstreamPool {
 
     /// Return a connection whose response was fully read and framed, and whose
     /// upstream did not ask for the connection to close.
-    fn put(&self, host: &str, port: u16, stream: TcpStream) {
+    fn put(&self, host: &str, port: u16, stream: TcpStream, created_at: std::time::Instant) {
         let mut idle = self.idle.lock().unwrap();
         idle.retain(|_, entries| {
-            entries.retain(|(_, returned)| returned.elapsed() < PLAIN_POOL_IDLE);
+            entries.retain(|(_, returned, created)| {
+                returned.elapsed() < PLAIN_POOL_IDLE && created.elapsed() < PLAIN_POOL_MAX_AGE
+            });
             !entries.is_empty()
         });
         let total: usize = idle.values().map(Vec::len).sum();
@@ -92,7 +106,7 @@ impl PlainUpstreamPool {
         }
         let entries = idle.entry((host.to_string(), port)).or_default();
         if entries.len() < PLAIN_POOL_PER_KEY {
-            entries.push((stream, std::time::Instant::now()));
+            entries.push((stream, std::time::Instant::now(), created_at));
         }
     }
 }
@@ -1850,8 +1864,12 @@ mod tests {
             upstream_pool: Arc::default(),
         };
         // Keyed as if it belonged to the real origin.
-        rt.upstream_pool
-            .put("127.0.0.1", real_addr.port(), stale_conn);
+        rt.upstream_pool.put(
+            "127.0.0.1",
+            real_addr.port(),
+            stale_conn,
+            std::time::Instant::now(),
+        );
 
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -4683,15 +4701,19 @@ async fn handle_http_body(
         req.method.to_ascii_uppercase().as_str(),
         "GET" | "HEAD" | "OPTIONS" | "TRACE"
     );
+    let mut upstream_created_at = std::time::Instant::now();
     let mut upstream = if idempotent {
         pool_key.as_ref().and_then(|(pool_host, pool_port)| {
-            let pooled = rt.upstream_pool.take(pool_host, *pool_port);
-            if pooled.is_some() {
-                rt.send_log(format!(
-                    "[HTTP] {pool_host}:{pool_port} reusing pooled upstream"
-                ));
+            match rt.upstream_pool.take(pool_host, *pool_port) {
+                Some((stream, created_at)) => {
+                    upstream_created_at = created_at;
+                    rt.send_log(format!(
+                        "[HTTP] {pool_host}:{pool_port} reusing pooled upstream"
+                    ));
+                    Some(stream)
+                }
+                None => None,
             }
-            pooled
         })
     } else {
         None
@@ -4712,6 +4734,7 @@ async fn handle_http_body(
             rt,
         )
         .await;
+        upstream_created_at = std::time::Instant::now();
     }
     let mut upstream = match upstream {
         Some(s) => s,
@@ -4857,7 +4880,12 @@ async fn handle_http_body(
                 TransmitOutcome::Done { keep, reusable } => {
                     if reusable {
                         if let Some((pool_host, pool_port)) = &pool_key {
-                            rt.upstream_pool.put(pool_host, *pool_port, upstream);
+                            rt.upstream_pool.put(
+                                pool_host,
+                                *pool_port,
+                                upstream,
+                                upstream_created_at,
+                            );
                         }
                     }
                     return Ok(keep);
@@ -4888,6 +4916,7 @@ async fn handle_http_body(
                         {
                             Some(fresh) => {
                                 upstream = fresh;
+                                upstream_created_at = std::time::Instant::now();
                                 continue;
                             }
                             None => {
