@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
 /// Per-domain flow statistics.
@@ -181,94 +181,82 @@ async fn run_http_redirect_on(
         };
         let domains = domains.clone();
         tokio::spawn(async move {
-            let mut buf = Vec::with_capacity(1024);
-            let read = async {
-                let mut byte = [0u8; 1];
-                loop {
-                    if tcp.read(&mut byte).await.ok()? == 0 {
-                        return None;
-                    }
-                    buf.push(byte[0]);
-                    if buf.ends_with(b"\r\n\r\n") {
-                        return Some(());
-                    }
-                    if buf.len() > 16 * 1024 {
-                        return None;
-                    }
-                }
-            };
-            if tokio::time::timeout(std::time::Duration::from_secs(10), read)
-                .await
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                return;
-            }
-            let text = String::from_utf8_lossy(&buf);
-            let mut lines = text.lines();
-            let Some(request_line) = lines.next() else {
-                return;
-            };
-            let mut parts = request_line.split_whitespace();
-            let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
-                return;
-            };
-            let headers: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
-            let host = headers.iter().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("host")
-                    .then(|| value.trim().to_string())
-            });
-            let Some(host_header) = host else {
-                return;
-            };
-            let hostname = if let Some(rest) = host_header.strip_prefix('[') {
-                rest.split(']').next().unwrap_or(rest).to_string()
-            } else {
-                host_header
-                    .rsplit_once(':')
-                    .map(|(host, port)| {
-                        if port.chars().all(|c| c.is_ascii_digit()) {
-                            host
-                        } else {
-                            host_header.as_str()
+            loop {
+                // Kestrel parses this listener's requests (the original binds it
+                // through `ListenHttpReverseProxy`), so the same grammar, limits
+                // and Host rules apply; a rejected head has already been answered.
+                let Some((req, framing, http10)) = crate::http1::read_request_head(&mut tcp).await
+                else {
+                    break;
+                };
+                let client_close = crate::http1::client_wants_close(&req, http10);
+                // HTTP/1.1 requires a Host (validated above); HTTP/1.0 without
+                // one has no name to redirect, so the connection closes silently
+                // like the previous listener did.
+                let Some((hostname, _)) = req.host_port() else {
+                    break;
+                };
+                // `Request.RawUrl()` is the path and query, never the absolute
+                // target's authority.
+                let raw_path =
+                    if req.path.starts_with("http://") || req.path.starts_with("https://") {
+                        match req
+                            .path
+                            .split_once("://")
+                            .and_then(|(_, rest)| rest.find('/').map(|i| rest[i..].to_string()))
+                        {
+                            Some(path) => path,
+                            None => "/".to_string(),
                         }
-                    })
-                    .unwrap_or(&host_header)
-                    .to_string()
-            };
-            let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
-            // `HttpLocalRequestMiddleware`: an OPTIONS carrying
-            // `Access-Control-Request-Private-Network` gets the allowance header
-            // before any later middleware writes the response, so every local
-            // answer carries it.
-            let pna = if method.eq_ignore_ascii_case("OPTIONS")
-                && headers.iter().any(|line| {
-                    line.split_once(':').is_some_and(|(name, _)| {
+                    } else {
+                        req.path.clone()
+                    };
+                let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
+                // `HttpLocalRequestMiddleware`: an OPTIONS carrying
+                // `Access-Control-Request-Private-Network` gets the allowance
+                // header before any later middleware writes the response, so
+                // every local answer carries it.
+                let pna = if req.method.eq_ignore_ascii_case("OPTIONS")
+                    && req.headers.iter().any(|(name, _)| {
                         name.eq_ignore_ascii_case("Access-Control-Request-Private-Network")
-                    })
-                }) {
-                "Access-Control-Allow-Private-Network: true\r\n"
-            } else {
-                ""
-            };
-            // Kestrel's local-answer shape: `Content-Length: 0`, the connection
-            // header, then `Date`, then the known `Location`/unknown PNA headers.
-            // The connection still closes after this one answer (the listener is
-            // Lite's own; see the 302-predicate ruling).
-            let response = if accelerated {
-                format!(
-                    "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\nLocation: https://{hostname}{target}\r\n{pna}\r\n",
-                    crate::http1::http_date_now()
-                )
-            } else {
-                format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\n{pna}\r\n",
-                    crate::http1::http_date_now()
-                )
-            };
-            let _ = tcp.write_all(response.as_bytes()).await;
+                    }) {
+                    "Access-Control-Allow-Private-Network: true\r\n"
+                } else {
+                    ""
+                };
+                // Kestrel's local-answer shape: `Content-Length: 0`, the
+                // connection header, then `Date`, then the known `Location` /
+                // unknown PNA headers.
+                let connection = crate::http1::connection_header(http10, client_close)
+                    .map(|value| format!("Connection: {value}\r\n"))
+                    .unwrap_or_default();
+                let response = if accelerated {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\nLocation: https://{hostname}{raw_path}\r\n{pna}\r\n",
+                        crate::http1::http_date_now()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\n{pna}\r\n",
+                        crate::http1::http_date_now()
+                    )
+                };
+                if tcp.write_all(response.as_bytes()).await.is_err() {
+                    break;
+                }
+                if client_close {
+                    break;
+                }
+                // The redirect did not read a request body; Kestrel drains it so
+                // the connection can serve the next request.
+                if crate::http1::drain_request_body(&mut tcp, Some(framing))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = tcp.shutdown().await;
         });
     }
 }
@@ -1457,7 +1445,7 @@ mod tests {
         let task = tokio::spawn(super::run_http_redirect_on(listener, domains));
 
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(b"GET /foo?x=1 HTTP/1.1\r\nHost: github.com\r\n\r\n")
+        tcp.write_all(b"GET /foo?x=1 HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut answer = Vec::new();
@@ -1470,13 +1458,28 @@ mod tests {
         );
 
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut answer = Vec::new();
         tcp.read_to_end(&mut answer).await.unwrap();
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+
+        // Kestrel keeps the connection alive: two requests on one connection
+        // (the second asks to close) both get their answer.
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET /foo HTTP/1.1\r\nHost: github.com\r\n\r\n\
+              GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert_eq!(text.matches("HTTP/1.1 302 Found").count(), 1, "{text}");
+        assert_eq!(text.matches("HTTP/1.1 404 Not Found").count(), 1, "{text}");
 
         task.abort();
     }
