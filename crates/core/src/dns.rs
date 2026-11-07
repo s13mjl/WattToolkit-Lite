@@ -644,7 +644,23 @@ pub async fn resolve_doh_typed(
     if !ips.is_empty() || qtype == QType::A {
         return ips;
     }
-    doh_query_once(host, doh_address, QType::A, use_cache).await
+    let fallback = doh_query_once(host, doh_address, QType::A, use_cache).await;
+    // `DohAnalysisDomainIpAsync` stores the combined result - the A answers that
+    // stood in for the empty AAAA response - under the original (AAAA) cache
+    // key, so the next AAAA lookup hits without asking the endpoint again. The
+    // live round writes its answer back exactly like the original's query does.
+    if !fallback.is_empty() {
+        cache_put(
+            (
+                host.to_string(),
+                CacheSource::Doh(doh_address.to_string()),
+                qtype,
+            ),
+            &fallback,
+            CACHE_TTL_CAP,
+        );
+    }
+    fallback
 }
 
 /// One DoH query on a single endpoint, optionally answered from the cache.
@@ -1403,6 +1419,24 @@ mod tests {
             resolve_doh_typed("live.test", &doh, QType::A, false).await,
             cached
         );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    /// 原版把“AAAA 空 → A”的合并结果写在 AAAA 键下
+    /// (`DohAnalysisDomainIpAsync` L189-L204)：第二次 AAAA 查询直接命中缓存，
+    /// 不再触达端点。
+    #[tokio::test]
+    async fn an_aaaa_fallback_is_cached_under_the_aaaa_key() {
+        let (doh, hits) = counted_doh_stub(
+            r#"{"Status":0,"Answer":[{"name":"aaaa.test","type":1,"TTL":60,"data":"203.0.113.11"}]}"#,
+        )
+        .await;
+        let first = resolve_doh_typed("aaaa.test", &doh, QType::Aaaa, true).await;
+        assert_eq!(first, vec![IpAddr::from([203, 0, 113, 11])]);
+        // AAAA 查询与 A 回退各一次。
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let second = resolve_doh_typed("aaaa.test", &doh, QType::Aaaa, true).await;
+        assert_eq!(second, first);
         assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 
