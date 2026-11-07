@@ -122,9 +122,11 @@ fn leaf_alias(proj: &AccelerateProject) -> Option<String> {
 /// `IDomainConfig.Destination`, built by the original as
 /// `new UriBuilder { Scheme = Port == 443 ? https : http, Host =
 /// ForwardDomainNames, Port }`: only port 443 yields an https destination, every
-/// other port stays plaintext. A `Redirect` project without a destination or with
-/// a port of 0 is a manifest typo - the original's `UriBuilder` would produce a
-/// `://:0` prefix - so it is skipped (and said out loud) rather than dialled.
+/// other port stays plaintext. A `Redirect` project without a destination is
+/// skipped. A port of 0 is kept: the original's destination is
+/// `http://host:0/`, so the plaintext leg dials `host:0` and fails exactly like
+/// it; on the 443 listener non-443 destinations stay unrewritten (the existing
+/// registered deviation).
 fn leaf_destination(proj: &AccelerateProject) -> Option<(String, u16, bool)> {
     if proj.proxy_type != ProxyType::Redirect {
         return None;
@@ -135,14 +137,6 @@ fn leaf_destination(proj: &AccelerateProject) -> Option<(String, u16, bool)> {
         .map(str::trim)
         .unwrap_or("");
     if dest.is_empty() {
-        return None;
-    }
-    if proj.port == 0 {
-        log::warn!(
-            target: "wtlite_core::proxy",
-            "加速项目 {} 声明 Redirect 但端口为 0，已忽略该目标",
-            proj.name
-        );
         return None;
     }
     Some((dest.to_lowercase(), proj.port, proj.port == 443))
@@ -587,7 +581,16 @@ mod tests {
             fake_user_agent: Some("Watt/1.0 ${origin}".to_string()),
             ..project("red.example.com", 0, None)
         };
-        let tree = build(&[group(vec![local_ip, local_alias, redirect])], "127.0.0.1");
+        let zero_port = AccelerateProject {
+            proxy_type: ProxyType::Redirect,
+            forward_domain_names: Some("Zero.Example.NET".to_string()),
+            port: 0,
+            ..project("zero.example.com", 0, None)
+        };
+        let tree = build(
+            &[group(vec![local_ip, local_alias, redirect, zero_port])],
+            "127.0.0.1",
+        );
         assert_eq!(
             select(&tree, "ip.example.com", None).unwrap().config().ips,
             vec![IpAddr::from([1, 2, 3, 4])]
@@ -605,6 +608,12 @@ mod tests {
         assert_eq!(
             red.config().user_agent.as_deref(),
             Some("Watt/1.0 ${origin}")
+        );
+        let zero = select(&tree, "zero.example.com/x", None).unwrap();
+        assert_eq!(
+            zero.config().destination,
+            Some(("zero.example.net".to_string(), 0, false)),
+            "port 0 is kept: the original dials http://host:0/ and fails"
         );
         assert_eq!(
             select_config(&tree, "red.example.com/x").unwrap(),
