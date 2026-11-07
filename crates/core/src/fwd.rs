@@ -4236,27 +4236,53 @@ async fn serve_pac(
     };
     let pac = crate::sysproxy::create_pac(&proxy_host, &domains);
     let body = pac.as_bytes();
-    // `HttpLocalRequestMiddleware` sets this before any later middleware runs,
-    // so the PAC fetch carries it just like a forwarded response does.
+    // `HttpProxyPacMiddleware` sets ContentType and the unknown
+    // `Content-Disposition`, then writes with `Response.WriteAsync`; that sets
+    // neither Content-Length nor a second Content-Type, so Kestrel frames the
+    // body with chunked coding on HTTP/1.1 and a closing connection on HTTP/1.0,
+    // while a HEAD response carries no body. Unknown headers follow the known
+    // block in insertion order - the PNA one was added before the middleware ran.
     let pna = if allow_private_network(req) {
         "Access-Control-Allow-Private-Network: true\r\n"
     } else {
         ""
     };
-    let connection = http1::connection_header(http10, client_close)
-        .map(|value| format!("Connection: {value}\r\n"))
-        .unwrap_or_default();
+    let bodyless = req.method.eq_ignore_ascii_case("HEAD");
+    let close_after = !bodyless && http10;
+    let connection = if close_after {
+        "Connection: close\r\n".to_string()
+    } else {
+        http1::connection_header(http10, client_close)
+            .map(|value| format!("Connection: {value}\r\n"))
+            .unwrap_or_default()
+    };
+    let framing_header = if bodyless || http10 {
+        ""
+    } else {
+        "Transfer-Encoding: chunked\r\n"
+    };
     let head = format!(
-        "HTTP/1.1 200 OK\r\n{pna}Date: {}\r\n{connection}Content-Type: application/x-ns-proxy-autoconfig\r\nContent-Disposition: attachment;filename=proxy.pac\r\nContent-Length: {}\r\n\r\n",
-        http1::http_date_now(),
-        body.len()
+        "HTTP/1.1 200 OK\r\n{connection}Content-Type: application/x-ns-proxy-autoconfig\r\nDate: {}\r\n{framing_header}{pna}Content-Disposition: attachment;filename=proxy.pac\r\n\r\n",
+        http1::http_date_now()
     );
     tcp.write_all(head.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    tcp.write_all(body).await.map_err(|e| e.to_string())?;
+    if !bodyless {
+        if http10 {
+            tcp.write_all(body).await.map_err(|e| e.to_string())?;
+        } else {
+            tcp.write_all(format!("{:x}\r\n", body.len()).as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            tcp.write_all(body).await.map_err(|e| e.to_string())?;
+            tcp.write_all(b"\r\n0\r\n\r\n")
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
     tcp.flush().await.ok();
-    Ok(!client_close)
+    Ok(!close_after)
 }
 
 /// Absolute-URI HTTP request whose body is already in `req.body`.
@@ -4379,11 +4405,13 @@ async fn handle_http_body(
         let connection = http1::connection_header(http10, client_close)
             .map(|value| format!("Connection: {value}\r\n"))
             .unwrap_or_default();
-        let head =
-            format!(
-                "HTTP/1.1 302 Found\r\n{pna}Date: {}\r\n{connection}Location: {location}\r\nContent-Length: 0\r\n\r\n",
-                http1::http_date_now()
-            );
+        // `Response.Redirect` sets Location and completes with no body, so
+        // Kestrel writes `Content-Length: 0`; Location is a known header and the
+        // PNA header (unknown) follows the known block.
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\nLocation: {location}\r\n{pna}\r\n",
+            http1::http_date_now()
+        );
         tcp.write_all(head.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
