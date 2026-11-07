@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -634,15 +634,11 @@ pub async fn is_support_ipv6() -> bool {
 /// defaults to true, so every query walks the servers in a fresh random order -
 /// the configured order is not a preference.
 fn shuffled_servers(servers: &[IpAddr]) -> Vec<IpAddr> {
-    use std::hash::BuildHasher;
     let mut out = servers.to_vec();
     if out.len() < 2 {
         return out;
     }
-    let mut seed = std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish()
-        | 1;
+    let mut seed = random_u64();
     for i in (1..out.len()).rev() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -1056,7 +1052,25 @@ fn family_matches(ip: IpAddr, qtype: QType) -> bool {
 /// analysis service talks to its DNS servers directly.
 pub const OURS_DNS_SRC_PORT: u16 = 53453;
 
-static DNS_ID: AtomicU16 = AtomicU16::new(0x1234);
+/// A fresh random value from the OS-randomized `RandomState`, advanced through
+/// a xorshift so callers get cheap, non-repeating entropy.
+fn random_u64() -> u64 {
+    use std::hash::BuildHasher;
+    let mut seed = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        | 1;
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+}
+
+/// `QueryId.NewId`: every query and every retry draws a fresh random 16-bit id
+/// (`1..=65535`; zero is never used).
+fn next_query_id() -> u16 {
+    (random_u64() % 0xFFFF + 1) as u16
+}
 
 #[link(name = "ws2_32")]
 extern "system" {
@@ -1215,7 +1229,7 @@ fn dns_query_udp_once(
     let _ = sock.set_read_timeout(Some(timeout));
 
     let mut buf = [0u8; 4096];
-    let id = DNS_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let id = next_query_id();
     let packet =
         build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
     let target = std::net::SocketAddr::new(server, 53);
@@ -1252,7 +1266,7 @@ fn dns_query_tcp_once(
     use std::io::{Read, Write};
     use std::net::TcpStream;
     let mut buf = [0u8; 512];
-    let id = DNS_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let id = next_query_id();
     let query = build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
     let mut packet = Vec::with_capacity(query.len() + 2);
     packet.extend_from_slice(&(query.len() as u16).to_be_bytes());
@@ -1655,6 +1669,15 @@ mod tests {
             io_attempt_error(Error::from(ErrorKind::ConnectionRefused)),
             DnsAttemptError::Fatal(_)
         ));
+    }
+
+    /// `QueryId.NewId` never yields zero and does not hand out a countable
+    /// sequence.
+    #[test]
+    fn query_ids_are_fresh_random_values() {
+        let ids: Vec<u16> = (0..64).map(|_| next_query_id()).collect();
+        assert!(ids.iter().all(|&id| id != 0));
+        assert!(ids.windows(2).any(|w| w[0] != w[1]));
     }
 
     /// `ShuffleNameServers` keeps the set, not the order (`UseRandomNameServer`
