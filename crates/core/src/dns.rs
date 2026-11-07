@@ -139,24 +139,48 @@ async fn probe_candidate(candidate: &str, use_doh: bool) -> Option<String> {
     // `TestDNSOverHttpsAsync` builds a new `HttpClient`, so neither can be
     // shortened by a cache. Both honor a 3-second limit (UDP send/receive
     // timeouts of 3000 ms, the DoH client's `Timeout`).
-    let timeout = std::time::Duration::from_secs(3);
     let answered = if use_doh {
         // `TestDNSOverHttpsAsync` queries the JSON API, not the resolver's
         // `DnsHttpClient` wire format.
-        tokio::time::timeout(timeout, doh_probe(DNSCHECK_DOMAIN, candidate))
-            .await
-            .ok()?
-    } else {
-        let server = candidate.parse::<IpAddr>().ok()?;
-        let ips = tokio::time::timeout(
-            timeout,
-            resolve_udp_typed(DNSCHECK_DOMAIN, Some(server), QType::A, false),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            doh_probe(DNSCHECK_DOMAIN, candidate),
         )
         .await
-        .ok()?;
-        !ips.is_empty()
+        .ok()?
+    } else {
+        let server = candidate.parse::<IpAddr>().ok()?;
+        probe_udp_once(server).await?
     };
     answered.then(|| candidate.to_string())
+}
+
+/// `NetworkTestService.TestDNSAsync`: a raw, one-shot UDP query through a fresh
+/// `UdpClient` - ephemeral source port, no EDNS record, no resolver cache and
+/// no retries - with 3 s send/receive timeouts. The resolver path would add
+/// EDNS, bind the interceptor-exempt port and cache the answer, so the probe
+/// builds its own packet instead.
+async fn probe_udp_once(server: IpAddr) -> Option<bool> {
+    tokio::task::spawn_blocking(move || {
+        use std::net::UdpSocket;
+        let bind_addr = if server.is_ipv4() { "0.0.0.0" } else { "::" };
+        let sock = UdpSocket::bind((bind_addr, 0)).ok()?;
+        let timeout = Some(std::time::Duration::from_secs(3));
+        sock.set_write_timeout(timeout).ok()?;
+        sock.set_read_timeout(timeout).ok()?;
+        let mut buf = [0u8; 512];
+        let id = next_query_id();
+        let packet = build_a_query_with_id(DNSCHECK_DOMAIN, id, QType::A, false, &mut buf).ok()?;
+        // `new UdpClient(dnsServerIp, dnsServerPort)` connects the socket, so
+        // only datagrams from that server are received.
+        sock.connect(std::net::SocketAddr::new(server, 53)).ok()?;
+        sock.send(&packet).ok()?;
+        let n = sock.recv(&mut buf).ok()?;
+        let answer = parse_a_response(&buf[..n], QType::A).ok()?;
+        Some(!answer.ips.is_empty())
+    })
+    .await
+    .ok()?
 }
 
 /// Plain DNS server choices (mirrors ProxySettingsWindowViewModel.ProxyDNSs).
