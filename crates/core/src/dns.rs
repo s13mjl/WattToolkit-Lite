@@ -39,7 +39,35 @@ pub fn system_dns_servers() -> Vec<IpAddr> {
             }
         }
     }
-    out
+    // `NameServer.ResolveNameServers(skipIPv6SiteLocal: true)` drops the
+    // deprecated IPv6 site-local range, and `ValidateNameServers` drops the
+    // ANY address - but when every entry was ANY it throws and the caller
+    // returns the unfiltered list, so that one case keeps the ANY entries.
+    let filtered: Vec<IpAddr> = out
+        .into_iter()
+        .filter(|ip| !is_ipv6_site_local(ip))
+        .collect();
+    let usable: Vec<IpAddr> = filtered
+        .iter()
+        .copied()
+        .filter(|ip| !ip.is_unspecified())
+        .collect();
+    if usable.is_empty() {
+        filtered
+    } else {
+        usable
+    }
+}
+
+/// `IPAddress.IsIPv6SiteLocal` (`fec0::/10`), not the link-local range.
+fn is_ipv6_site_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            octets[0] == 0xfe && (octets[1] & 0xc0) == 0xc0
+        }
+        IpAddr::V4(_) => false,
+    }
 }
 
 /// Public DNS constants (copied from original IDnsAnalysisService.Constants).
@@ -1810,6 +1838,24 @@ mod tests {
     #[tokio::test]
     async fn an_unprobeable_candidate_is_simply_invalid() {
         assert_eq!(probe_candidate("System Default", false).await, None);
+    }
+
+    /// `IPAddress.IsIPv6SiteLocal` is `fec0::/10` only; link-local
+    /// `fe80::/10` and global addresses remain usable name servers.
+    #[test]
+    fn only_the_deprecated_site_local_range_is_filtered() {
+        for site_local in ["fec0::1", "fed0::1", "feff::1"] {
+            assert!(
+                is_ipv6_site_local(&site_local.parse().unwrap()),
+                "{site_local}"
+            );
+        }
+        for usable in ["fe80::1", "2400:3200::1", "1.1.1.1", "::1"] {
+            assert!(
+                !is_ipv6_site_local(&usable.parse().unwrap()),
+                "{usable}"
+            );
+        }
     }
 
     /// Whatever the network does, the check answers: either the first candidate that
