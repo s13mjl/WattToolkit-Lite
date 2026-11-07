@@ -260,7 +260,8 @@ async fn probe_candidate(candidate: &str, use_doh: bool) -> Option<String> {
 /// `UdpClient` - ephemeral source port, no EDNS record, no resolver cache and
 /// no retries - with 3 s send/receive timeouts. The resolver path would add
 /// EDNS, bind the interceptor-exempt port and cache the answer, so the probe
-/// builds its own packet instead.
+/// builds its own packet instead. Its response parser also reads the authority
+/// and additional sections, like `DnsQueryUdpResponse`.
 async fn probe_udp_once(server: IpAddr) -> Option<bool> {
     tokio::task::spawn_blocking(move || {
         use std::net::UdpSocket;
@@ -277,7 +278,7 @@ async fn probe_udp_once(server: IpAddr) -> Option<bool> {
         sock.connect(std::net::SocketAddr::new(server, 53)).ok()?;
         sock.send(&packet).ok()?;
         let n = sock.recv(&mut buf).ok()?;
-        let answer = parse_a_response(&buf[..n], QType::A).ok()?;
+        let answer = parse_probe_response(&buf[..n]).ok()?;
         Some(!answer.ips.is_empty())
     })
     .await
@@ -1826,17 +1827,29 @@ pub async fn resolve_tcp(host: &str, server: IpAddr) -> Vec<IpAddr> {
 /// A declared section or RDATA that runs past the datagram is an error
 /// (`HandleDnsResponeParseException`), not a partial answer.
 fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
-    parse_response(buf, Some(qtype))
+    parse_response(buf, Some(qtype), false)
 }
 
 /// `DohAnalysisDomainIpAsync` keeps **every** `DnsIpAddressResource` in the
 /// answer section - A and AAAA alike - regardless of the query type, while the
 /// plain leg filters by the type it asked for.
 fn parse_doh_response(buf: &[u8]) -> Result<ParsedAnswer, String> {
-    parse_response(buf, None)
+    parse_response(buf, None, false)
 }
 
-fn parse_response(buf: &[u8], only: Option<QType>) -> Result<ParsedAnswer, String> {
+/// `DnsQueryUdpResponse` (the speed probe) runs its record parser over the
+/// answer, authority **and** additional sections and keeps every A/AAAA it
+/// meets, whatever the queried type. Its own parser desyncs on unsupported
+/// record types in non-answer sections; that quirk is not reproduced.
+fn parse_probe_response(buf: &[u8]) -> Result<ParsedAnswer, String> {
+    parse_response(buf, None, true)
+}
+
+fn parse_response(
+    buf: &[u8],
+    only: Option<QType>,
+    all_sections: bool,
+) -> Result<ParsedAnswer, String> {
     if buf.len() < 12 {
         return Err("short packet".into());
     }
@@ -1889,7 +1902,7 @@ fn parse_response(buf: &[u8], only: Option<QType>) -> Result<ParsedAnswer, Strin
         if in_answers && rtype == 5 {
             cname = true;
         }
-        if in_answers {
+        if in_answers || all_sections {
             if want_a && rtype == 1 && rdlen == 4 && i + 4 <= buf.len() {
                 out.push(IpAddr::from([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]));
             } else if want_aaaa && rtype == 28 && rdlen == 16 && i + 16 <= buf.len() {
@@ -2159,6 +2172,27 @@ mod tests {
         assert_eq!(a.ips, vec![IpAddr::from([1, 2, 3, 4])]);
         let aaaa = parse_a_response(&buf, QType::Aaaa).unwrap();
         assert_eq!(aaaa.ips, vec!["2400:3200::1".parse::<IpAddr>().unwrap()]);
+    }
+
+    /// The speed probe parses all three record sections (`DnsQueryUdpResponse`
+    /// runs `ParseRecords` over answers, authority and additional), so an
+    /// address in the additional section still counts as an answer.
+    #[test]
+    fn the_probe_parser_collects_additional_addresses() {
+        let name: &[u8] = b"\x04test\x00";
+        let mut buf = Vec::new();
+        // ID, QR|RD|RA, AN=0, NS=0, AR=1
+        buf.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 1]);
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&[0, 1, 0, 1]);
+        // Additional A record for the same name.
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 9, 9, 9, 9]);
+        let answer = parse_probe_response(&buf).unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([9, 9, 9, 9])]);
+        // The answer-only parsers ignore the additional section.
+        assert!(parse_a_response(&buf, QType::A).unwrap().ips.is_empty());
+        assert!(parse_doh_response(&buf).unwrap().ips.is_empty());
     }
 
     #[test]
