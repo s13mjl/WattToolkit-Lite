@@ -1197,8 +1197,26 @@ async fn doh_query_once(
 /// JSON API (`{server}?name=...&type=A`) with a 3s `HttpClient.Timeout`, not to
 /// the resolver's wire-format client. The stopwatch covers the request and the
 /// full body read (`GetAsync(ResponseContentRead)`), not the JSON parse.
+/// `TestDNSOverHttpsAsync` concatenates the query string onto the configured
+/// server URL and lets `HttpClient`/`Uri` parse it. The path and query are kept
+/// as configured (unlike the resolver client, which replaces the path), while
+/// scheme, host case and default port are canonicalized like `new Uri`.
+fn doh_probe_url(host: &str, doh_address: &str) -> String {
+    let Some((scheme, rest)) = doh_address.split_once("://") else {
+        return format!("{doh_address}?name={host}&type={}", QType::A.url_name());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = normalize_authority(&scheme, &rest[..end]);
+    let tail = &rest[end..];
+    format!(
+        "{scheme}://{authority}{tail}?name={host}&type={}",
+        QType::A.url_name()
+    )
+}
+
 async fn doh_probe_text(host: &str, doh_address: &str) -> Result<String, String> {
-    let url = format!("{}?name={}&type={}", doh_address, host, QType::A.url_name());
+    let url = doh_probe_url(host, doh_address);
     let body: Result<String, String> = tokio::task::spawn_blocking(move || {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(3)))
@@ -1858,13 +1876,49 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
 
 /// `DnsHttpClient` posts to `HttpClient.BaseAddress` with the request path
 /// replaced by `DnsHttpClientOptions.Path` (`/dns-query`): the configured
-/// endpoint only contributes scheme, host and port.
+/// endpoint only contributes scheme, host and port. `new Uri` lowercases the
+/// scheme and host and drops the scheme's default port, so the request line and
+/// `Host` header carry the normalized forms.
 fn doh_query_url(doh_address: &str) -> String {
     let (scheme, rest) = doh_address
         .split_once("://")
         .unwrap_or(("https", doh_address));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = normalize_authority(&scheme, authority);
     format!("{scheme}://{authority}/dns-query")
+}
+
+/// The authority after `System.Uri` canonicalization: host lowercased and the
+/// scheme's default port (`80`/`443`) removed. A bracketed IPv6 literal keeps
+/// its brackets; an unbracketed IPv6 address is a host, not host:port.
+fn normalize_authority(scheme: &str, authority: &str) -> String {
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((address, after)) => match after.strip_prefix(':') {
+                Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                    (format!("[{address}]"), Some(port))
+                }
+                _ => (authority.to_string(), None),
+            },
+            None => (authority.to_string(), None),
+        }
+    } else if authority.matches(':').count() == 1 {
+        match authority.split_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                (host.to_string(), Some(port))
+            }
+            _ => (authority.to_string(), None),
+        }
+    } else {
+        (authority.to_string(), None)
+    };
+    let host = host.to_ascii_lowercase();
+    match (scheme, port) {
+        ("https", Some("443")) | ("http", Some("80")) => host,
+        (_, Some(port)) => format!("{host}:{port}"),
+        (_, None) => host,
+    }
 }
 
 /// `TestDNSOverHttpsAsync`: a JSON query with a 3s timeout. The elapsed time is
@@ -2291,6 +2345,42 @@ mod tests {
         assert_eq!(
             doh_query_url("https://dns.google/resolve?x=1"),
             "https://dns.google/dns-query"
+        );
+        // `new Uri` canonicalization: lowercase scheme/host, default port
+        // removed, non-default port kept, IPv6 brackets preserved.
+        assert_eq!(
+            doh_query_url("HTTPS://DOH.PUB:443/resolve"),
+            "https://doh.pub/dns-query"
+        );
+        assert_eq!(
+            doh_query_url("http://Doh.Pub:80/x"),
+            "http://doh.pub/dns-query"
+        );
+        assert_eq!(
+            doh_query_url("HTTPS://Doh.Pub:8443/x"),
+            "https://doh.pub:8443/dns-query"
+        );
+        assert_eq!(
+            doh_query_url("https://[2400:3200::1]:443/resolve"),
+            "https://[2400:3200::1]/dns-query"
+        );
+    }
+
+    /// The JSON probe keeps the configured path/query but canonicalizes the
+    /// scheme, host and default port the way `Uri` does.
+    #[test]
+    fn the_json_probe_url_keeps_the_path_and_normalizes_the_origin() {
+        assert_eq!(
+            doh_probe_url("a.test", "HTTPS://DOH.PUB:443/resolve"),
+            "https://doh.pub/resolve?name=a.test&type=A"
+        );
+        assert_eq!(
+            doh_probe_url("a.test", "https://doh.pub:8443/x"),
+            "https://doh.pub:8443/x?name=a.test&type=A"
+        );
+        assert_eq!(
+            doh_probe_url("a.test", "doh.pub/resolve"),
+            "doh.pub/resolve?name=a.test&type=A"
         );
     }
 
