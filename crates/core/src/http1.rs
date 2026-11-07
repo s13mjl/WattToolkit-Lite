@@ -379,24 +379,6 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
         }
     }
-    // Kestrel's `ValidateNonOriginHostHeader`: authority-form (CONNECT only,
-    // the other methods were already rejected) requires the Host header to
-    // equal the raw target exactly.
-    if !target.starts_with(b"/")
-        && target != b"*"
-        && !target.starts_with(b"http://")
-        && !target.starts_with(b"https://")
-    {
-        if let Some((_, host_value)) = headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
-        {
-            if host_value.as_bytes() != target {
-                write_reject(stream, "400 Bad Request").await;
-                return None;
-            }
-        }
-    }
     let framing = match body_framing(&headers) {
         Ok(framing) => framing,
         Err(()) => {
@@ -3927,20 +3909,23 @@ mod tests {
         }
     }
 
-    /// Kestrel's authority-form rule: CONNECT requires Host to equal the raw
-    /// target; HTTP/1.0 without a Host has nothing to compare.
+    /// The accelerator's proxy listener parses `CONNECT` with its own
+    /// `HttpProxyMiddleware` (AspNetCore's `HttpParser`, headers ignored) before
+    /// Kestrel's request pipeline, so the `Host` header is not compared with the
+    /// request-line authority: the tunnel target comes from the request line
+    /// alone. Kestrel's authority-form equality rule does not apply on this path.
     #[tokio::test]
-    async fn connect_requires_a_matching_host() {
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { read_request_head(&mut server).await });
-        client
-            .write_all(b"CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\n\r\n")
-            .await
-            .unwrap();
-        let (req, _, _) = task.await.unwrap().unwrap();
-        assert_eq!(req.path, "foo:443");
-
-        expect_400("CONNECT foo:443 HTTP/1.1\r\nHost: other\r\n\r\n").await;
+    async fn connect_ignores_the_host_header() {
+        for wire in [
+            "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\n\r\n",
+            "CONNECT foo:443 HTTP/1.1\r\nHost: other\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client.write_all(wire.as_bytes()).await.unwrap();
+            let (req, _, _) = task.await.unwrap().unwrap();
+            assert_eq!(req.path, "foo:443", "{wire:?}");
+        }
 
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(async move { read_request_head(&mut server).await });
