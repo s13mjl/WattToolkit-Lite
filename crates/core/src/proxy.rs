@@ -288,15 +288,13 @@ fn cert_relaxed_patterns(nodes: &[crate::manifest::Node]) -> Vec<String> {
 enum DecryptionSite {
     /// The forward proxy `System` / `Pac` mode listens with.
     SystemOrPacForward,
-    /// The forward proxy `DnsIntercept` runs beside its 443 listener.
-    DnsInterceptForward,
     /// The 443 listener of `DnsIntercept` mode.
     DnsIntercept443,
 }
 
 /// Whether `mode` listens through one of the decryption-capable listeners: the
-/// forward proxies of `System` / `Pac` / `DnsIntercept` and the interceptor's 443
-/// listener. This is the mode set the gate has always been read with.
+/// forward proxies of `System` / `Pac` and the `DnsIntercept` 443 listener. This
+/// is the mode set the gate has always been read with.
 ///
 /// `Hosts` is deliberately not in it: its mechanism is "name -> 127.0.0.1 ->
 /// decrypt", so a client that reaches its 443 listener can only be served by
@@ -346,12 +344,6 @@ fn local_decryption_fallback_warning(site: DecryptionSite, decrypt_enabled: bool
         }
         (DecryptionSite::SystemOrPacForward, false) => {
             "已在设置中关闭本地 TLS 解密：PAC / 系统代理模式的 TLS 不再本地解密，退回裸隧道（加速域名的 SNI 指定与上游证书校验不可用）。该开关在启动时读取，修改后需重启本程序生效。"
-        }
-        (DecryptionSite::DnsInterceptForward, true) => {
-            "根证书未被系统信任：DNS 拦截模式的转发监听不再本地解密，退回裸隧道（加速域名的 SNI 指定与上游证书校验不可用）。若刚刚安装证书，请重启本程序后生效。"
-        }
-        (DecryptionSite::DnsInterceptForward, false) => {
-            "已在设置中关闭本地 TLS 解密：DNS 拦截模式的转发监听不再本地解密，退回裸隧道（加速域名的 SNI 指定与上游证书校验不可用）。该开关在启动时读取，修改后需重启本程序生效。"
         }
         (DecryptionSite::DnsIntercept443, true) => {
             "根证书未被系统信任：DNS 拦截模式的 443 不再本地解密，退回裸中继（按 ClientHello 的 SNI 拨号，端到端 TLS）。若刚刚安装证书，请重启本程序后生效。"
@@ -730,24 +722,23 @@ impl ProxyManager {
         // is read here, once per start: it applies from the next start, never to a
         // proxy that is already running.
         //
-        // Every mode that listens as a forward proxy is judged by that single
-        // judgement - `System` and `Pac`, and the `DnsIntercept` forward listener as
-        // well (it serves manually pointed clients; the `DnsIntercept` 443 listener
-        // branches on it separately). With the gate closed `FwdRuntime.mitm` is
-        // `None`, so a TLS CONNECT falls back to the plain tunnel - the very path
-        // `System` / `Pac` take with their gate closed.
+        // The forward proxy `System` / `Pac` mode listens with is judged by that
+        // single judgement. With the gate closed `FwdRuntime.mitm` is `None`, so a
+        // TLS CONNECT falls back to the plain tunnel - the very path these modes
+        // take with their gate closed.
+        //
+        // `DnsIntercept` has no forward proxy: the original binds only the 443
+        // listener (plus the optional 80 redirect) in that mode. Its 443 listener
+        // asks the same judgement separately and reports its own fallback.
         let forward_proxy_mode = matches!(mode, ProxyMode::System | ProxyMode::Pac);
-        let mitm_listening_mode = is_decrypting_mode(mode);
         let decrypt_enabled = settings.enable_tls_decryption;
-        let mitm_armed = should_decrypt_locally(mode, decrypt_enabled, cert.is_installed());
-        if mitm_listening_mode && !mitm_armed {
-            // Either reason; the warning says which one it was.
-            let site = if forward_proxy_mode {
-                DecryptionSite::SystemOrPacForward
-            } else {
-                DecryptionSite::DnsInterceptForward
-            };
-            let msg = local_decryption_fallback_warning(site, decrypt_enabled);
+        let mitm_armed = forward_proxy_mode
+            && should_decrypt_locally(mode, decrypt_enabled, cert.is_installed());
+        if forward_proxy_mode && !mitm_armed {
+            let msg = local_decryption_fallback_warning(
+                DecryptionSite::SystemOrPacForward,
+                decrypt_enabled,
+            );
             log::warn!(target: "wtlite_core::proxy", "{msg}");
             let _ = log_tx.send(msg.to_string());
         }
@@ -978,8 +969,8 @@ impl ProxyManager {
             ProxyMode::DnsIntercept => {
                 // DNS interception steers accelerated domains to 127.0.0.1, so a
                 // listener on 443 is required to handle that traffic (mirrors the
-                // original, which starts both a MITM and a forward proxy in
-                // DNSIntercept mode).
+                // original, which binds its 443 listener - plus the optional 80
+                // redirect - in DNSIntercept mode and no forward proxy).
                 //
                 // Decrypting that traffic is only sound while the system trusts our
                 // root certificate and local decryption is switched on - the same
@@ -1000,22 +991,6 @@ impl ProxyManager {
                         }
                     };
                 self.start_tcp_redirect(443u16, mitm_port);
-                // Forward proxy on the configured port for non-accelerated HTTP
-                // (same address rule as System / PAC: a wildcard is narrowed to
-                // loopback on Windows, so this listener - which is not
-                // authenticated either - is not exposed to the LAN).
-                let ip = proxy_bind_ip(&settings.system_proxy_ip);
-                let fwd_bind: SocketAddr = (ip, settings.system_proxy_port).into();
-                let fwd_listener = match tokio::net::TcpListener::bind(fwd_bind).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        self.stop_inner();
-                        return Err(format!(
-                            "端口 {} 被占用或无法绑定: {e}",
-                            settings.system_proxy_port
-                        ));
-                    }
-                };
                 // The interceptor owns UDP:53, so the MITM's own upstream lookup
                 // must go through DoH — a plain UDP query would be intercepted back
                 // to 127.0.0.1 and the proxy would connect to itself.
@@ -1094,18 +1069,6 @@ impl ProxyManager {
                     };
                     tasks_443.push(task);
                 }
-                let fwd_rt = FwdRuntime {
-                    config: intercept_cfg,
-                    domains: domains_arc.clone(),
-                    manifest: manifest_arc.clone(),
-                    stats: stats.clone(),
-                    log_tx: log_tx.clone(),
-                    mitm: mitm_rt.clone(),
-                    upstream_pool: Arc::default(),
-                };
-                let task_fwd = tokio::spawn(async move {
-                    let _ = run_forward_proxy_on(fwd_listener, fwd_rt).await;
-                });
                 // Start the WinDivert DNS interceptor on a blocking thread.
                 let wd = Arc::new(DnsInterceptRuntime::new(
                     domains_arc.clone(),
@@ -1158,7 +1121,6 @@ impl ProxyManager {
                 }
                 let mut g = self.inner.lock().unwrap();
                 g.tasks.extend(tasks_443);
-                g.tasks.push(task_fwd);
                 g.tasks.extend(redirect_tasks);
                 g.windivert_stop = Some(stop_flag);
             }
@@ -1433,10 +1395,6 @@ mod tests {
             (
                 DecryptionSite::SystemOrPacForward,
                 "根证书未被系统信任：PAC / 系统代理模式的 TLS 不再本地解密，退回裸隧道（加速域名的 SNI 指定与上游证书校验不可用）。若刚刚安装证书，请重启本程序后生效。",
-            ),
-            (
-                DecryptionSite::DnsInterceptForward,
-                "根证书未被系统信任：DNS 拦截模式的转发监听不再本地解密，退回裸隧道（加速域名的 SNI 指定与上游证书校验不可用）。若刚刚安装证书，请重启本程序后生效。",
             ),
             (
                 DecryptionSite::DnsIntercept443,
