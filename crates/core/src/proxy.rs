@@ -185,7 +185,8 @@ async fn run_http_redirect_on(
                 // Kestrel parses this listener's requests (the original binds it
                 // through `ListenHttpReverseProxy`), so the same grammar, limits
                 // and Host rules apply; a rejected head has already been answered.
-                let Some((req, framing, http10)) = crate::http1::read_request_head(&mut tcp).await
+                let Some((req, framing, http10)) =
+                    crate::http1::read_request_head_without_100(&mut tcp).await
                 else {
                     break;
                 };

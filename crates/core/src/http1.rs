@@ -131,6 +131,22 @@ pub enum BodyFraming {
 pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
+    read_request_head_inner(stream, true).await
+}
+
+/// Like [`read_request_head`], but never answers `Expect: 100-continue`: a
+/// handler that completes without reading the body (the hosts-mode port-80
+/// redirect listener) never triggers Kestrel's lazy interim response.
+pub async fn read_request_head_without_100<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+) -> Option<(HttpRequest, BodyFraming, bool)> {
+    read_request_head_inner(stream, false).await
+}
+
+async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    send_100: bool,
+) -> Option<(HttpRequest, BodyFraming, bool)> {
     // `MaxRequestLineSize`: the request line, CRLF included, must fit here.
     const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
     // `MaxRequestHeadersTotalSize`: the header section after the request line.
@@ -406,8 +422,10 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let has_body = matches!(framing, BodyFraming::Length(n) if n > 0)
         || matches!(framing, BodyFraming::Chunked);
     // HTTP/1.0 does not define `Expect`: Kestrel ignores it there and never
-    // sends the interim 100 (probe-confirmed, with and without keep-alive).
-    if expects_continue && has_body && !http10 {
+    // sends the interim 100 (probe-confirmed, with and without keep-alive). A
+    // caller that answers without reading the body (`send_100 == false`) is
+    // Kestrel's lazy trigger never firing either.
+    if send_100 && expects_continue && has_body && !http10 {
         stream
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .await
@@ -3916,6 +3934,27 @@ mod tests {
             assert_eq!(interim, expects, "{head}");
             assert!(task.await.unwrap().is_some(), "{head}");
         }
+    }
+
+    /// The port-80 redirect listener never reads the body, so Kestrel's lazy
+    /// trigger for `100 Continue` never fires there.
+    #[tokio::test]
+    async fn the_no_body_reader_does_not_send_100_continue() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head_without_100(&mut server).await });
+        client
+            .write_all(
+                b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (_, framing, _) = task.await.unwrap().unwrap();
+        assert!(matches!(framing, BodyFraming::Length(5)));
+        let mut buf = [0u8; 256];
+        let seen =
+            tokio::time::timeout(std::time::Duration::from_millis(200), client.read(&mut buf))
+                .await;
+        assert!(seen.is_err(), "an interim 100 was sent");
     }
 
     /// The accelerator's proxy listener parses `CONNECT` with its own
