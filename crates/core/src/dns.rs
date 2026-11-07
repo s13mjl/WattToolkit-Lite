@@ -741,6 +741,12 @@ async fn resolve_tcp_outcome(
             Err(DnsQueryError::Failed(e)) => {
                 log::warn!("TCP DNS resolve failed for {} via {}: {}", host, srv, e);
             }
+            Err(DnsQueryError::Aborted) => {
+                // `Unexpected truncated result from TCP response`: the original
+                // throws and the query ends instead of asking another server.
+                log::warn!("TCP DNS response from {} was truncated", srv);
+                return None;
+            }
             Err(DnsQueryError::Truncated) => {
                 log::warn!("TCP DNS response from {} was truncated", srv);
             }
@@ -1035,6 +1041,9 @@ async fn resolve_udp_outcome(
             }
         }
         Err(DnsQueryError::Truncated) => UdpOutcome::Truncated,
+        // Only the TCP path can abort; the UDP exchange maps it like any other
+        // failed server.
+        Err(DnsQueryError::Aborted) => UdpOutcome::Miss,
         Err(DnsQueryError::Failed(e)) => {
             log::warn!("UDP DNS resolve failed for {} via {}: {}", host, server, e);
             UdpOutcome::Miss
@@ -1127,18 +1136,23 @@ const IPV6_PROBE_RETRIES: u32 = 1;
 /// Why one attempt failed, mirroring `LookupClient`'s error handling: timeouts
 /// and socket errors retry the same server, `ServerFailure` and `FormatError`
 /// responses do too, any other RCODE moves to the next server. `Truncated`
-/// asks the caller to repeat the whole server list over TCP.
+/// asks the caller to repeat the whole server list over TCP; `Abort` ends the
+/// query without trying another server (the original's thrown
+/// `Unexpected truncated result from TCP response`).
 enum DnsAttemptError {
     Transient(String),
     Response(u16),
     Truncated,
+    Abort(String),
     Fatal(String),
 }
 
-/// A failed query: TC switches transports; everything else just moves on.
+/// A failed query: TC switches transports; `Aborted` stops the whole query;
+/// everything else just moves on.
 #[derive(Debug)]
 enum DnsQueryError {
     Truncated,
+    Aborted,
     Failed(String),
 }
 
@@ -1191,6 +1205,10 @@ fn with_retries(
         match attempt(timeout) {
             Ok(answer) => return Ok(answer),
             Err(DnsAttemptError::Truncated) => return Err(DnsQueryError::Truncated),
+            Err(DnsAttemptError::Abort(e)) => {
+                log::warn!("[dns] {host} via {server} aborted: {e}");
+                return Err(DnsQueryError::Aborted);
+            }
             Err(DnsAttemptError::Fatal(e)) => return Err(DnsQueryError::Failed(e)),
             Err(DnsAttemptError::Response(code)) if !retry_same_server(code) => {
                 return Err(DnsQueryError::Failed(format!("dns rcode {code}")));
@@ -1333,7 +1351,7 @@ fn dns_query_tcp_once(
         return Err(DnsAttemptError::Transient("dns xid mismatch".into()));
     }
     if response[2] & 0x02 != 0 {
-        return Err(DnsAttemptError::Fatal("truncated tcp response".into()));
+        return Err(DnsAttemptError::Abort("truncated tcp response".into()));
     }
     let rcode = u16::from(response[3] & 0x0F);
     if rcode != 0 {
@@ -1743,6 +1761,25 @@ mod tests {
             io_attempt_error(Error::from(ErrorKind::ConnectionRefused)),
             DnsAttemptError::Fatal(_)
         ));
+    }
+
+    /// A TCP-truncated response aborts the query (`Unexpected truncated result
+    /// from TCP response`) instead of retrying or trying the next server.
+    #[test]
+    fn an_aborted_attempt_stops_the_server_loop() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = with_retries(
+            "abort.test",
+            "127.0.0.1".parse().unwrap(),
+            Duration::from_secs(1),
+            2,
+            |_| {
+                calls.set(calls.get() + 1);
+                Err(DnsAttemptError::Abort("truncated tcp response".into()))
+            },
+        );
+        assert!(matches!(result, Err(DnsQueryError::Aborted)));
+        assert_eq!(calls.get(), 1);
     }
 
     /// `QueryId.NewId` never yields zero and does not hand out a countable
