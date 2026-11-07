@@ -999,6 +999,10 @@ async fn doh_query_once(
             .map_err(|e| e.to_string())?;
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
+            // `DnsDohAnalysisService.GetDnsHttpClient`: `UseProxy = false` with
+            // `Proxy = HttpNoProxy.Instance`. ureq's default config would pick
+            // proxies up from the environment, which the original never does.
+            .proxy(None)
             .build();
         let agent: ureq::Agent = config.into();
         let mut resp = agent
@@ -1037,6 +1041,9 @@ async fn doh_probe_text(host: &str, doh_address: &str) -> Result<String, String>
     let body: Result<String, String> = tokio::task::spawn_blocking(move || {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(3)))
+            // `TestDNSOverHttpsAsync` builds its own `HttpClientHandler` with
+            // `UseProxy = false` and `Proxy = HttpNoProxy.Instance` too.
+            .proxy(None)
             .build();
         let agent: ureq::Agent = config.into();
         let mut resp = agent.get(&url).call().map_err(|e| e.to_string())?;
