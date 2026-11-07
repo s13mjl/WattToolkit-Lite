@@ -314,16 +314,21 @@ async fn resolve_a_with(
     doh_address: &str,
     use_cache: bool,
 ) -> Vec<IpAddr> {
-    let configured = parse_servers(dns);
-    // `DomainResolver.isIpv6` only becomes true when the HTTPS reverse proxy
-    // listener setup ran `CheckIpv6SupportAsync`; `ListenHttpProxy` (System /
-    // PAC) never does, so those modes ask A records only even on a dual-stack
-    // network. The probe result itself is cached for the process.
     let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
-    // The original yields AAAA first and then A (`DomainResolver` with
-    // `isIPv6` on) and keeps both families in the candidate list, so a broken
-    // IPv6 path still falls through to IPv4; the DoH legs ask the same order.
-    let qtypes = qtypes_for(v6);
+    resolve_a_for_family(host, dns, use_doh, doh_address, use_cache, v6).await
+}
+
+async fn resolve_a_for_family(
+    host: &str,
+    dns: &str,
+    use_doh: bool,
+    doh_address: &str,
+    use_cache: bool,
+    v6: bool,
+) -> Vec<IpAddr> {
+    let configured = parse_servers(dns);
+    // DoH falls back to A only for empty AAAA answers; plain DNS queries both families.
+    let qtype = if v6 { QType::Aaaa } else { QType::A };
     if use_doh {
         let doh = if doh_address.trim().is_empty() {
             dns_const::DNSPOD_DOH2
@@ -335,10 +340,7 @@ async fn resolve_a_with(
         // endpoint failed" warn, so the ~10 s burned by a dead configured
         // endpoint and the 5 s race were invisible.
         let t0 = Instant::now();
-        let mut ips = Vec::new();
-        for qtype in qtypes.iter().copied() {
-            ips.extend(resolve_doh_typed(host, doh, qtype, use_cache).await);
-        }
+        let ips = resolve_doh_typed(host, doh, qtype, use_cache).await;
         if !ips.is_empty() {
             log::info!(
                 "[dns] {host} -> {} addrs via DoH {doh} in {:?}",
@@ -354,10 +356,7 @@ async fn resolve_a_with(
         // The configured endpoint did not answer: race the endpoints that have
         // not been tried yet before giving up on DoH entirely.
         let t1 = Instant::now();
-        let mut ips = Vec::new();
-        for qtype in qtypes.iter().copied() {
-            ips.extend(race_doh(host, doh, qtype, use_cache).await);
-        }
+        let ips = race_doh(host, doh, qtype, use_cache).await;
         if !ips.is_empty() {
             log::info!(
                 "[dns] {host} -> {} addrs via raced DoH in {:?}",
@@ -404,16 +403,6 @@ fn parse_servers(dns: &str) -> Vec<IpAddr> {
         }
     }
     servers
-}
-
-/// The record types a resolution asks for, in the original's yield order:
-/// AAAA then A on a dual-stack network, A alone otherwise.
-fn qtypes_for(v6: bool) -> &'static [QType] {
-    if v6 {
-        &[QType::Aaaa, QType::A]
-    } else {
-        &[QType::A]
-    }
 }
 
 /// The plain-DNS legs, in the order the original yields them: AAAA first (only
@@ -1057,14 +1046,6 @@ pub async fn doh_latency(host: &str, doh_address: &str) -> Option<u128> {
 
 #[cfg(test)]
 mod tests {
-    /// AAAA is asked first on a dual-stack network and A always follows; an
-    /// IPv4-only network asks A alone, the original's `isIPv6` split.
-    #[test]
-    fn the_record_types_follow_the_originals_order() {
-        assert_eq!(qtypes_for(false), &[super::QType::A]);
-        assert_eq!(qtypes_for(true), &[super::QType::Aaaa, super::QType::A]);
-    }
-
     use super::*;
 
     /// The probe lists are the original's, in its order: `ProxyDNSs.Skip(1)` for
@@ -1438,6 +1419,39 @@ mod tests {
         let second = resolve_doh_typed("aaaa.test", &doh, QType::Aaaa, true).await;
         assert_eq!(second, first);
         assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn dual_stack_doh_stops_after_a_successful_aaaa_answer() {
+        let (doh, hits) = counted_doh_stub(
+            r#"{"Status":0,"Answer":[{"type":28,"TTL":60,"data":"2001:db8::9"}]}"#,
+        )
+        .await;
+        let host = "dual-stack-doh.test";
+        let expected = vec!["2001:db8::9".parse::<IpAddr>().unwrap()];
+        for (use_cache, requests) in [(true, 1), (true, 1), (false, 2)] {
+            let ips = resolve_a_for_family(host, "", true, &doh, use_cache, true).await;
+            assert_eq!(ips, expected);
+            assert_eq!(hits.load(Ordering::Relaxed), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_doh_returns_the_a_fallback_once() {
+        let (doh, hits) = counted_doh_stub(
+            r#"{"Status":0,"Answer":[{"type":1,"TTL":60,"data":"203.0.113.12"}]}"#,
+        )
+        .await;
+        let host = "dual-stack-fallback.test";
+        let expected = vec![IpAddr::from([203, 0, 113, 12])];
+        for (use_cache, requests) in [(true, 2), (true, 2), (false, 4)] {
+            let ips = resolve_a_for_family(host, "", true, &doh, use_cache, true).await;
+            assert_eq!(ips, expected);
+            assert_eq!(hits.load(Ordering::Relaxed), requests);
+        }
+        let ipv4 = resolve_a_for_family(host, "", true, &doh, false, false).await;
+        assert_eq!(ipv4, expected);
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
     }
 
     #[test]
