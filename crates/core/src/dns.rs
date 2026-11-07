@@ -210,13 +210,17 @@ impl QType {
 }
 
 /// Which resolver produced an answer. Part of the cache key, so an answer from
-/// one server is never served to a lookup that asked another one - the original
-/// keys its cache by `(DoH address, host:query type)` for the same reason.
+/// one resolver is never served to a lookup that asked another one.
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 enum CacheSource {
-    /// Plain UDP/DNS (the `None` case is the system resolver).
-    Udp(Option<IpAddr>),
-    /// DNS-over-HTTPS endpoint URL.
+    /// The OS resolver (`Dns.GetHostAddressesAsync`); its answers carry no TTL
+    /// and are never stored here.
+    System,
+    /// Plain DNS through `LookupClient`: its cache key is the question alone
+    /// (`ResponseCache.GetCacheKey` = `name:class:type`), so the answering name
+    /// server is deliberately not part of the key.
+    Plain,
+    /// DNS-over-HTTPS endpoint URL (the DoH service keys by endpoint too).
     Doh(String),
 }
 
@@ -243,12 +247,13 @@ pub fn clear_cache() {
 /// the response TTL - GitHub's A records carry TTLs of tens of seconds, and
 /// honouring them would re-query DoH on almost every page load. The plain legs
 /// go through `LookupClient`'s default cache (`UseCache = true`), which keeps a
-/// record for the TTL the resolver returned - a zero TTL is not cached at all,
-/// and the system resolver reports no TTL.
+/// response for the smallest TTL among its records - a zero TTL is not cached
+/// at all, and the system resolver reports no TTL.
 fn cache_ttl(source: &CacheSource, min_ttl_secs: u32) -> Duration {
     match source {
         CacheSource::Doh(_) => CACHE_TTL_CAP,
-        CacheSource::Udp(_) => Duration::from_secs(u64::from(min_ttl_secs)),
+        CacheSource::Plain => Duration::from_secs(u64::from(min_ttl_secs)),
+        CacheSource::System => Duration::ZERO,
     }
 }
 
@@ -427,31 +432,30 @@ fn doh_endpoint(doh_address: &str) -> &str {
 /// first resolution already queried the network and a second live pass would
 /// only repeat it.
 ///
-/// The plain legs consult the first configured server (or, unconfigured, the
-/// system resolver) with every enabled record type; all of those keys must hit,
-/// because the first live query of any leg means the enumeration already
-/// reached the network. The check and the resolution that follows it are not
-/// atomic - a concurrent request can populate or expire an entry in between -
-/// which only decides whether one extra query runs on an all-endpoints-failed
-/// path.
-pub async fn resolve_a_from_cache(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> bool {
-    let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
-    if use_doh {
-        let doh = doh_endpoint(doh_address);
-        return cache_get(&(
-            host.to_string(),
-            CacheSource::Doh(doh.to_string()),
-            if v6 { QType::Aaaa } else { QType::A },
-        ))
-        .is_some();
-    }
-    let server = parse_servers(dns).first().copied();
-    let hit =
-        |qtype: QType| cache_get(&(host.to_string(), CacheSource::Udp(server), qtype)).is_some();
-    if !hit(QType::A) {
+/// The plain leg is one `LookupClient.QueryAsync` (`AnalysisDomainIpAsync`):
+/// whether its response came from DnsClient's cache or the network, that
+/// response is final and no live continuation exists. Only the DoH leg can owe
+/// one, so the plain case always reports false. The check and the resolution
+/// that follows it are not atomic - a concurrent request can populate or expire
+/// an entry in between - which only decides whether one extra query runs on an
+/// all-endpoints-failed path.
+pub async fn resolve_a_from_cache(
+    host: &str,
+    _dns: &str,
+    use_doh: bool,
+    doh_address: &str,
+) -> bool {
+    if !use_doh {
         return false;
     }
-    !v6 || hit(QType::Aaaa)
+    let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
+    let doh = doh_endpoint(doh_address);
+    cache_get(&(
+        host.to_string(),
+        CacheSource::Doh(doh.to_string()),
+        if v6 { QType::Aaaa } else { QType::A },
+    ))
+    .is_some()
 }
 
 /// Whether the settings string denotes at least one DNS server, using the same
@@ -569,7 +573,15 @@ pub async fn is_support_ipv6() -> bool {
         let Some(server) = dns_const::PRIMARY_IPV6_ALI.parse::<IpAddr>().ok() else {
             return false;
         };
-        match dns_query(dns_const::IPV6_TEST_DOMAIN, server, QType::Aaaa) {
+        // `GetIsIpv6SupportAsync` owns a separate client: `Timeout = 1s`,
+        // `Retries = 1` (two tries) and `UseCache = false`.
+        match dns_query_with(
+            dns_const::IPV6_TEST_DOMAIN,
+            server,
+            QType::Aaaa,
+            IPV6_PROBE_TIMEOUT,
+            IPV6_PROBE_RETRIES,
+        ) {
             Ok((ips, _)) => ips.contains(&server),
             Err(e) => {
                 log::debug!("[dns] IPv6 support probe failed: {e}");
@@ -583,10 +595,33 @@ pub async fn is_support_ipv6() -> bool {
     ok
 }
 
+/// `DnsQueryAndServerSettings.ShuffleNameServers`: `UseRandomNameServer`
+/// defaults to true, so every query walks the servers in a fresh random order -
+/// the configured order is not a preference.
+fn shuffled_servers(servers: &[IpAddr]) -> Vec<IpAddr> {
+    use std::hash::BuildHasher;
+    let mut out = servers.to_vec();
+    if out.len() < 2 {
+        return out;
+    }
+    let mut seed = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        | 1;
+    for i in (1..out.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        out.swap(i, (seed % (i as u64 + 1)) as usize);
+    }
+    out
+}
+
 /// Plain-DNS lookup that always uses the exempted fixed source port. With
-/// configured servers they are asked in order and nothing else - the original's
-/// `dnsServers` branch never falls back to the machine's own servers; without
-/// one the machine's DNS servers answer (the `dnsServers == null` branch).
+/// configured servers only they are asked - the original's `dnsServers` branch
+/// never falls back to the machine's own servers - in the per-query random
+/// order `LookupClient` uses; without one the machine's DNS servers answer (the
+/// `dnsServers == null` branch).
 async fn plain_lookup(
     host: &str,
     configured: &[IpAddr],
@@ -594,8 +629,8 @@ async fn plain_lookup(
     use_cache: bool,
 ) -> Option<Vec<IpAddr>> {
     if !configured.is_empty() {
-        for srv in configured {
-            let ips = resolve_udp_typed(host, Some(*srv), qtype, use_cache).await;
+        for srv in shuffled_servers(configured) {
+            let ips = resolve_udp_typed(host, Some(srv), qtype, use_cache).await;
             log::debug!(
                 "[dns] plain lookup {host} ({}) via configured {srv} -> {ips:?}",
                 qtype.url_name()
@@ -606,7 +641,7 @@ async fn plain_lookup(
         }
         return None;
     }
-    for srv in system_dns_servers() {
+    for srv in shuffled_servers(&system_dns_servers()) {
         let ips = resolve_udp_typed(host, Some(srv), qtype, use_cache).await;
         log::debug!(
             "[dns] plain lookup {host} ({}) via system {srv} -> {ips:?}",
@@ -825,7 +860,12 @@ async fn resolve_udp_typed(
     qtype: QType,
     use_cache: bool,
 ) -> Vec<IpAddr> {
-    let key: CacheKey = (host.to_string(), CacheSource::Udp(server), qtype);
+    let source = if server.is_some() {
+        CacheSource::Plain
+    } else {
+        CacheSource::System
+    };
+    let key: CacheKey = (host.to_string(), source, qtype);
     if use_cache {
         if let Some(ips) = cache_get(&key) {
             return ips;
@@ -891,7 +931,73 @@ extern "system" {
 const SO_REUSEADDR: i32 = 0x0004;
 const SOL_SOCKET: i32 = 0xFFFF;
 
+/// `DnsQueryOptions.Timeout` / `Retries` defaults of the original's
+/// `LookupClient`: a 5-second operation per try and two retries (three tries)
+/// per name server, only for transient failures.
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_QUERY_RETRIES: u32 = 2;
+/// `GetIsIpv6SupportAsync` builds its own client with `Retries = 1` and
+/// `Timeout = 1s`.
+const IPV6_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const IPV6_PROBE_RETRIES: u32 = 1;
+
+/// Why one UDP attempt failed, mirroring `LookupClient`'s error handling:
+/// timeouts and socket errors retry the same server, `ServerFailure` and
+/// `FormatError` responses do too, any other RCODE moves to the next server.
+enum DnsAttemptError {
+    Transient(String),
+    Response(u16),
+    Fatal(String),
+}
+
 fn dns_query(host: &str, server: IpAddr, qtype: QType) -> Result<(Vec<IpAddr>, u32), String> {
+    dns_query_with(host, server, qtype, DNS_QUERY_TIMEOUT, DNS_QUERY_RETRIES)
+}
+
+/// `ResolveQueryAsync`'s per-server loop: `Retries + 1` tries for transient
+/// failures and `ServerFailure`/`FormatError` responses; anything else gives up
+/// on this server and `plain_lookup` asks the next one.
+fn dns_query_with(
+    host: &str,
+    server: IpAddr,
+    qtype: QType,
+    timeout: Duration,
+    retries: u32,
+) -> Result<(Vec<IpAddr>, u32), String> {
+    let mut last_err = String::new();
+    for attempt in 0..=retries {
+        match dns_query_once(host, server, qtype, timeout) {
+            Ok(answer) => return Ok(answer),
+            Err(DnsAttemptError::Fatal(e)) => return Err(e),
+            Err(DnsAttemptError::Response(code)) if !retry_same_server(code) => {
+                return Err(format!("dns rcode {code}"));
+            }
+            Err(DnsAttemptError::Response(code)) => last_err = format!("dns rcode {code}"),
+            Err(DnsAttemptError::Transient(e)) => last_err = e,
+        }
+        if attempt < retries {
+            log::debug!(
+                "[dns] {host} via {server} failed ({last_err}); retrying {}/{}",
+                attempt + 2,
+                retries + 1
+            );
+        }
+    }
+    Err(last_err)
+}
+
+/// `HandleDnsResponseException`: with `ContinueOnDnsError` (the default) only
+/// `ServerFailure` and `FormatError` are retried on the same server.
+fn retry_same_server(rcode: u16) -> bool {
+    rcode == 1 || rcode == 2
+}
+
+fn dns_query_once(
+    host: &str,
+    server: IpAddr,
+    qtype: QType,
+    timeout: Duration,
+) -> Result<(Vec<IpAddr>, u32), DnsAttemptError> {
     // Per-query socket: no shared state, no Mutex, full concurrency. Each query
     // gets its own socket so responses can never be cross-stolen. Try to bind
     // OURS_DNS_SRC_PORT with SO_REUSEADDR (lets multiple sockets share the port
@@ -903,7 +1009,7 @@ fn dns_query(host: &str, server: IpAddr, qtype: QType) -> Result<(Vec<IpAddr>, u
     let bind_addr = if server.is_ipv4() { "0.0.0.0" } else { "::" };
     let sock = UdpSocket::bind((bind_addr, OURS_DNS_SRC_PORT))
         .or_else(|_| UdpSocket::bind((bind_addr, 0)))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| DnsAttemptError::Fatal(e.to_string()))?;
     // Enable SO_REUSEADDR so concurrent queries can all use port 53453.
     unsafe {
         let val: i32 = 1;
@@ -915,27 +1021,34 @@ fn dns_query(host: &str, server: IpAddr, qtype: QType) -> Result<(Vec<IpAddr>, u
             std::mem::size_of::<i32>() as i32,
         );
     }
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = sock.set_read_timeout(Some(timeout));
 
     let mut buf = [0u8; 4096];
     let id = DNS_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let packet = build_a_query_with_id(host, id, qtype, &mut buf)?;
+    let packet =
+        build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
     let target = std::net::SocketAddr::new(server, 53);
-    sock.send_to(&packet, target).map_err(|e| e.to_string())?;
+    sock.send_to(&packet, target)
+        .map_err(|e| DnsAttemptError::Transient(e.to_string()))?;
     let id_bytes = id.to_be_bytes();
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("dns timeout".into());
+            return Err(DnsAttemptError::Transient("dns timeout".into()));
         }
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
                 if n >= 2 && buf[0] == id_bytes[0] && buf[1] == id_bytes[1] {
-                    return parse_a_response(&buf[..n], qtype);
+                    // `DnsQueryResponse.HasError` checks the header RCODE first.
+                    let rcode = u16::from(buf[3] & 0x0F);
+                    if rcode != 0 {
+                        return Err(DnsAttemptError::Response(rcode));
+                    }
+                    return parse_a_response(&buf[..n], qtype).map_err(DnsAttemptError::Fatal);
                 }
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(DnsAttemptError::Transient(e.to_string())),
         }
     }
 }
@@ -1048,14 +1161,17 @@ pub async fn resolve_tcp(host: &str, server: IpAddr) -> Vec<IpAddr> {
     .unwrap_or_default()
 }
 
-/// Parse the records of `qtype` and the smallest TTL they carry from a DNS
-/// response. Records of other types (e.g. the CNAME chain) are skipped entirely,
-/// so neither addresses nor TTLs leak across families.
+/// Parse the answers of `qtype` and the TTL `ResponseCache.Add` would keep the
+/// response for: the smallest TTL of every non-OPT record in all three
+/// sections. Addresses still come only from the answer section and only from
+/// the queried family, so no address leaks across families.
 fn parse_a_response(buf: &[u8], qtype: QType) -> Result<(Vec<IpAddr>, u32), String> {
     if buf.len() < 12 {
         return Err("short packet".into());
     }
     let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let nscount = u16::from_be_bytes([buf[8], buf[9]]) as usize;
+    let arcount = u16::from_be_bytes([buf[10], buf[11]]) as usize;
     let mut i = 12usize;
     while i < buf.len() && buf[i] != 0 {
         let len = buf[i] as usize;
@@ -1064,7 +1180,8 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<(Vec<IpAddr>, u32), Stri
     i += 5;
     let mut out = Vec::new();
     let mut min_ttl = u32::MAX;
-    for _ in 0..ancount {
+    for section in 0..(ancount + nscount + arcount) {
+        let in_answers = section < ancount;
         if i >= buf.len() {
             break;
         }
@@ -1085,8 +1202,11 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<(Vec<IpAddr>, u32), Stri
         let ttl = u32::from_be_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
         let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
         i += 10;
-        if rtype == qtype.code() {
+        // OPT 记录（TYPE 41）的 TTL 字段不是寿命，`ResponseCache` 不计入。
+        if rtype != 41 {
             min_ttl = min_ttl.min(ttl);
+        }
+        if in_answers && rtype == qtype.code() {
             if qtype == QType::A && rdlen == 4 && i + 4 <= buf.len() {
                 out.push(IpAddr::from([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]));
             } else if qtype == QType::Aaaa && rdlen == 16 && i + 16 <= buf.len() {
@@ -1177,19 +1297,28 @@ mod tests {
     /// 每条记录给出 (`TTL`, `TYPE`, `RDATA`)，RDLENGTH 取 RDATA 长度，因此 A/AAAA
     /// 之外的记录类型也能拼出来。
     fn response_with(records: &[(u32, u16, &[u8])]) -> Vec<u8> {
+        response_sections(records, &[], &[])
+    }
+
+    fn response_sections(
+        answers: &[(u32, u16, &[u8])],
+        authorities: &[(u32, u16, &[u8])],
+        additionals: &[(u32, u16, &[u8])],
+    ) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&[0x12, 0x34]); // ID
         b.extend_from_slice(&[0x81, 0x80]); // 标准响应
         b.extend_from_slice(&[0x00, 0x01]); // QDCOUNT
-        b.extend_from_slice(&(records.len() as u16).to_be_bytes()); // ANCOUNT
-        b.extend_from_slice(&[0, 0, 0, 0]); // NSCOUNT / ARCOUNT
+        b.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
+        b.extend_from_slice(&(authorities.len() as u16).to_be_bytes()); // NSCOUNT
+        b.extend_from_slice(&(additionals.len() as u16).to_be_bytes()); // ARCOUNT
         for label in ["www", "example", "com"] {
             b.push(label.len() as u8);
             b.extend_from_slice(label.as_bytes());
         }
         b.push(0);
         b.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
-        for (ttl, rtype, rdata) in records {
+        for (ttl, rtype, rdata) in answers.iter().chain(authorities).chain(additionals) {
             b.extend_from_slice(&[0xC0, 0x0C]); // NAME 指针
             b.extend_from_slice(&rtype.to_be_bytes()); // TYPE
             b.extend_from_slice(&[0x00, 0x01]); // CLASS=IN
@@ -1218,20 +1347,65 @@ mod tests {
     #[test]
     fn a_response_yields_only_the_family_that_was_asked_for() {
         let v6 = [0x24, 0x00, 0x32, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let buf = response_with(&[(300, 1, &[1, 2, 3, 4]), (60, 28, &v6)]);
-        // A 查询只拿 v4、TTL 也只取 v4 记录的；AAAA 查询反之（原项目按
-        // host:queryType 分键，两族结果不得互相顶替）。
+        // 每个查询收到的响应只含本族的记录，地址不得跨族混入。
+        let a = response_with(&[(300, 1, &[1, 2, 3, 4])]);
         assert_eq!(
-            parse_a_response(&buf, QType::A).unwrap(),
+            parse_a_response(&a, QType::A).unwrap(),
             (vec![IpAddr::from([1, 2, 3, 4])], 300)
         );
+        let aaaa = response_with(&[(60, 28, &v6)]);
         assert_eq!(
-            parse_a_response(&buf, QType::Aaaa).unwrap(),
+            parse_a_response(&aaaa, QType::Aaaa).unwrap(),
             (vec!["2400:3200::1".parse::<IpAddr>().unwrap()], 60)
         );
-        // 其它类型（如 CNAME）既不产出地址也不参与最小 TTL。
-        let cname = response_with(&[(10, 5, b"target.example.com")]);
-        assert_eq!(parse_a_response(&cname, QType::A).unwrap(), (Vec::new(), 0));
+        // CNAME 不产出地址，但 `ResponseCache.Add` 会把它计入最小 TTL。
+        let cname = response_with(&[(10, 5, b"target.example.com"), (300, 1, &[1, 2, 3, 4])]);
+        assert_eq!(
+            parse_a_response(&cname, QType::A).unwrap(),
+            (vec![IpAddr::from([1, 2, 3, 4])], 10)
+        );
+    }
+
+    #[test]
+    fn the_cache_ttl_covers_every_section_but_skips_opt() {
+        // `AllRecords` 是回答 + 权威 + 附加三个区段，最小 TTL 来自任一记录。
+        let buf = response_sections(
+            &[(300, 1, &[1, 2, 3, 4])],
+            &[(30, 2, b"ns.example.com")],
+            &[(20, 1, &[5, 6, 7, 8])],
+        );
+        let (ips, ttl) = parse_a_response(&buf, QType::A).unwrap();
+        // 附加区的 A 记录不是回答，不产出地址，但 TTL 20 照样压短缓存。
+        assert_eq!(ips, vec![IpAddr::from([1, 2, 3, 4])]);
+        assert_eq!(ttl, 20);
+
+        // OPT（TYPE 41）的 TTL 字段不是寿命，不得把缓存寿命压成 0。
+        let opt = response_sections(&[(300, 1, &[1, 2, 3, 4])], &[], &[(0, 41, &[])]);
+        assert_eq!(parse_a_response(&opt, QType::A).unwrap().1, 300);
+    }
+
+    /// `HandleDnsResponseException`: only SERVFAIL/FORMERR retry the same server.
+    #[test]
+    fn dnsclient_retries_servfail_and_formerr_on_the_same_server() {
+        assert!(retry_same_server(1)); // FormatError
+        assert!(retry_same_server(2)); // ServerFailure
+        assert!(!retry_same_server(0)); // NoError 不是错误
+        assert!(!retry_same_server(3)); // NXDOMAIN
+        assert!(!retry_same_server(5)); // Refused
+    }
+
+    /// `ShuffleNameServers` keeps the set, not the order (`UseRandomNameServer`
+    /// defaults to true).
+    #[test]
+    fn dnsclient_walks_the_servers_in_a_fresh_random_order() {
+        let servers: Vec<IpAddr> = ["119.29.29.29", "182.254.116.116", "223.5.5.5"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let mut shuffled = shuffled_servers(&servers);
+        shuffled.sort();
+        assert_eq!(shuffled, servers);
+        assert_eq!(shuffled_servers(&servers[..1]), servers[..1].to_vec());
     }
 
     #[test]
@@ -1273,21 +1447,19 @@ mod tests {
         assert_eq!(cache_ttl(&doh, 60), CACHE_TTL_CAP);
         assert_eq!(cache_ttl(&doh, 3600), CACHE_TTL_CAP);
         assert_eq!(cache_ttl(&doh, 0), CACHE_TTL_CAP);
-        // `LookupClient`'s cache honours each record's TTL; a zero TTL (the
-        // system resolver) is not kept.
-        let udp = CacheSource::Udp(None);
-        assert_eq!(cache_ttl(&udp, 60), Duration::from_secs(60));
-        assert_eq!(cache_ttl(&udp, 3600), Duration::from_secs(3600));
-        assert_eq!(cache_ttl(&udp, 0), Duration::ZERO);
+        // `LookupClient`'s cache honours the response's TTL; a zero TTL is not
+        // kept and the system resolver's answers (no TTL) never enter it.
+        let plain = CacheSource::Plain;
+        assert_eq!(cache_ttl(&plain, 60), Duration::from_secs(60));
+        assert_eq!(cache_ttl(&plain, 3600), Duration::from_secs(3600));
+        assert_eq!(cache_ttl(&plain, 0), Duration::ZERO);
+        let system = CacheSource::System;
+        assert_eq!(cache_ttl(&system, 3600), Duration::ZERO);
     }
 
     #[test]
     fn a_fresh_answer_is_served_and_an_empty_one_is_not_stored() {
-        let key: CacheKey = (
-            "a-fresh.test".to_string(),
-            CacheSource::Udp(Some("1.2.3.4".parse().unwrap())),
-            QType::A,
-        );
+        let key: CacheKey = ("a-fresh.test".to_string(), CacheSource::Plain, QType::A);
         assert!(cache_get(&key).is_none());
         cache_put(
             key.clone(),
@@ -1297,7 +1469,7 @@ mod tests {
         assert_eq!(cache_get(&key), Some(vec![IpAddr::from([9, 9, 9, 9])]));
 
         // 空回答（解析失败）不进缓存，避免把一次超时变成数分钟的解析黑洞。
-        let empty: CacheKey = ("a-empty.test".to_string(), CacheSource::Udp(None), QType::A);
+        let empty: CacheKey = ("a-empty.test".to_string(), CacheSource::System, QType::A);
         cache_put(empty.clone(), &[], Duration::from_secs(60));
         assert!(cache_get(&empty).is_none());
     }
@@ -1316,14 +1488,10 @@ mod tests {
         );
         assert!(cache_get(&expired).is_none());
 
-        // 同一个 host 由不同解析器给出，互不顶替（原项目按 (DoH 地址, host:类型) 分键）。
-        let udp: CacheKey = (
-            "src.test".to_string(),
-            CacheSource::Udp(Some("5.6.7.8".parse().unwrap())),
-            QType::A,
-        );
+        // 同一个 host 由不同解析器给出，互不顶替（DoH 按端点、明文按问题域分键）。
+        let plain: CacheKey = ("src.test".to_string(), CacheSource::Plain, QType::A);
         cache_put(
-            udp.clone(),
+            plain.clone(),
             &[IpAddr::from([2, 2, 2, 2])],
             Duration::from_secs(60),
         );
@@ -1332,15 +1500,11 @@ mod tests {
             CacheSource::Doh("https://doh.test/resolve".to_string()),
             QType::A,
         );
-        assert_eq!(cache_get(&udp), Some(vec![IpAddr::from([2, 2, 2, 2])]));
+        assert_eq!(cache_get(&plain), Some(vec![IpAddr::from([2, 2, 2, 2])]));
         assert!(cache_get(&doh).is_none());
 
         // 同一个 host、同一个解析器，但查询族不同也不得顶替（DoH 地址, host:类型）。
-        let aaaa: CacheKey = (
-            "src.test".to_string(),
-            CacheSource::Udp(Some("5.6.7.8".parse().unwrap())),
-            QType::Aaaa,
-        );
+        let aaaa: CacheKey = ("src.test".to_string(), CacheSource::Plain, QType::Aaaa);
         assert!(cache_get(&aaaa).is_none());
     }
 
@@ -1579,16 +1743,15 @@ mod tests {
         assert!(resolve_a_from_cache(host, "", true, doh).await);
         // An unset address selects the built-in default endpoint, not this one.
         assert!(!resolve_a_from_cache(host, "", true, "").await);
-        // The plain legs consult the first configured server (none = the system
-        // resolver).
+        // The plain leg is a single `LookupClient.QueryAsync`: cached or live,
+        // its response is final, so no live continuation is ever owed.
         assert!(!resolve_a_from_cache(host, "", false, "").await);
         cache_put(
-            (host.to_string(), CacheSource::Udp(None), QType::A),
+            (host.to_string(), CacheSource::Plain, QType::A),
             &[IpAddr::from([203, 0, 113, 21])],
             CACHE_TTL_CAP,
         );
-        assert!(resolve_a_from_cache(host, "", false, "").await);
-        // A different first server is a different cache entry.
+        assert!(!resolve_a_from_cache(host, "", false, "").await);
         assert!(!resolve_a_from_cache(host, "1.1.1.1", false, "").await);
     }
 
