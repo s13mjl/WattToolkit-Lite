@@ -1992,6 +1992,74 @@ async fn write_body<W: AsyncWriteExt + Unpin>(writer: &mut W, buf: &[u8]) -> Res
     Ok(())
 }
 
+/// Relay an upgraded (101) connection in both directions, resetting the same
+/// 100-second activity budget on every byte.
+///
+/// The original's upgrade copier applies `ForwarderRequestConfig.ActivityTimeout`
+/// to upgrades too (its `UpgradeActivityTimeout` failure), so a tunnel that
+/// moves nothing for 100 s is closed; a plain `copy_bidirectional` would keep an
+/// idle WebSocket open indefinitely. Half-close is preserved: one side's EOF
+/// shuts the peer's write half down and the other direction keeps running.
+pub(crate) async fn copy_upgraded<A, B>(a: &mut A, b: &mut B) -> Option<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+    let pump = async {
+        tokio::join!(
+            copy_with_activity(&mut ar, &mut bw, &activity),
+            copy_with_activity(&mut br, &mut aw, &activity),
+        )
+    };
+    tokio::pin!(pump);
+    let watchdog = async {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(BODY_IDLE_TIMEOUT) => return,
+                _ = activity.notified() => {}
+            }
+        }
+    };
+    tokio::select! {
+        (up, down) = &mut pump => match (up, down) {
+            (Ok(up), Ok(down)) => Some((up, down)),
+            _ => None,
+        },
+        _ = watchdog => None,
+    }
+}
+
+async fn copy_with_activity<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    activity: &tokio::sync::Notify,
+) -> Result<u64, ()>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut moved = 0u64;
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => {
+                let _ = writer.shutdown().await;
+                return Ok(moved);
+            }
+            Ok(n) => n,
+            Err(_) => return Err(()),
+        };
+        if writer.write_all(&buf[..n]).await.is_err() {
+            return Err(());
+        }
+        moved += n as u64;
+        activity.notify_one();
+    }
+}
+
 async fn read_full<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> Result<(), ()> {
     let mut offset = 0;
     while offset < buf.len() {

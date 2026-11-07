@@ -1844,7 +1844,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         ));
         // `(client -> upstream, upstream -> client)`, the same pair of directions
         // the original counts per read and per write.
-        if let Ok((up, down)) = tokio::io::copy_bidirectional(write_half, &mut stream).await {
+        if let Some((up, down)) = http1::copy_upgraded(write_half, &mut stream).await {
             let now = std::time::Instant::now();
             let mut s = rt.stats.lock().unwrap();
             s.on_flow(crate::proxy::FlowType::Read, up, now);

@@ -5436,7 +5436,7 @@ where
             "[HTTP] {method} {host} upgraded to {}",
             head.reason
         ));
-        if let Ok((up, down)) = tokio::io::copy_bidirectional(tcp, upstream).await {
+        if let Some((up, down)) = http1::copy_upgraded(tcp, upstream).await {
             let now = std::time::Instant::now();
             let mut s = rt.stats.lock().unwrap();
             s.on_flow(crate::proxy::FlowType::Read, up, now);
