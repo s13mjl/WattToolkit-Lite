@@ -271,15 +271,12 @@ fn cache_get(key: &CacheKey) -> Option<Vec<IpAddr>> {
     }
 }
 
-/// Store a successful answer. An empty answer is deliberately not cached: the
-/// original's cache only prepends candidates and its live query still runs once
-/// they fail (`DnsDohAnalysisDomainIpAsync` L175-L209), so an empty entry is
-/// inert there - keeping empty results out of the table is a harmless
-/// simplification.
-fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration) {
-    // A zero lifetime (the system resolver reports no TTL) cannot be consulted
-    // before it expires, so it is not stored at all.
-    if ips.is_empty() || ttl.is_zero() {
+/// Store a successful answer. An unanswered empty result is not cached, but a
+/// response that answered the question without addresses (a CNAME-only A/AAAA
+/// answer counts as answered to DnsClient) is, when the caller says so. A zero
+/// lifetime (the system resolver reports no TTL) is never stored.
+fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration, store_empty: bool) {
+    if (ips.is_empty() && !store_empty) || ttl.is_zero() {
         return;
     }
     let mut table = cache_table().lock().unwrap();
@@ -575,16 +572,16 @@ pub async fn is_support_ipv6() -> bool {
         };
         // `GetIsIpv6SupportAsync` owns a separate client: `Timeout = 1s`,
         // `Retries = 1` (two tries) and `UseCache = false`.
-        match dns_query_with(
+        match dns_query_udp_with(
             dns_const::IPV6_TEST_DOMAIN,
             server,
             QType::Aaaa,
             IPV6_PROBE_TIMEOUT,
             IPV6_PROBE_RETRIES,
         ) {
-            Ok((ips, _)) => ips.contains(&server),
+            Ok(answer) => answer.ips.contains(&server),
             Err(e) => {
-                log::debug!("[dns] IPv6 support probe failed: {e}");
+                log::debug!("[dns] IPv6 support probe failed: {e:?}");
                 false
             }
         }
@@ -628,27 +625,79 @@ async fn plain_lookup(
     qtype: QType,
     use_cache: bool,
 ) -> Option<Vec<IpAddr>> {
-    if !configured.is_empty() {
-        for srv in shuffled_servers(configured) {
-            let ips = resolve_udp_typed(host, Some(srv), qtype, use_cache).await;
-            log::debug!(
-                "[dns] plain lookup {host} ({}) via configured {srv} -> {ips:?}",
-                qtype.url_name()
-            );
-            if !ips.is_empty() {
+    let (servers, kind) = if configured.is_empty() {
+        (shuffled_servers(&system_dns_servers()), "system")
+    } else {
+        (shuffled_servers(configured), "configured")
+    };
+    for srv in &servers {
+        match resolve_udp_outcome(host, *srv, qtype, use_cache).await {
+            UdpOutcome::Served(ips) => {
+                log::debug!(
+                    "[dns] plain lookup {host} ({}) via {kind} {srv} -> {ips:?}",
+                    qtype.url_name()
+                );
                 return Some(ips);
             }
+            UdpOutcome::Miss => {
+                log::debug!(
+                    "[dns] plain lookup {host} ({}) via {kind} {srv} -> no answer",
+                    qtype.url_name()
+                );
+            }
+            UdpOutcome::Truncated => {
+                // `QueryInternalAsync`: a truncated UDP response abandons the
+                // UDP pass and re-runs the whole (same, shuffled) server list
+                // over TCP.
+                log::debug!(
+                    "[dns] plain lookup {host} ({}) truncated via {kind} {srv}; retrying over TCP",
+                    qtype.url_name()
+                );
+                return resolve_tcp_outcome(host, &servers, qtype).await;
+            }
         }
-        return None;
     }
-    for srv in shuffled_servers(&system_dns_servers()) {
-        let ips = resolve_udp_typed(host, Some(srv), qtype, use_cache).await;
-        log::debug!(
-            "[dns] plain lookup {host} ({}) via system {srv} -> {ips:?}",
-            qtype.url_name()
-        );
-        if !ips.is_empty() {
-            return Some(ips);
+    None
+}
+
+/// The TCP fallback pass: every server again, in the same order, with the same
+/// response handling (a CNAME-only answer counts as answered and is cached).
+async fn resolve_tcp_outcome(host: &str, servers: &[IpAddr], qtype: QType) -> Option<Vec<IpAddr>> {
+    for srv in servers {
+        let srv = *srv;
+        let host_owned = host.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            dns_query_tcp_with(
+                &host_owned,
+                srv,
+                qtype,
+                DNS_QUERY_TIMEOUT,
+                DNS_QUERY_RETRIES,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(DnsQueryError::Failed(format!("dns task failed: {e}"))));
+        match result {
+            Ok(answer) => {
+                if answer.ips.is_empty() && !answer.cname {
+                    continue;
+                }
+                let ttl = cache_ttl(&CacheSource::Plain, answer.min_ttl);
+                let key: CacheKey = (host.to_string(), CacheSource::Plain, qtype);
+                cache_put(key, &answer.ips, ttl, answer.cname);
+                log::debug!(
+                    "[dns] TCP lookup {host} ({}) via {srv} -> {:?}",
+                    qtype.url_name(),
+                    answer.ips
+                );
+                return Some(answer.ips);
+            }
+            Err(DnsQueryError::Failed(e)) => {
+                log::warn!("TCP DNS resolve failed for {} via {}: {}", host, srv, e);
+            }
+            Err(DnsQueryError::Truncated) => {
+                log::warn!("TCP DNS response from {} was truncated", srv);
+            }
         }
     }
     None
@@ -758,6 +807,7 @@ pub async fn resolve_doh_typed(
             ),
             &fallback,
             CACHE_TTL_CAP,
+            false,
         );
     }
     fallback
@@ -814,7 +864,7 @@ async fn doh_query_once(
         }
     };
     let ttl = cache_ttl(&key.1, min_ttl);
-    cache_put(key, &ips, ttl);
+    cache_put(key, &ips, ttl, false);
     ips
 }
 
@@ -850,58 +900,104 @@ pub async fn resolve_udp(host: &str, server: Option<IpAddr>) -> Vec<IpAddr> {
     resolve_udp_typed(host, server, QType::A, true).await
 }
 
+/// What one plain server gave us, mirroring `ProcessResponseMessage`: a response
+/// that answers the question (for A/AAAA a CNAME in the answer section counts,
+/// even without addresses), no usable answer (ask the next server), or the TC
+/// flag (switch the whole query to TCP).
+enum UdpOutcome {
+    Served(Vec<IpAddr>),
+    Miss,
+    Truncated,
+}
+
 /// `qtype` selects the family asked of the server; the system-resolver branch
 /// (`server == None`) filters the OS answers down to the same family, so one
-/// cache entry never mixes record types - and the previously hardcoded
-/// IPv4-only filter is lifted once IPv6 is usable.
+/// cache entry never mixes record types.
 async fn resolve_udp_typed(
     host: &str,
     server: Option<IpAddr>,
     qtype: QType,
     use_cache: bool,
 ) -> Vec<IpAddr> {
-    let source = if server.is_some() {
-        CacheSource::Plain
-    } else {
-        CacheSource::System
+    let Some(srv) = server else {
+        return system_lookup(host, qtype, use_cache).await;
     };
-    let key: CacheKey = (host.to_string(), source, qtype);
+    match resolve_udp_outcome(host, srv, qtype, use_cache).await {
+        UdpOutcome::Served(ips) => ips,
+        UdpOutcome::Miss | UdpOutcome::Truncated => Vec::new(),
+    }
+}
+
+/// One UDP server, cache included. The plain cache key is the question alone,
+/// exactly like `ResponseCache.GetCacheKey`.
+async fn resolve_udp_outcome(
+    host: &str,
+    server: IpAddr,
+    qtype: QType,
+    use_cache: bool,
+) -> UdpOutcome {
+    let key: CacheKey = (host.to_string(), CacheSource::Plain, qtype);
+    if use_cache {
+        if let Some(ips) = cache_get(&key) {
+            return UdpOutcome::Served(ips);
+        }
+    }
+    let host_owned = host.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        dns_query_udp_with(
+            &host_owned,
+            server,
+            qtype,
+            DNS_QUERY_TIMEOUT,
+            DNS_QUERY_RETRIES,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(DnsQueryError::Failed(format!("dns task failed: {e}"))));
+    match result {
+        Ok(answer) => {
+            let answered = !answer.ips.is_empty() || answer.cname;
+            let ttl = cache_ttl(&CacheSource::Plain, answer.min_ttl);
+            cache_put(key, &answer.ips, ttl, answer.cname);
+            if answered {
+                UdpOutcome::Served(answer.ips)
+            } else {
+                UdpOutcome::Miss
+            }
+        }
+        Err(DnsQueryError::Truncated) => UdpOutcome::Truncated,
+        Err(DnsQueryError::Failed(e)) => {
+            log::warn!("UDP DNS resolve failed for {} via {}: {}", host, server, e);
+            UdpOutcome::Miss
+        }
+    }
+}
+
+/// The machine's own resolver (`Dns.GetHostAddressesAsync`), filtered to the
+/// asked family. It reports no TTL, so nothing is kept here.
+async fn system_lookup(host: &str, qtype: QType, use_cache: bool) -> Vec<IpAddr> {
+    let key: CacheKey = (host.to_string(), CacheSource::System, qtype);
     if use_cache {
         if let Some(ips) = cache_get(&key) {
             return ips;
         }
     }
     let host = host.to_string();
-    let (ips, min_ttl) = tokio::task::spawn_blocking(move || -> (Vec<IpAddr>, u32) {
-        if let Some(srv) = server {
-            match dns_query(&host, srv, qtype) {
-                Ok(answer) => answer,
-                Err(e) => {
-                    log::warn!("UDP DNS resolve failed for {} via {}: {}", host, srv, e);
-                    (Vec::new(), 0)
-                }
-            }
-        } else {
-            match std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 443u16)) {
-                // The system resolver reports no TTL, hence the `0`.
-                Ok(addrs) => (
-                    addrs
-                        .map(|a| a.ip())
-                        .filter(|ip| family_matches(*ip, qtype))
-                        .collect(),
-                    0,
-                ),
-                Err(e) => {
-                    log::warn!("System resolve failed for {}: {}", host, e);
-                    (Vec::new(), 0)
-                }
+    let ips = tokio::task::spawn_blocking(move || -> Vec<IpAddr> {
+        match std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 443u16)) {
+            Ok(addrs) => addrs
+                .map(|a| a.ip())
+                .filter(|ip| family_matches(*ip, qtype))
+                .collect(),
+            Err(e) => {
+                log::warn!("System resolve failed for {}: {}", host, e);
+                Vec::new()
             }
         }
     })
     .await
     .unwrap_or_default();
-    let ttl = cache_ttl(&key.1, min_ttl);
-    cache_put(key, &ips, ttl);
+    cache_put(key, &ips, Duration::ZERO, false);
     ips
 }
 
@@ -941,49 +1037,89 @@ const DNS_QUERY_RETRIES: u32 = 2;
 const IPV6_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const IPV6_PROBE_RETRIES: u32 = 1;
 
-/// Why one UDP attempt failed, mirroring `LookupClient`'s error handling:
-/// timeouts and socket errors retry the same server, `ServerFailure` and
-/// `FormatError` responses do too, any other RCODE moves to the next server.
+/// Why one attempt failed, mirroring `LookupClient`'s error handling: timeouts
+/// and socket errors retry the same server, `ServerFailure` and `FormatError`
+/// responses do too, any other RCODE moves to the next server. `Truncated`
+/// asks the caller to repeat the whole server list over TCP.
 enum DnsAttemptError {
     Transient(String),
     Response(u16),
+    Truncated,
     Fatal(String),
 }
 
-fn dns_query(host: &str, server: IpAddr, qtype: QType) -> Result<(Vec<IpAddr>, u32), String> {
-    dns_query_with(host, server, qtype, DNS_QUERY_TIMEOUT, DNS_QUERY_RETRIES)
+/// A failed query: TC switches transports; everything else just moves on.
+#[derive(Debug)]
+enum DnsQueryError {
+    Truncated,
+    Failed(String),
 }
 
-/// `ResolveQueryAsync`'s per-server loop: `Retries + 1` tries for transient
-/// failures and `ServerFailure`/`FormatError` responses; anything else gives up
-/// on this server and `plain_lookup` asks the next one.
-fn dns_query_with(
+/// One parsed response: the addresses of the asked family, the TTL
+/// `ResponseCache` would keep the response for, and whether the answer section
+/// carried a CNAME (to DnsClient an A/AAAA response with one is answered even
+/// without addresses).
+struct ParsedAnswer {
+    ips: Vec<IpAddr>,
+    min_ttl: u32,
+    cname: bool,
+}
+
+fn dns_query_udp_with(
     host: &str,
     server: IpAddr,
     qtype: QType,
     timeout: Duration,
     retries: u32,
-) -> Result<(Vec<IpAddr>, u32), String> {
+) -> Result<ParsedAnswer, DnsQueryError> {
+    with_retries(host, server, timeout, retries, |timeout| {
+        dns_query_udp_once(host, server, qtype, timeout)
+    })
+}
+
+fn dns_query_tcp_with(
+    host: &str,
+    server: IpAddr,
+    qtype: QType,
+    timeout: Duration,
+    retries: u32,
+) -> Result<ParsedAnswer, DnsQueryError> {
+    with_retries(host, server, timeout, retries, |timeout| {
+        dns_query_tcp_once(host, server, qtype, timeout)
+    })
+}
+
+/// `ResolveQueryAsync`'s per-server loop: `Retries + 1` tries for transient
+/// failures and `ServerFailure`/`FormatError` responses; anything else gives up
+/// on this server and `plain_lookup` asks the next one.
+fn with_retries(
+    host: &str,
+    server: IpAddr,
+    timeout: Duration,
+    retries: u32,
+    mut attempt: impl FnMut(Duration) -> Result<ParsedAnswer, DnsAttemptError>,
+) -> Result<ParsedAnswer, DnsQueryError> {
     let mut last_err = String::new();
-    for attempt in 0..=retries {
-        match dns_query_once(host, server, qtype, timeout) {
+    for try_index in 0..=retries {
+        match attempt(timeout) {
             Ok(answer) => return Ok(answer),
-            Err(DnsAttemptError::Fatal(e)) => return Err(e),
+            Err(DnsAttemptError::Truncated) => return Err(DnsQueryError::Truncated),
+            Err(DnsAttemptError::Fatal(e)) => return Err(DnsQueryError::Failed(e)),
             Err(DnsAttemptError::Response(code)) if !retry_same_server(code) => {
-                return Err(format!("dns rcode {code}"));
+                return Err(DnsQueryError::Failed(format!("dns rcode {code}")));
             }
             Err(DnsAttemptError::Response(code)) => last_err = format!("dns rcode {code}"),
             Err(DnsAttemptError::Transient(e)) => last_err = e,
         }
-        if attempt < retries {
+        if try_index < retries {
             log::debug!(
                 "[dns] {host} via {server} failed ({last_err}); retrying {}/{}",
-                attempt + 2,
+                try_index + 2,
                 retries + 1
             );
         }
     }
-    Err(last_err)
+    Err(DnsQueryError::Failed(last_err))
 }
 
 /// `HandleDnsResponseException`: with `ContinueOnDnsError` (the default) only
@@ -992,12 +1128,29 @@ fn retry_same_server(rcode: u16) -> bool {
     rcode == 1 || rcode == 2
 }
 
-fn dns_query_once(
+/// `DnsMessageHandler.IsTransientException`: timeouts and these socket errors
+/// retry the same server; any other I/O error moves on to the next one.
+fn io_attempt_error(e: std::io::Error) -> DnsAttemptError {
+    let transient = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::WouldBlock
+    );
+    if transient {
+        DnsAttemptError::Transient(e.to_string())
+    } else {
+        DnsAttemptError::Fatal(e.to_string())
+    }
+}
+
+fn dns_query_udp_once(
     host: &str,
     server: IpAddr,
     qtype: QType,
     timeout: Duration,
-) -> Result<(Vec<IpAddr>, u32), DnsAttemptError> {
+) -> Result<ParsedAnswer, DnsAttemptError> {
     // Per-query socket: no shared state, no Mutex, full concurrency. Each query
     // gets its own socket so responses can never be cross-stolen. Try to bind
     // OURS_DNS_SRC_PORT with SO_REUSEADDR (lets multiple sockets share the port
@@ -1028,8 +1181,7 @@ fn dns_query_once(
     let packet =
         build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
     let target = std::net::SocketAddr::new(server, 53);
-    sock.send_to(&packet, target)
-        .map_err(|e| DnsAttemptError::Transient(e.to_string()))?;
+    sock.send_to(&packet, target).map_err(io_attempt_error)?;
     let id_bytes = id.to_be_bytes();
     let deadline = Instant::now() + timeout;
     loop {
@@ -1040,7 +1192,11 @@ fn dns_query_once(
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
                 if n >= 2 && buf[0] == id_bytes[0] && buf[1] == id_bytes[1] {
-                    // `DnsQueryResponse.HasError` checks the header RCODE first.
+                    // `ProcessResponseMessage` checks the TC flag before
+                    // anything else, including the RCODE.
+                    if buf[2] & 0x02 != 0 {
+                        return Err(DnsAttemptError::Truncated);
+                    }
                     let rcode = u16::from(buf[3] & 0x0F);
                     if rcode != 0 {
                         return Err(DnsAttemptError::Response(rcode));
@@ -1048,9 +1204,49 @@ fn dns_query_once(
                     return parse_a_response(&buf[..n], qtype).map_err(DnsAttemptError::Fatal);
                 }
             }
-            Err(e) => return Err(DnsAttemptError::Transient(e.to_string())),
+            Err(e) => return Err(io_attempt_error(e)),
         }
     }
+}
+
+fn dns_query_tcp_once(
+    host: &str,
+    server: IpAddr,
+    qtype: QType,
+    timeout: Duration,
+) -> Result<ParsedAnswer, DnsAttemptError> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let mut buf = [0u8; 512];
+    let id = DNS_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let query = build_a_query_with_id(host, id, qtype, &mut buf).map_err(DnsAttemptError::Fatal)?;
+    let mut packet = Vec::with_capacity(query.len() + 2);
+    packet.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    packet.extend_from_slice(query);
+    let mut sock = TcpStream::connect((server, 53)).map_err(io_attempt_error)?;
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    sock.write_all(&packet).map_err(io_attempt_error)?;
+    let mut len_bytes = [0u8; 2];
+    sock.read_exact(&mut len_bytes).map_err(io_attempt_error)?;
+    let len = usize::from(u16::from_be_bytes(len_bytes));
+    if len < 12 {
+        return Err(DnsAttemptError::Fatal("short tcp response".into()));
+    }
+    let mut response = vec![0u8; len];
+    sock.read_exact(&mut response).map_err(io_attempt_error)?;
+    let id_bytes = id.to_be_bytes();
+    if response[0] != id_bytes[0] || response[1] != id_bytes[1] {
+        return Err(DnsAttemptError::Fatal("dns xid mismatch".into()));
+    }
+    if response[2] & 0x02 != 0 {
+        return Err(DnsAttemptError::Fatal("truncated tcp response".into()));
+    }
+    let rcode = u16::from(response[3] & 0x0F);
+    if rcode != 0 {
+        return Err(DnsAttemptError::Response(rcode));
+    }
+    parse_a_response(&response, qtype).map_err(DnsAttemptError::Fatal)
 }
 
 /// Build a DNS query packet for the requested record type.
@@ -1083,8 +1279,8 @@ fn build_a_query_with_id<'a>(
     w += 1; // NSCOUNT
     buf[w] = 0x00;
     w += 1;
-    buf[w] = 0x00;
-    w += 1; // ARCOUNT
+    buf[w] = 0x01;
+    w += 1; // ARCOUNT=1 (OPT)
     for label in host.split('.') {
         if w >= buf.len() {
             return Err("packet too large".into());
@@ -1113,6 +1309,30 @@ fn build_a_query_with_id<'a>(
     w += 1;
     buf[w] = 0x01;
     w += 1; // QCLASS=IN
+
+    // EDNS0 OPT: the original's requests advertise a 4096-byte UDP payload and
+    // leave DO unset (root NAME, TYPE=41, CLASS=4096, TTL=0, no RDATA).
+    if w + 11 > buf.len() {
+        return Err("packet too large".into());
+    }
+    buf[w] = 0x00;
+    w += 1; // NAME root
+    buf[w] = 0x00;
+    w += 1;
+    buf[w] = 0x29;
+    w += 1; // TYPE=OPT
+    buf[w] = 0x10;
+    w += 1;
+    buf[w] = 0x00;
+    w += 1; // CLASS=4096
+    for _ in 0..4 {
+        buf[w] = 0x00;
+        w += 1; // TTL=0
+    }
+    buf[w] = 0x00;
+    w += 1;
+    buf[w] = 0x00;
+    w += 1; // RDLENGTH=0
     Ok(&buf[..w])
 }
 
@@ -1122,50 +1342,21 @@ fn build_a_query_with_id<'a>(
 /// Mirrors DnsClient's TCP-mode support used by the original DnsAnalysisService.
 pub async fn resolve_tcp(host: &str, server: IpAddr) -> Vec<IpAddr> {
     let host = host.to_string();
-    tokio::task::spawn_blocking(move || -> Vec<IpAddr> {
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
-        let mut buf = [0u8; 512];
-        let q = match build_a_query_with_id(&host, 0x2222, QType::A, &mut buf) {
-            Ok(q) => q.to_vec(),
-            Err(_) => return Vec::new(),
-        };
-        let mut sock = match TcpStream::connect((server, 53)) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
-        let mut pkt = Vec::with_capacity(q.len() + 2);
-        pkt.extend_from_slice(&(q.len() as u16).to_be_bytes());
-        pkt.extend_from_slice(&q);
-        if sock.write_all(&pkt).is_err() {
-            return Vec::new();
-        }
-        let mut lenb = [0u8; 2];
-        if sock.read_exact(&mut lenb).is_err() {
-            return Vec::new();
-        }
-        let rlen = u16::from_be_bytes(lenb) as usize;
-        if rlen == 0 || rlen > 512 {
-            return Vec::new();
-        }
-        let mut resp = vec![0u8; rlen];
-        if sock.read_exact(&mut resp).is_err() {
-            return Vec::new();
-        }
-        parse_a_response(&resp, QType::A)
-            .map(|(ips, _)| ips)
+    tokio::task::spawn_blocking(move || {
+        dns_query_tcp_with(&host, server, QType::A, Duration::from_secs(3), 0)
+            .map(|answer| answer.ips)
             .unwrap_or_default()
     })
     .await
     .unwrap_or_default()
 }
 
-/// Parse the answers of `qtype` and the TTL `ResponseCache.Add` would keep the
-/// response for: the smallest TTL of every non-OPT record in all three
-/// sections. Addresses still come only from the answer section and only from
-/// the queried family, so no address leaks across families.
-fn parse_a_response(buf: &[u8], qtype: QType) -> Result<(Vec<IpAddr>, u32), String> {
+/// Parse the answers of `qtype`, the TTL `ResponseCache.Add` would keep the
+/// response for (the smallest TTL of every non-OPT record in all three
+/// sections), and whether the answer section carried a CNAME. Addresses still
+/// come only from the answer section and only from the queried family, so no
+/// address leaks across families.
+fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
     if buf.len() < 12 {
         return Err("short packet".into());
     }
@@ -1180,6 +1371,7 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<(Vec<IpAddr>, u32), Stri
     i += 5;
     let mut out = Vec::new();
     let mut min_ttl = u32::MAX;
+    let mut cname = false;
     for section in 0..(ancount + nscount + arcount) {
         let in_answers = section < ancount;
         if i >= buf.len() {
@@ -1206,6 +1398,9 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<(Vec<IpAddr>, u32), Stri
         if rtype != 41 {
             min_ttl = min_ttl.min(ttl);
         }
+        if in_answers && rtype == 5 {
+            cname = true;
+        }
         if in_answers && rtype == qtype.code() {
             if qtype == QType::A && rdlen == 4 && i + 4 <= buf.len() {
                 out.push(IpAddr::from([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]));
@@ -1218,7 +1413,11 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<(Vec<IpAddr>, u32), Stri
         i += rdlen;
     }
     // 没有记录时 min_ttl 仍是 MAX，用 0 表示"响应未给出 TTL"。
-    Ok((out, if min_ttl == u32::MAX { 0 } else { min_ttl }))
+    Ok(ParsedAnswer {
+        ips: out,
+        min_ttl: if min_ttl == u32::MAX { 0 } else { min_ttl },
+        cname,
+    })
 }
 
 /// Percent-encode a hostname for a DoH URL query.
@@ -1332,38 +1531,48 @@ mod tests {
     #[test]
     fn parse_a_response_reports_the_lowest_ttl() {
         let buf = response_with(&[(300, 1, &[1, 2, 3, 4]), (60, 1, &[5, 6, 7, 8])]);
-        let (ips, ttl) = parse_a_response(&buf, QType::A).unwrap();
+        let answer = parse_a_response(&buf, QType::A).unwrap();
         assert_eq!(
-            ips,
+            answer.ips,
             vec![IpAddr::from([1, 2, 3, 4]), IpAddr::from([5, 6, 7, 8])]
         );
-        assert_eq!(ttl, 60);
+        assert_eq!(answer.min_ttl, 60);
+        assert!(!answer.cname);
 
         // 没有任何回答时不报错，TTL 用 0 表示"未给出"。
-        let empty = response_with(&[]);
-        assert_eq!(parse_a_response(&empty, QType::A).unwrap(), (Vec::new(), 0));
+        let empty = parse_a_response(&response_with(&[]), QType::A).unwrap();
+        assert!(empty.ips.is_empty());
+        assert_eq!(empty.min_ttl, 0);
+        assert!(!empty.cname);
     }
 
     #[test]
     fn a_response_yields_only_the_family_that_was_asked_for() {
         let v6 = [0x24, 0x00, 0x32, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         // 每个查询收到的响应只含本族的记录，地址不得跨族混入。
-        let a = response_with(&[(300, 1, &[1, 2, 3, 4])]);
-        assert_eq!(
-            parse_a_response(&a, QType::A).unwrap(),
-            (vec![IpAddr::from([1, 2, 3, 4])], 300)
-        );
-        let aaaa = response_with(&[(60, 28, &v6)]);
-        assert_eq!(
-            parse_a_response(&aaaa, QType::Aaaa).unwrap(),
-            (vec!["2400:3200::1".parse::<IpAddr>().unwrap()], 60)
-        );
-        // CNAME 不产出地址，但 `ResponseCache.Add` 会把它计入最小 TTL。
-        let cname = response_with(&[(10, 5, b"target.example.com"), (300, 1, &[1, 2, 3, 4])]);
-        assert_eq!(
-            parse_a_response(&cname, QType::A).unwrap(),
-            (vec![IpAddr::from([1, 2, 3, 4])], 10)
-        );
+        let a = parse_a_response(&response_with(&[(300, 1, &[1, 2, 3, 4])]), QType::A).unwrap();
+        assert_eq!(a.ips, vec![IpAddr::from([1, 2, 3, 4])]);
+        assert_eq!(a.min_ttl, 300);
+        let aaaa = parse_a_response(&response_with(&[(60, 28, &v6)]), QType::Aaaa).unwrap();
+        assert_eq!(aaaa.ips, vec!["2400:3200::1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(aaaa.min_ttl, 60);
+        // CNAME 不产出地址，但 `ResponseCache.Add` 会把它计入最小 TTL，并把
+        // 这个带 CNAME 的 A 应答视为已回答（不再询问下一台服务器）。
+        let chain = parse_a_response(
+            &response_with(&[(10, 5, b"target.example.com"), (300, 1, &[1, 2, 3, 4])]),
+            QType::A,
+        )
+        .unwrap();
+        assert_eq!(chain.ips, vec![IpAddr::from([1, 2, 3, 4])]);
+        assert_eq!(chain.min_ttl, 10);
+        assert!(chain.cname);
+        // 只有 CNAME 的 A 应答同样是"已回答"，只是没有地址；这种响应会被
+        // DnsClient 按 CNAME 的 TTL 缓存。
+        let cname_only =
+            parse_a_response(&response_with(&[(10, 5, b"target.example.com")]), QType::A).unwrap();
+        assert!(cname_only.ips.is_empty());
+        assert_eq!(cname_only.min_ttl, 10);
+        assert!(cname_only.cname);
     }
 
     #[test]
@@ -1374,14 +1583,15 @@ mod tests {
             &[(30, 2, b"ns.example.com")],
             &[(20, 1, &[5, 6, 7, 8])],
         );
-        let (ips, ttl) = parse_a_response(&buf, QType::A).unwrap();
+        let answer = parse_a_response(&buf, QType::A).unwrap();
         // 附加区的 A 记录不是回答，不产出地址，但 TTL 20 照样压短缓存。
-        assert_eq!(ips, vec![IpAddr::from([1, 2, 3, 4])]);
-        assert_eq!(ttl, 20);
+        assert_eq!(answer.ips, vec![IpAddr::from([1, 2, 3, 4])]);
+        assert_eq!(answer.min_ttl, 20);
+        assert!(!answer.cname);
 
         // OPT（TYPE 41）的 TTL 字段不是寿命，不得把缓存寿命压成 0。
         let opt = response_sections(&[(300, 1, &[1, 2, 3, 4])], &[], &[(0, 41, &[])]);
-        assert_eq!(parse_a_response(&opt, QType::A).unwrap().1, 300);
+        assert_eq!(parse_a_response(&opt, QType::A).unwrap().min_ttl, 300);
     }
 
     /// `HandleDnsResponseException`: only SERVFAIL/FORMERR retry the same server.
@@ -1392,6 +1602,25 @@ mod tests {
         assert!(!retry_same_server(0)); // NoError 不是错误
         assert!(!retry_same_server(3)); // NXDOMAIN
         assert!(!retry_same_server(5)); // Refused
+    }
+
+    /// `IsTransientException`: only the listed socket errors retry on the same
+    /// server.
+    #[test]
+    fn dnsclient_retries_only_transient_socket_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(matches!(
+            io_attempt_error(Error::from(ErrorKind::TimedOut)),
+            DnsAttemptError::Transient(_)
+        ));
+        assert!(matches!(
+            io_attempt_error(Error::from(ErrorKind::ConnectionReset)),
+            DnsAttemptError::Transient(_)
+        ));
+        assert!(matches!(
+            io_attempt_error(Error::from(ErrorKind::ConnectionRefused)),
+            DnsAttemptError::Fatal(_)
+        ));
     }
 
     /// `ShuffleNameServers` keeps the set, not the order (`UseRandomNameServer`
@@ -1408,14 +1637,25 @@ mod tests {
         assert_eq!(shuffled_servers(&servers[..1]), servers[..1].to_vec());
     }
 
+    /// The packet carries the question and the EDNS0 OPT record the original's
+    /// `DnsMessageHandler.GetRequestData` appends (4096-byte UDP payload, DO
+    /// unset).
     #[test]
     fn a_query_packet_carries_the_requested_type() {
         let mut buf = [0u8; 256];
         let a = build_a_query_with_id("www.example.com", 1, QType::A, &mut buf).unwrap();
-        assert_eq!(&a[a.len() - 4..], &[0x00, 0x01, 0x00, 0x01]);
+        // header(12) + labels+root(17) + QTYPE/QCLASS(4) + OPT(11).
+        assert_eq!(a.len(), 33 + 11);
+        assert_eq!(&a[10..12], &[0x00, 0x01]); // ARCOUNT=1 (OPT)
+        assert_eq!(&a[29..31], &[0x00, 0x01]); // QTYPE=A
+        assert_eq!(&a[31..33], &[0x00, 0x01]); // QCLASS=IN
+        assert_eq!(
+            &a[33..],
+            &[0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
         let mut buf = [0u8; 256];
         let aaaa = build_a_query_with_id("www.example.com", 1, QType::Aaaa, &mut buf).unwrap();
-        assert_eq!(&aaaa[aaaa.len() - 4..], &[0x00, 0x1C, 0x00, 0x01]);
+        assert_eq!(&aaaa[29..31], &[0x00, 0x1C]); // QTYPE=AAAA
     }
 
     /// `GetDohAddres`: blank or non-absolute values fall back to the built-in
@@ -1465,13 +1705,24 @@ mod tests {
             key.clone(),
             &[IpAddr::from([9, 9, 9, 9])],
             Duration::from_secs(60),
+            false,
         );
         assert_eq!(cache_get(&key), Some(vec![IpAddr::from([9, 9, 9, 9])]));
 
         // 空回答（解析失败）不进缓存，避免把一次超时变成数分钟的解析黑洞。
         let empty: CacheKey = ("a-empty.test".to_string(), CacheSource::System, QType::A);
-        cache_put(empty.clone(), &[], Duration::from_secs(60));
+        cache_put(empty.clone(), &[], Duration::from_secs(60), false);
         assert!(cache_get(&empty).is_none());
+
+        // 但"CNAME-only 的 A 应答"是已回答、只是没有地址：DnsClient 会按
+        // CNAME 的 TTL 缓存它，下次直接命中空结果而不再查询。
+        let answered_empty: CacheKey = (
+            "a-cname-only.test".to_string(),
+            CacheSource::Plain,
+            QType::A,
+        );
+        cache_put(answered_empty.clone(), &[], Duration::from_secs(60), true);
+        assert_eq!(cache_get(&answered_empty), Some(Vec::new()));
     }
 
     #[test]
@@ -1485,6 +1736,7 @@ mod tests {
             expired.clone(),
             &[IpAddr::from([1, 1, 1, 1])],
             Duration::ZERO,
+            false,
         );
         assert!(cache_get(&expired).is_none());
 
@@ -1494,6 +1746,7 @@ mod tests {
             plain.clone(),
             &[IpAddr::from([2, 2, 2, 2])],
             Duration::from_secs(60),
+            false,
         );
         let doh: CacheKey = (
             "src.test".to_string(),
@@ -1739,6 +1992,7 @@ mod tests {
             ),
             &[IpAddr::from([203, 0, 113, 20])],
             CACHE_TTL_CAP,
+            false,
         );
         assert!(resolve_a_from_cache(host, "", true, doh).await);
         // An unset address selects the built-in default endpoint, not this one.
@@ -1750,6 +2004,7 @@ mod tests {
             (host.to_string(), CacheSource::Plain, QType::A),
             &[IpAddr::from([203, 0, 113, 21])],
             CACHE_TTL_CAP,
+            false,
         );
         assert!(!resolve_a_from_cache(host, "", false, "").await);
         assert!(!resolve_a_from_cache(host, "1.1.1.1", false, "").await);
