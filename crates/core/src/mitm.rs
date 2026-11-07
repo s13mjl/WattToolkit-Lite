@@ -1303,7 +1303,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // off entirely (`=> true`, L111); a manifest entry asking for
     // `TlsIgnoreNameMismatch` tolerates only the name mismatch (L320-L334).
     let cert_relaxed = entry.as_ref().is_some_and(|found| found.ignore_cert);
-    let connector = upstream_connector(agent_on, cert_relaxed);
     // Computed before the budget so a pooled connection can be matched and used
     // without re-running DNS or the endpoint sequence.
     let fake_template = entry
@@ -1339,6 +1338,16 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         .into_iter()
         .map(str::to_string)
         .collect();
+    // The certificate is checked against the SNI the handshake carries (the
+    // substitute name or the requested host); on a name mismatch .NET re-checks
+    // the SAN list against `context.DnsEndPoint.Host`, so a substitute-SNI entry
+    // needs a connector that knows the request host.
+    let connector =
+        if !agent_on && !cert_relaxed && fake_name.as_deref().is_some_and(|name| name != host) {
+            tls_connector_for_host(host)
+        } else {
+            upstream_connector(agent_on, cert_relaxed)
+        };
     // The original `AccelerateProjectDTO` sets `TlsSni = false` unless a
     // `FakeServerName` is configured, so an ordinary accelerated project sends
     // **no SNI**. GitHub serves its normal certificate without SNI, and this
@@ -1916,7 +1925,10 @@ pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
             let inner = WebPkiServerVerifier::builder(webpki_roots())
                 .build()
                 .expect("webpki verifier");
-            let verifier = Arc::new(SanFallbackVerifier { inner });
+            let verifier = Arc::new(SanFallbackVerifier {
+                inner,
+                fallback_host: None,
+            });
             let config = rustls::ClientConfig::builder()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
@@ -1927,6 +1939,34 @@ pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
             tokio_rustls::TlsConnector::from(Arc::new(config))
         })
         .clone()
+}
+
+/// Connector for a manifest entry whose substitute SNI differs from the request
+/// host: .NET validates the certificate against `TargetHost` (the substitute
+/// name) first and then, on a name mismatch, re-checks the certificate's SAN
+/// list against `context.DnsEndPoint.Host`. rustls hands the verifier the
+/// handshake name only, so the request host is carried here explicitly.
+pub(crate) fn tls_connector_for_host(host: &str) -> tokio_rustls::TlsConnector {
+    static INNER: OnceLock<Arc<WebPkiServerVerifier>> = OnceLock::new();
+    let inner = INNER
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            Arc::new(
+                WebPkiServerVerifier::builder(webpki_roots())
+                    .build()
+                    .expect("webpki verifier"),
+            )
+        })
+        .clone();
+    let verifier = Arc::new(SanFallbackVerifier {
+        inner,
+        fallback_host: Some(host.to_string()),
+    });
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
 }
 
 /// The original's answer to `RemoteCertificateNameMismatch` when the manifest
@@ -1964,11 +2004,15 @@ fn san_covers_domain(end_entity: &CertificateDer<'_>, domain: &str) -> bool {
     }
 }
 
-/// Name-mismatch second look shared by the strict and the no-SNI verifiers.
+/// Name-mismatch second look shared by every verifying connector: on a name
+/// mismatch the original re-checks the certificate's SAN list against the host
+/// the connection is for (`context.DnsEndPoint.Host`, `ValidateServerCertificate`
+/// L320-L334) - not against the name the handshake presented when a substitute
+/// SNI is configured.
 fn accept_name_mismatch_after_san(
     result: Result<ServerCertVerified, rustls::Error>,
     end_entity: &CertificateDer<'_>,
-    server_name: &ServerName<'_>,
+    domain: &str,
 ) -> Result<ServerCertVerified, rustls::Error> {
     let mismatch = matches!(
         result,
@@ -1977,12 +2021,8 @@ fn accept_name_mismatch_after_san(
                 | rustls::CertificateError::NotValidForNameContext { .. }
         ))
     );
-    if mismatch {
-        if let ServerName::DnsName(name) = server_name {
-            if san_covers_domain(end_entity, name.as_ref()) {
-                return Ok(ServerCertVerified::assertion());
-            }
-        }
+    if mismatch && san_covers_domain(end_entity, domain) {
+        return Ok(ServerCertVerified::assertion());
     }
     result
 }
@@ -1993,6 +2033,10 @@ fn accept_name_mismatch_after_san(
 #[derive(Debug)]
 struct SanFallbackVerifier {
     inner: Arc<WebPkiServerVerifier>,
+    /// The host the original re-checks on a name mismatch
+    /// (`context.DnsEndPoint.Host`). `None` keeps the handshake name, which is
+    /// the check webpki already made (the static connector's behaviour).
+    fallback_host: Option<String>,
 }
 
 impl ServerCertVerifier for SanFallbackVerifier {
@@ -2011,7 +2055,15 @@ impl ServerCertVerifier for SanFallbackVerifier {
             ocsp_response,
             now,
         );
-        accept_name_mismatch_after_san(result, end_entity, server_name)
+        if let Some(host) = &self.fallback_host {
+            return accept_name_mismatch_after_san(result, end_entity, host);
+        }
+        match server_name {
+            ServerName::DnsName(name) => {
+                accept_name_mismatch_after_san(result, end_entity, name.as_ref())
+            }
+            _ => result,
+        }
     }
 
     fn verify_tls12_signature(
@@ -2067,8 +2119,8 @@ impl ServerCertVerifier for NoSniVerifier {
             return NameMismatchTolerantVerifier::accept_name_mismatch(result);
         }
         // Without `TlsIgnoreNameMismatch` the original still re-judges the
-        // mismatch against the certificate's SAN list.
-        accept_name_mismatch_after_san(result, end_entity, &name)
+        // mismatch against the certificate's SAN list for the request host.
+        accept_name_mismatch_after_san(result, end_entity, &self.host)
     }
 
     fn verify_tls12_signature(
@@ -2408,6 +2460,7 @@ mod tests {
             .is_err());
         let with_fallback = SanFallbackVerifier {
             inner: strict_inner(),
+            fallback_host: None,
         };
         assert!(with_fallback
             .verify_server_cert(&leaf_der, &[], &deeper, &[], now)
@@ -2426,6 +2479,24 @@ mod tests {
         assert!(with_fallback
             .verify_server_cert(&leaf_der, &[], &outside, &[], now)
             .is_err());
+
+        // A substitute-SNI entry re-checks the SAN list against the request host,
+        // not the handshake name (`context.DnsEndPoint.Host`).
+        let substitute = name("steamstore-a.akamaihd.net");
+        let host_fallback = SanFallbackVerifier {
+            inner: strict_inner(),
+            fallback_host: Some("a.b.github.com".to_string()),
+        };
+        assert!(host_fallback
+            .verify_server_cert(&leaf_der, &[], &substitute, &[], now)
+            .is_ok());
+        let host_outside = SanFallbackVerifier {
+            inner: strict_inner(),
+            fallback_host: Some("gitlab.com".to_string()),
+        };
+        assert!(host_outside
+            .verify_server_cert(&leaf_der, &[], &substitute, &[], now)
+            .is_err());
         let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut op = rcgen::CertificateParams::new(vec!["wtlite-san-other".to_string()]).unwrap();
         op.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -2440,6 +2511,7 @@ mod tests {
             inner: WebPkiServerVerifier::builder(Arc::new(other_store))
                 .build()
                 .unwrap(),
+            fallback_host: None,
         };
         assert!(
             untrusted
