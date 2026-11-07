@@ -1264,7 +1264,7 @@ fn doh_json_answered(text: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return false;
     };
-    !parse_doh_json_ips(&value, QType::A).is_empty()
+    !parse_doh_json_addresses(&value).is_empty()
 }
 
 async fn doh_probe(host: &str, doh_address: &str) -> bool {
@@ -1274,15 +1274,16 @@ async fn doh_probe(host: &str, doh_address: &str) -> bool {
     }
 }
 
-/// Addresses of the requested family in a JSON API response
-/// (`DnsQueryJsonResponse.GetAddresses`).
-fn parse_doh_json_ips(v: &Value, qtype: QType) -> Vec<IpAddr> {
+/// Addresses in a JSON API response (`DnsQueryJsonResponse.GetAddresses`):
+/// every A and AAAA answer regardless of the requested type - the original
+/// does not filter by it and does not look at `Status` here.
+fn parse_doh_json_addresses(v: &Value) -> Vec<IpAddr> {
     v.get("Answer")
         .and_then(|a| a.as_array())
         .map(|answers| {
             answers
                 .iter()
-                .filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(i64::from(qtype.code())))
+                .filter(|a| matches!(a.get("type").and_then(|t| t.as_i64()), Some(1 | 28)))
                 .filter_map(|a| {
                     a.get("data")
                         .and_then(|d| d.as_str())
@@ -2496,9 +2497,10 @@ mod tests {
         assert_eq!(canonical_doh_endpoint("doh.pub/resolve"), "doh.pub/resolve");
     }
 
-    /// 测速探针走 JSON API：只取所查询族的地址（`DnsQueryJsonResponse`）。
+    /// 测速探针走 JSON API：`DnsQueryJsonResponse.GetAddresses` 收下答案区
+    /// 所有 A/AAAA（不按所查询类型过滤），也不看 `Status`。
     #[test]
-    fn the_json_probe_takes_only_the_asked_family() {
+    fn the_json_probe_takes_every_address_family() {
         let v: Value = serde_json::from_str(
             r#"{"Status":0,"Answer":[
                 {"name":"a.test","type":1,"TTL":300,"data":"1.2.3.4"},
@@ -2506,15 +2508,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            parse_doh_json_ips(&v, QType::A),
-            vec![IpAddr::from([1, 2, 3, 4])]
-        );
-        assert_eq!(
-            parse_doh_json_ips(&v, QType::Aaaa),
-            vec!["::1".parse::<IpAddr>().unwrap()]
+            parse_doh_json_addresses(&v),
+            vec![IpAddr::from([1, 2, 3, 4]), "::1".parse::<IpAddr>().unwrap()]
         );
         let no_answer: Value = serde_json::from_str(r#"{"Status":2}"#).unwrap();
-        assert!(parse_doh_json_ips(&no_answer, QType::A).is_empty());
+        assert!(parse_doh_json_addresses(&no_answer).is_empty());
     }
 
     /// 进程内日志捕获：“DoH 全失败回落明文时必须打 warn”这条要求的可验证出口。
