@@ -381,6 +381,24 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
         }
     }
+    // Kestrel's `ValidateNonOriginHostHeader`: authority-form (CONNECT only,
+    // the other methods were already rejected) requires the Host header to
+    // equal the raw target exactly.
+    if !target.starts_with(b"/")
+        && target != b"*"
+        && !target.starts_with(b"http://")
+        && !target.starts_with(b"https://")
+    {
+        if let Some((_, host_value)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
+        {
+            if host_value.as_bytes() != target {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
+        }
+    }
     let framing = match body_framing(&headers) {
         Ok(framing) => framing,
         Err(()) => {
@@ -3774,6 +3792,30 @@ mod tests {
             assert_eq!(interim, expects, "{head}");
             assert!(task.await.unwrap().is_some(), "{head}");
         }
+    }
+
+    /// Kestrel's authority-form rule: CONNECT requires Host to equal the raw
+    /// target; HTTP/1.0 without a Host has nothing to compare.
+    #[tokio::test]
+    async fn connect_requires_a_matching_host() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.path, "foo:443");
+
+        expect_400("CONNECT foo:443 HTTP/1.1\r\nHost: other\r\n\r\n").await;
+
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT foo:443 HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(task.await.unwrap().is_some());
     }
 
     /// Kestrel's h2 `:path` rules (probe): origin-form only, `*` for OPTIONS,
