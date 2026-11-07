@@ -1453,7 +1453,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 || previous.returned_at.elapsed() < std::time::Duration::from_secs(2));
         reusable_identity && fresh_enough
     };
-    if let Some(previous) = pool.take(connect_host, port, reusable) {
+    // `SocketsHttpHandler` pools connections by the request URI's authority,
+    // so the same host shares one pool whichever entry (and alias) dialled it;
+    // the original factory keys its handler by `Request.Host.Host` likewise.
+    if let Some(previous) = pool.take(host, port, reusable) {
         let mut stream = previous.stream;
         let peer = stream
             .get_ref()
@@ -1907,7 +1910,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             ));
             if keep {
                 pool.put(PooledUpstream {
-                    host: connect_host.to_string(),
+                    host: host.to_string(),
                     port,
                     sni,
                     no_sni,
