@@ -229,15 +229,20 @@ fn cache_table() -> &'static Mutex<HashMap<CacheKey, CacheEntry>> {
     DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Cache lifetime per source.
+///
 /// The original pins every DoH answer for exactly 9.9 minutes
 /// (`DnsDohAnalysisService.TTL`, cache hit check at L175-L189) regardless of
 /// the response TTL - GitHub's A records carry TTLs of tens of seconds, and
-/// honouring them would re-query DoH on almost every page load. The reported
-/// TTL is kept in the signature for the plain-DNS side of the cache (which the
-/// original has no equivalent of), but it does not shorten the DoH pin below
-/// or above the original's fixed window.
-fn cache_ttl(_min_ttl_secs: u32) -> Duration {
-    CACHE_TTL_CAP
+/// honouring them would re-query DoH on almost every page load. The plain legs
+/// go through `LookupClient`'s default cache (`UseCache = true`), which keeps a
+/// record for the TTL the resolver returned - a zero TTL is not cached at all,
+/// and the system resolver reports no TTL.
+fn cache_ttl(source: &CacheSource, min_ttl_secs: u32) -> Duration {
+    match source {
+        CacheSource::Doh(_) => CACHE_TTL_CAP,
+        CacheSource::Udp(_) => Duration::from_secs(u64::from(min_ttl_secs)),
+    }
 }
 
 /// The cached answer while it is still fresh; expired entries are dropped on
@@ -260,7 +265,9 @@ fn cache_get(key: &CacheKey) -> Option<Vec<IpAddr>> {
 /// inert there - keeping empty results out of the table is a harmless
 /// simplification.
 fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration) {
-    if ips.is_empty() {
+    // A zero lifetime (the system resolver reports no TTL) cannot be consulted
+    // before it expires, so it is not stored at all.
+    if ips.is_empty() || ttl.is_zero() {
         return;
     }
     let mut table = cache_table().lock().unwrap();
@@ -756,7 +763,8 @@ async fn doh_query_once(
             (Vec::new(), 0)
         }
     };
-    cache_put(key, &ips, cache_ttl(min_ttl));
+    let ttl = cache_ttl(&key.1, min_ttl);
+    cache_put(key, &ips, ttl);
     ips
 }
 
@@ -837,7 +845,8 @@ async fn resolve_udp_typed(
     })
     .await
     .unwrap_or_default();
-    cache_put(key, &ips, cache_ttl(min_ttl));
+    let ttl = cache_ttl(&key.1, min_ttl);
+    cache_put(key, &ips, ttl);
     ips
 }
 
@@ -1221,12 +1230,19 @@ mod tests {
     }
 
     #[test]
-    fn cache_ttl_pins_every_answer_to_the_original_9_9_minutes() {
+    fn cache_ttl_pins_doh_and_follows_the_record_ttl_for_plain_dns() {
         // `DnsDohAnalysisService.TTL` is a fixed window; the response TTL is
-        // not consulted for the cache lifetime at all.
-        assert_eq!(cache_ttl(60), CACHE_TTL_CAP);
-        assert_eq!(cache_ttl(3600), CACHE_TTL_CAP);
-        assert_eq!(cache_ttl(0), CACHE_TTL_CAP);
+        // not consulted for its cache lifetime at all.
+        let doh = CacheSource::Doh("https://doh.test/resolve".to_string());
+        assert_eq!(cache_ttl(&doh, 60), CACHE_TTL_CAP);
+        assert_eq!(cache_ttl(&doh, 3600), CACHE_TTL_CAP);
+        assert_eq!(cache_ttl(&doh, 0), CACHE_TTL_CAP);
+        // `LookupClient`'s cache honours each record's TTL; a zero TTL (the
+        // system resolver) is not kept.
+        let udp = CacheSource::Udp(None);
+        assert_eq!(cache_ttl(&udp, 60), Duration::from_secs(60));
+        assert_eq!(cache_ttl(&udp, 3600), Duration::from_secs(3600));
+        assert_eq!(cache_ttl(&udp, 0), Duration::ZERO);
     }
 
     #[test]
