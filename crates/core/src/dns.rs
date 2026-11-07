@@ -1127,12 +1127,13 @@ pub async fn resolve_doh_typed(
 /// them). A cached `ureq` agent keeps its connection pool, so consecutive
 /// queries to the same endpoint reuse the connection instead of paying a fresh
 /// TCP+TLS handshake each time.
-fn doh_agent(doh_address: &str) -> ureq::Agent {
+fn doh_agents() -> &'static Mutex<HashMap<String, ureq::Agent>> {
     static AGENTS: OnceLock<Mutex<HashMap<String, ureq::Agent>>> = OnceLock::new();
-    let mut agents = AGENTS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap();
+    AGENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn doh_agent(doh_address: &str) -> ureq::Agent {
+    let mut agents = doh_agents().lock().unwrap();
     agents
         .entry(canonical_doh_endpoint(doh_address))
         .or_insert_with(|| {
@@ -1154,6 +1155,13 @@ fn doh_agent(doh_address: &str) -> ureq::Agent {
                 .into()
         })
         .clone()
+}
+
+/// Every start builds a new service host - and with it a new
+/// `DnsDohAnalysisService` whose `dnsClients` starts empty - so the cached
+/// agents (and their pooled DoH connections) do not survive a stop/start.
+pub fn clear_doh_agents() {
+    doh_agents().lock().unwrap().clear();
 }
 
 /// One DoH query on a single endpoint, optionally answered from the cache.
