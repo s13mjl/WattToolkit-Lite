@@ -190,7 +190,14 @@ async fn handle_conn(
     port: u16,
     rt: MitmRuntime,
 ) -> Result<(), String> {
-    let mut tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
+    // `HttpsConnectionAdapterOptions.HandshakeTimeout` defaults to 10 seconds:
+    // Kestrel aborts a connection whose TLS handshake does not finish in time,
+    // where a bare `accept` would hold the task until the peer gives up. The
+    // same 10 s budget the upstream dials use applies here.
+    let mut tls = tokio::time::timeout(http1::CONNECT_TIMEOUT, acceptor.accept(tcp))
+        .await
+        .map_err(|_| "TLS handshake timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
         return handle_h2_conn(tls, port, rt).await;
     }
