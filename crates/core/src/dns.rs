@@ -18,20 +18,19 @@ pub fn system_dns_servers() -> Vec<IpAddr> {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
     let mut out: Vec<IpAddr> = Vec::new();
-    let ifaces = match RegKey::predef(HKEY_LOCAL_MACHINE)
+    let ifaces = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces")
-    {
-        Ok(k) => k,
-        Err(_) => return out,
-    };
-    for name in ifaces.enum_keys().filter_map(|r| r.ok()) {
-        if let Ok(sub) = ifaces.open_subkey(&name) {
-            for val in ["NameServer", "DhcpNameServer"] {
-                if let Ok(s) = sub.get_value::<String, _>(val) {
-                    for part in s.split(|c: char| c == ',' || c == ' ' || c == ';') {
-                        if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                            if !out.contains(&ip) {
-                                out.push(ip);
+        .ok();
+    if let Some(ifaces) = ifaces {
+        for name in ifaces.enum_keys().filter_map(|r| r.ok()) {
+            if let Ok(sub) = ifaces.open_subkey(&name) {
+                for val in ["NameServer", "DhcpNameServer"] {
+                    if let Ok(s) = sub.get_value::<String, _>(val) {
+                        for part in s.split(|c: char| c == ',' || c == ' ' || c == ';') {
+                            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                                if !out.contains(&ip) {
+                                    out.push(ip);
+                                }
                             }
                         }
                     }
@@ -43,6 +42,7 @@ pub fn system_dns_servers() -> Vec<IpAddr> {
     // deprecated IPv6 site-local range, and `ValidateNameServers` drops the
     // ANY address - but when every entry was ANY it throws and the caller
     // returns the unfiltered list, so that one case keeps the ANY entries.
+    nrpt_dns_servers(&mut out);
     let filtered: Vec<IpAddr> = out
         .into_iter()
         .filter(|ip| !is_ipv6_site_local(ip))
@@ -68,6 +68,79 @@ fn is_ipv6_site_local(ip: &IpAddr) -> bool {
         }
         IpAddr::V4(_) => false,
     }
+}
+
+/// `NameResolutionPolicy.Resolve()` (DnsClient.NET): both NRPT registry roots
+/// are scanned, a GUID present in the policy root wins over the parameters
+/// root, and a rule contributes servers only when `Name` is a REG_MULTI_SZ
+/// list containing a suffix entry (one starting with '.'). The servers are
+/// semicolon-separated address strings. The original does not match them to
+/// the queried suffix - every rule's servers join the global list - and this
+/// mirrors that quirk.
+fn nrpt_dns_servers(out: &mut Vec<IpAddr>) {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+    const POLICY_ROOT: &str = r"Software\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
+    const PARAMETERS_ROOT: &str =
+        r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+    let policy = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(POLICY_ROOT, KEY_READ)
+        .ok();
+    let parameters = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(PARAMETERS_ROOT, KEY_READ)
+        .ok();
+    let mut guids: Vec<String> = Vec::new();
+    for root in [policy.as_ref(), parameters.as_ref()].into_iter().flatten() {
+        for guid in root.enum_keys().filter_map(|r| r.ok()) {
+            if !guids.contains(&guid) {
+                guids.push(guid);
+            }
+        }
+    }
+    for guid in guids {
+        let rule = policy
+            .as_ref()
+            .and_then(|root| root.open_subkey(&guid).ok())
+            .or_else(|| {
+                parameters
+                    .as_ref()
+                    .and_then(|root| root.open_subkey(&guid).ok())
+            });
+        let Some(rule) = rule else {
+            continue;
+        };
+        // `GetValue("Name") as string[]`: only a REG_MULTI_SZ list counts.
+        let Ok(names) = rule.get_value::<Vec<String>, _>("Name") else {
+            continue;
+        };
+        if !names.iter().any(|name| name.starts_with('.')) {
+            continue;
+        }
+        for value in ["GenericDNSServers", "DirectAccessDNSServers"] {
+            let Some(list) = registry_string(&rule, value) else {
+                continue;
+            };
+            for part in list.split(';') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `GetValue(...)?.ToString()` only yields a usable list for the string value
+/// types: a REG_MULTI_SZ would stringify as a type name, never as IPs.
+fn registry_string(key: &winreg::RegKey, name: &str) -> Option<String> {
+    use winreg::enums::{REG_EXPAND_SZ, REG_SZ};
+    use winreg::types::FromRegValue;
+    let raw = key.get_raw_value(name).ok()?;
+    if raw.vtype != REG_SZ && raw.vtype != REG_EXPAND_SZ {
+        return None;
+    }
+    String::from_reg_value(&raw).ok()
 }
 
 /// Public DNS constants (copied from original IDnsAnalysisService.Constants).
