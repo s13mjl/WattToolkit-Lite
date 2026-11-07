@@ -286,11 +286,7 @@ fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration) {
 /// below is the deliberate exception - it asks the original's own test domain,
 /// because that is exactly how the original decides `isIPv6`.
 pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> Vec<IpAddr> {
-    let configured: Option<IpAddr> = dns
-        .trim()
-        .parse::<IpAddr>()
-        .ok()
-        .filter(|_| dns.trim() != "System Default");
+    let configured = parse_servers(dns);
     // One dual-stack probe gates every query, IPv6 first (the original decides
     // the same way through `DomainResolver.isIpv6`, filled once by
     // `CheckIpv6SupportAsync`).
@@ -354,6 +350,27 @@ pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) 
     ips
 }
 
+/// The DNS servers a settings string denotes: comma, semicolon or space
+/// separated IPs (`119.29.29.29,182.254.116.116` for the original's DNSPods
+/// list). `System Default`, an empty value or any unparsable token means "no
+/// configured server" - the original's `IPAddress?` conversion is null then.
+fn parse_servers(dns: &str) -> Vec<IpAddr> {
+    let mut servers: Vec<IpAddr> = Vec::new();
+    for token in dns
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let Ok(ip) = token.parse::<IpAddr>() else {
+            return Vec::new();
+        };
+        if !servers.contains(&ip) {
+            servers.push(ip);
+        }
+    }
+    servers
+}
+
 /// The record types a resolution asks for, in the original's yield order:
 /// AAAA then A on a dual-stack network, A alone otherwise.
 fn qtypes_for(v6: bool) -> &'static [QType] {
@@ -371,7 +388,7 @@ fn qtypes_for(v6: bool) -> &'static [QType] {
 /// original's `dnsServers == null` branch: it is consulted only when no DNS
 /// server is configured at all (`System Default`), never as an extra fallback
 /// for a configured server the original would have given up on.
-async fn plain_then_system(host: &str, configured: Option<IpAddr>, v6: bool) -> Vec<IpAddr> {
+async fn plain_then_system(host: &str, configured: &[IpAddr], v6: bool) -> Vec<IpAddr> {
     let mut ips = Vec::new();
     if v6 {
         ips.extend(
@@ -385,7 +402,7 @@ async fn plain_then_system(host: &str, configured: Option<IpAddr>, v6: bool) -> 
             .await
             .unwrap_or_default(),
     );
-    if !ips.is_empty() || configured.is_some() {
+    if !ips.is_empty() || !configured.is_empty() {
         return ips;
     }
     if v6 {
@@ -427,18 +444,23 @@ pub async fn is_support_ipv6() -> bool {
     ok
 }
 
-/// Plain-DNS lookup that always uses the exempted fixed source port. With a
-/// configured server only that server is asked - the original's `dnsServers`
-/// branch never falls back to the machine's own servers; without one the
-/// machine's DNS servers answer (the `dnsServers == null` branch).
-async fn plain_lookup(host: &str, configured: Option<IpAddr>, qtype: QType) -> Option<Vec<IpAddr>> {
-    if let Some(srv) = configured {
-        let ips = resolve_udp_typed(host, Some(srv), qtype).await;
-        log::debug!(
-            "[dns] plain lookup {host} ({}) via configured {srv} -> {ips:?}",
-            qtype.url_name()
-        );
-        return (!ips.is_empty()).then_some(ips);
+/// Plain-DNS lookup that always uses the exempted fixed source port. With
+/// configured servers they are asked in order and nothing else - the original's
+/// `dnsServers` branch never falls back to the machine's own servers; without
+/// one the machine's DNS servers answer (the `dnsServers == null` branch).
+async fn plain_lookup(host: &str, configured: &[IpAddr], qtype: QType) -> Option<Vec<IpAddr>> {
+    if !configured.is_empty() {
+        for srv in configured {
+            let ips = resolve_udp_typed(host, Some(*srv), qtype).await;
+            log::debug!(
+                "[dns] plain lookup {host} ({}) via configured {srv} -> {ips:?}",
+                qtype.url_name()
+            );
+            if !ips.is_empty() {
+                return Some(ips);
+            }
+        }
+        return None;
     }
     for srv in system_dns_servers() {
         let ips = resolve_udp_typed(host, Some(srv), qtype).await;
@@ -497,9 +519,15 @@ pub fn tcp_dns_servers(configured: &str) -> Vec<IpAddr> {
             out.push(ip);
         }
     }
-    if let Ok(ip) = configured.trim().parse() {
-        if !out.contains(&ip) {
-            out.push(ip);
+    for token in configured
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        if let Ok(ip) = token.parse() {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
         }
     }
     for s in [
@@ -1223,5 +1251,21 @@ mod tests {
             "missing the plain-DNS fallback warning; captured: {logged:?}"
         );
         assert_eq!(ips, resolve_a(host, "System Default", false, "").await);
+    }
+
+    #[test]
+    fn dns_servers_parse_as_an_ordered_list() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            parse_servers("119.29.29.29,182.254.116.116"),
+            vec![ip("119.29.29.29"), ip("182.254.116.116")]
+        );
+        assert_eq!(
+            parse_servers(" 8.8.8.8 ; 1.1.1.1 "),
+            vec![ip("8.8.8.8"), ip("1.1.1.1")]
+        );
+        assert!(parse_servers("System Default").is_empty());
+        assert!(parse_servers("").is_empty());
+        assert!(parse_servers("1.1.1.1 bogus").is_empty());
     }
 }

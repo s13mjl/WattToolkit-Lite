@@ -646,7 +646,7 @@ impl ProxyManager {
             .is_err()
             && matches!(mode, ProxyMode::Hosts | ProxyMode::DnsIntercept)
         {
-            runtime_settings.proxy_master_dns = "119.29.29.29".to_string();
+            runtime_settings.proxy_master_dns = "119.29.29.29,182.254.116.116".to_string();
         }
         *g.domains.write().unwrap() = domains.clone();
         *g.manifest.write().unwrap() = manifest.clone();
