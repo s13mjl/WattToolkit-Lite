@@ -44,7 +44,11 @@ pub struct PlainUpstreamPool {
     idle: Mutex<std::collections::HashMap<(String, u16), Vec<(TcpStream, std::time::Instant)>>>,
 }
 
-const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+/// `SocketsHttpHandler.PooledConnectionIdleTimeout` default (1 minute), the same
+/// idle rule the decrypting leg's pool follows. The original's per-handler
+/// rotation (10 s first use, 100 s after) adds a max-age cap that is not
+/// modelled here and stays registered.
+const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const PLAIN_POOL_PER_KEY: usize = 4;
 const PLAIN_POOL_TOTAL: usize = 32;
 

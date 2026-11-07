@@ -740,15 +740,22 @@ struct PooledUpstream {
     no_sni: bool,
     /// When the previous response completed. An upstream idle longer than
     /// `POOL_IDLE_TIMEOUT` is not reused: a dead socket must not turn into a
-    /// failed POST (which cannot be replayed safely). The original handler
-    /// lifetime is 10 s on first use and 100 s afterwards, so 100 s matches its
-    /// steady-state reuse window (the earlier 15 s forced a new TCP+TLS
-    /// handshake for every burst of page assets).
+    /// failed POST (which cannot be replayed safely). The original's
+    /// `SocketsHttpHandler` keeps an idle connection for
+    /// `PooledConnectionIdleTimeout`, left at its 1-minute default by
+    /// `CreateSocketsHttpHandler`; its handler lifetime (10 s on first use, 100 s
+    /// afterwards) only retires the whole pool sooner. The earlier 15 s forced a
+    /// new TCP+TLS handshake for every burst of page assets, while 100 s kept
+    /// already-closed sockets around beyond the client's own idle rule.
     returned_at: std::time::Instant,
     stream: tokio_rustls::client::TlsStream<TcpStream>,
 }
 
-const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
+/// `SocketsHttpHandler.PooledConnectionIdleTimeout` default (1 minute). The
+/// original's per-handler rotation (10 s first use, 100 s after) additionally
+/// caps a connection's total age; that max-age rule is not modelled here and
+/// stays registered.
+const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Process-wide pool of idle upstream connections.
 ///
