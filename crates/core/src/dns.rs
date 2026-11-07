@@ -243,10 +243,11 @@ fn cache_get(key: &CacheKey) -> Option<Vec<IpAddr>> {
     }
 }
 
-/// Store a successful answer. An empty answer is deliberately not cached: a
-/// resolver that is momentarily unreachable must not become a multi-minute
-/// blackhole, which would be a regression the original never had (its cache is
-/// written but never consulted before querying).
+/// Store a successful answer. An empty answer is deliberately not cached: the
+/// original's cache only prepends candidates and its live query still runs once
+/// they fail (`DnsDohAnalysisDomainIpAsync` L175-L209), so an empty entry is
+/// inert there - keeping empty results out of the table is a harmless
+/// simplification.
 fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration) {
     if ips.is_empty() {
         return;

@@ -1179,6 +1179,20 @@ fn pollution_guard_needed(
     !accelerated && !entry_selected && !only_enable_proxy_script && crate::fwd::is_domain_form(host)
 }
 
+/// The resolution stages after the first (cached) attempt, in the original's
+/// enumeration order: `DnsDohAnalysisDomainIpAsync` yields its cached answers
+/// and runs the live query only once they are exhausted, and
+/// `GetIPEndPointsAsync` lists the alias (`ForwardDestination`) before the
+/// requested host. A name without an alias starts with its own live query after
+/// the cached first attempt.
+fn resolution_stages<'a>(connect_host: &'a str, host: &'a str) -> Vec<(&'a str, bool)> {
+    if connect_host != host {
+        vec![(connect_host, true), (host, false), (host, true)]
+    } else {
+        vec![(host, true)]
+    }
+}
+
 async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
@@ -1567,14 +1581,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // alias (`ForwardDestination`) answers before the requested host's, so
         // the cached/live pairs run in that order; a name without an alias
         // starts with its own live query after the cached first attempt.
-        let mut stages: Vec<(&str, bool)> = Vec::new();
-        if connect_host != host {
-            stages.push((connect_host, true));
-            stages.push((host, false));
-            stages.push((host, true));
-        } else {
-            stages.push((host, true));
-        }
+        let stages = resolution_stages(connect_host, host);
         for (name, live) in stages {
             let ips = if live {
                 dns::resolve_a_live(
@@ -3907,6 +3914,26 @@ mod tests {
         assert!(!pollution_guard_needed(false, false, true, "example.com"));
         assert!(!pollution_guard_needed(false, false, false, "127.0.0.1"));
         assert!(!pollution_guard_needed(false, false, false, "localhost"));
+    }
+
+    /// The cached/live resolution stages follow the original's enumeration:
+    /// alias live before the requested host's cached answers, and the requested
+    /// host's live query last. A host without an alias only needs its own live
+    /// query after the cached first attempt.
+    #[test]
+    fn the_resolution_stages_follow_the_original_enumeration() {
+        assert_eq!(
+            resolution_stages("cdn.example.net", "www.example.com"),
+            vec![
+                ("cdn.example.net", true),
+                ("www.example.com", false),
+                ("www.example.com", true),
+            ]
+        );
+        assert_eq!(
+            resolution_stages("www.example.com", "www.example.com"),
+            vec![("www.example.com", true)]
+        );
     }
 
     /// The refusal itself must be a well-formed HTTP/1.1 answer: CRLF line
