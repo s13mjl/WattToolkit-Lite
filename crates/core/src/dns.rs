@@ -399,14 +399,22 @@ async fn resolve_a_for_family(
     ips
 }
 
-/// The DoH endpoint a settings value selects: an unset address means the
-/// original's own default (`DnsDohAnalysisService.DefaultDohAddres =
-/// Dnspod_DohAddres2`).
+/// The DoH endpoint a settings value selects.
+///
+/// `DnsDohAnalysisService.GetDohAddres` falls back to the original's default
+/// (`DefaultDohAddres = Dnspod_DohAddres2`) when the value is blank **or**
+/// `new Uri(value)` throws - i.e. anything that is not an absolute URI. The
+/// scheme itself is not restricted (`new Uri` accepts non-HTTP schemes; the
+/// request then simply fails), so the check only requires `scheme://host`.
 fn doh_endpoint(doh_address: &str) -> &str {
-    if doh_address.trim().is_empty() {
-        dns_const::DNSPOD_DOH2
+    let trimmed = doh_address.trim();
+    let absolute = trimmed.split_once("://").is_some_and(|(scheme, rest)| {
+        !scheme.is_empty() && !rest.is_empty() && !rest.starts_with('/')
+    });
+    if absolute {
+        trimmed
     } else {
-        doh_address
+        dns_const::DNSPOD_DOH2
     }
 }
 
@@ -1234,6 +1242,27 @@ mod tests {
         let mut buf = [0u8; 256];
         let aaaa = build_a_query_with_id("www.example.com", 1, QType::Aaaa, &mut buf).unwrap();
         assert_eq!(&aaaa[aaaa.len() - 4..], &[0x00, 0x1C, 0x00, 0x01]);
+    }
+
+    /// `GetDohAddres`: blank or non-absolute values fall back to the built-in
+    /// default; any absolute URI is used as written (the scheme is not checked).
+    #[test]
+    fn an_unset_or_non_absolute_doh_address_falls_back_to_the_default() {
+        assert_eq!(doh_endpoint(""), dns_const::DNSPOD_DOH2);
+        assert_eq!(doh_endpoint("   "), dns_const::DNSPOD_DOH2);
+        assert_eq!(doh_endpoint("doh.pub/resolve"), dns_const::DNSPOD_DOH2);
+        assert_eq!(doh_endpoint("/resolve"), dns_const::DNSPOD_DOH2);
+        assert_eq!(doh_endpoint("https://"), dns_const::DNSPOD_DOH2);
+        assert_eq!(doh_endpoint("https:///resolve"), dns_const::DNSPOD_DOH2);
+        assert_eq!(
+            doh_endpoint("  https://doh.pub/resolve  "),
+            "https://doh.pub/resolve"
+        );
+        // `new Uri` accepts any absolute URI, not just http(s).
+        assert_eq!(
+            doh_endpoint("ftp://example/resolve"),
+            "ftp://example/resolve"
+        );
     }
 
     #[test]
