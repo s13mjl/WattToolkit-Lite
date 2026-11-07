@@ -1378,6 +1378,29 @@ mod tests {
         assert!(select_config(&tree, "example.com").is_none());
     }
 
+    /// The alias attempt owns every endpoint it was given; the requested host's
+    /// answers only contribute addresses the alias (or manifest) did not cover.
+    #[test]
+    fn the_host_fallback_skips_endpoints_already_tried() {
+        let mut tried = vec![IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2])];
+        let fresh = fresh_host_endpoints(
+            &[
+                IpAddr::from([2, 2, 2, 2]),
+                IpAddr::from([3, 3, 3, 3]),
+                IpAddr::from([1, 1, 1, 1]),
+            ],
+            &mut tried,
+            443,
+        );
+        assert_eq!(
+            fresh,
+            vec![SocketAddr::new(IpAddr::from([3, 3, 3, 3]), 443)]
+        );
+        assert_eq!(tried.len(), 3);
+        // A second pass over the same answers finds nothing new.
+        assert!(fresh_host_endpoints(&[IpAddr::from([3, 3, 3, 3])], &mut tried, 443).is_empty());
+    }
+
     /// The manifest's own pattern rule (`DomainPattern`): `*` cannot cross a dot,
     /// the match is anchored at the start only, it is case-insensitive, and a
     /// pattern that begins with `/` is a raw regular expression.
@@ -4464,24 +4487,26 @@ async fn handle_http_body(
     // reports http for a plain proxy connection even when the request line is
     // absolute (`HttpProtocol.cs` L402-L408) - so an absolute-form `https://`
     // target is still forwarded in the clear here, exactly like the original.
-    // The transport follows the destination's scheme, which the original gives
-    // https only for port 443 (`UriBuilder` in `AccelerateProjectDTO`). Without a
-    // destination the prefix is built from the *connection* scheme - Kestrel
-    // reports http for a plain proxy connection even when the request line is
-    // absolute (`HttpProtocol.cs` L402-L408) - so an absolute-form `https://`
-    // target is still forwarded in the clear here, exactly like the original.
     let upstream_tls = redirect_https;
 
     let preferred: Vec<IpAddr> = selection
         .as_ref()
         .map(|entry| entry.ips.clone())
         .unwrap_or_default();
+    // `GetIPEndPointsAsync` dials a matched target through the entry's
+    // `ForwardDestination` alias before the requested host: the manifest
+    // addresses, then the alias answers, then - only after every alias endpoint
+    // failed - the host's own answers. `Selection.alias` only carries a
+    // `ProxyType::Normal` alias, so the Redirect destination merged into `host`
+    // above is never overridden.
+    let alias = selection.as_ref().and_then(|entry| entry.alias.clone());
+    let connect_host = alias.as_deref().unwrap_or(host.as_str());
     // Only an accelerated host is resolved through B's own DoH-first chain. Every
     // other host is dialled by name below (P2-9b), the same way the CONNECT path
     // answers an unmatched host, so the two paths finally agree.
     let ips = if accelerated {
         dns::resolve_a(
-            &host,
+            connect_host,
             &cfg.proxy_master_dns,
             cfg.use_doh,
             &cfg.custom_doh_address,
@@ -4490,8 +4515,14 @@ async fn handle_http_body(
     } else {
         Vec::new()
     };
-    rt.send_log(format!("[MITM] {host}:{port} resolved to {ips:?}"));
+    rt.send_log(format!("[MITM] {connect_host}:{port} resolved to {ips:?}"));
     let addrs = http1::candidate_endpoints(&preferred, port, &ips);
+    let mut tried_ips: Vec<IpAddr> = preferred.clone();
+    for addr in &addrs {
+        if !tried_ips.contains(&addr.ip()) {
+            tried_ips.push(addr.ip());
+        }
+    }
     // The original refuses a domain-like host the manifest does not know when its
     // own DNS analysis answers nothing or a loopback address
     // (`HttpReverseProxyMiddleware` L100-L111: `ip == null ||
@@ -4616,14 +4647,16 @@ async fn handle_http_body(
     };
     let from_pool = upstream.is_some();
     if upstream.is_none() {
-        upstream = dial_forward_upstream(
+        upstream = dial_http_upstream(
             &cfg,
             &addrs,
+            connect_host,
+            &host,
+            port,
+            &mut tried_ips,
             &system_ips,
             accelerated,
             agent_on,
-            &host,
-            port,
             rt,
         )
         .await;
@@ -4786,14 +4819,16 @@ async fn handle_http_body(
                         rt.send_log(format!(
                             "[HTTP] {host}:{port} pooled connection failed before a response, redialling"
                         ));
-                        match dial_forward_upstream(
+                        match dial_http_upstream(
                             &cfg,
                             &addrs,
+                            connect_host,
+                            &host,
+                            port,
+                            &mut tried_ips,
                             &system_ips,
                             accelerated,
                             agent_on,
-                            &host,
-                            port,
                             rt,
                         )
                         .await
@@ -4915,6 +4950,87 @@ async fn dial_forward_upstream(
         }
     }
     upstream
+}
+
+/// Dial the plain-HTTP upstream in the original's endpoint order: the manifest
+/// addresses and the entry's `ForwardDestination` answers first
+/// (`GetIPEndPointsAsync` L352-L363), then the requested host's own answers -
+/// that last lookup only runs after every alias endpoint failed, exactly like
+/// the lazy enumeration in `ConnectCallback`. The requested host is only ever
+/// resolved here, so the unmatched-host rules in `dial_forward_upstream` keep
+/// judging the host the client asked for.
+#[allow(clippy::too_many_arguments)]
+async fn dial_http_upstream(
+    cfg: &ProxySettings,
+    addrs: &[SocketAddr],
+    connect_host: &str,
+    host: &str,
+    port: u16,
+    tried_ips: &mut Vec<IpAddr>,
+    system_ips: &[IpAddr],
+    accelerated: bool,
+    agent_on: bool,
+    rt: &FwdRuntime,
+) -> Option<TcpStream> {
+    let mut upstream = dial_forward_upstream(
+        cfg,
+        addrs,
+        system_ips,
+        accelerated,
+        agent_on,
+        host,
+        port,
+        rt,
+    )
+    .await;
+    if upstream.is_none() && !agent_on && connect_host != host {
+        // `dnsEndPoint` is the requested host's `DnsEndPoint`; the alias answers
+        // were the earlier sequence of the same enumeration.
+        let host_ips = dns::resolve_a(
+            host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
+        let fresh = fresh_host_endpoints(&host_ips, tried_ips, port);
+        rt.send_log(format!(
+            "[HTTP] alias {connect_host} failed, retrying {host} ({} new endpoints)",
+            fresh.len()
+        ));
+        if !fresh.is_empty() {
+            upstream = dial_forward_upstream(
+                cfg,
+                &fresh,
+                system_ips,
+                accelerated,
+                agent_on,
+                host,
+                port,
+                rt,
+            )
+            .await;
+        }
+    }
+    upstream
+}
+
+/// The requested host's answers that neither the manifest nor the alias attempt
+/// has dialled yet; the original's endpoint enumeration never repeats an
+/// address.
+fn fresh_host_endpoints(
+    host_ips: &[IpAddr],
+    tried: &mut Vec<IpAddr>,
+    port: u16,
+) -> Vec<SocketAddr> {
+    let mut fresh = Vec::new();
+    for ip in host_ips {
+        if !tried.contains(ip) {
+            tried.push(*ip);
+            fresh.push(SocketAddr::new(*ip, port));
+        }
+    }
+    fresh
 }
 
 /// The 502 YARP answers with when the upstream never produced a response head,
