@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -287,10 +287,11 @@ fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration) {
 /// because that is exactly how the original decides `isIPv6`.
 pub async fn resolve_a(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> Vec<IpAddr> {
     let configured = parse_servers(dns);
-    // One dual-stack probe gates every query, IPv6 first (the original decides
-    // the same way through `DomainResolver.isIpv6`, filled once by
-    // `CheckIpv6SupportAsync`).
-    let v6 = is_support_ipv6().await;
+    // `DomainResolver.isIpv6` only becomes true when the HTTPS reverse proxy
+    // listener setup ran `CheckIpv6SupportAsync`; `ListenHttpProxy` (System /
+    // PAC) never does, so those modes ask A records only even on a dual-stack
+    // network. The probe result itself is cached for the process.
+    let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
     // The original yields AAAA first and then A (`DomainResolver` with
     // `isIPv6` on) and keeps both families in the candidate list, so a broken
     // IPv6 path still falls through to IPv4; the DoH legs ask the same order.
@@ -434,6 +435,22 @@ async fn plain_then_system(host: &str, configured: &[IpAddr], v6: bool) -> Vec<I
             .unwrap_or_default(),
     );
     ips
+}
+
+/// `DomainResolver.isIpv6`: false until the Hosts/DNSIntercept listener setup
+/// calls `CheckIpv6SupportAsync` (`ListenHttpsReverseProxy`). System/PAC only
+/// start `ListenHttpProxy`, which never probes, so their resolver stays
+/// A-only - exactly like the original.
+static IPV6_RESOLUTION: AtomicBool = AtomicBool::new(false);
+
+/// The listener-setup side of `CheckIpv6SupportAsync`: only the modes that bind
+/// the HTTPS reverse proxy listener enable AAAA resolution.
+pub fn set_ipv6_resolution(enabled: bool) {
+    IPV6_RESOLUTION.store(enabled, Ordering::Relaxed);
+}
+
+fn ipv6_resolution_enabled() -> bool {
+    IPV6_RESOLUTION.load(Ordering::Relaxed)
 }
 
 /// Probe whether this network can actually use IPv6, mirroring the original

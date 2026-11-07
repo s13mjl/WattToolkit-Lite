@@ -573,13 +573,20 @@ impl ProxyManager {
             return Err("proxy already running".into());
         }
 
-        // The original probes IPv6 support when its listener starts
-        // (`DomainResolver.CheckIpv6SupportAsync`), not on the first request.
-        // Warming it here keeps the first page's DNS resolution from paying the
-        // probe's ~1.5 s timeout; the probe result is process-wide.
-        tokio::spawn(async {
-            let _ = crate::dns::is_support_ipv6().await;
-        });
+        // `DomainResolver.CheckIpv6SupportAsync` is called from the HTTPS
+        // reverse proxy listener setup only (`ListenHttpsReverseProxy`, i.e.
+        // Hosts/DNSIntercept). System/PAC start `ListenHttpProxy`, which never
+        // probes, so their resolver stays A-only. The original's probe is
+        // fire-and-forget (`async void`); warming it here keeps the first page's
+        // DNS resolution from paying the probe's ~1.5 s timeout, while the
+        // result stays process-wide.
+        let probes_ipv6 = matches!(mode, ProxyMode::Hosts | ProxyMode::DnsIntercept);
+        crate::dns::set_ipv6_resolution(probes_ipv6);
+        if probes_ipv6 {
+            tokio::spawn(async {
+                let _ = crate::dns::is_support_ipv6().await;
+            });
+        }
 
         // The original Hosts branch points entries at the configured proxy IP
         // (`IPAddress.Any` means loopback) and binds the 443 listener to that
