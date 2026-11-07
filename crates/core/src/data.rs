@@ -82,11 +82,6 @@ impl Project {
         self
     }
 
-    fn kind(mut self, kind: ProxyType) -> Self {
-        self.0.proxy_type = kind;
-        self
-    }
-
     fn children(mut self, items: Vec<AccelerateProject>) -> Self {
         self.0.items = items;
         self
