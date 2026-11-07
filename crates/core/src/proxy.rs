@@ -211,10 +211,11 @@ async fn run_http_redirect_on(
                 return;
             };
             let mut parts = request_line.split_whitespace();
-            let (Some(_method), Some(target)) = (parts.next(), parts.next()) else {
+            let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
                 return;
             };
-            let host = lines.take_while(|line| !line.is_empty()).find_map(|line| {
+            let headers: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
+            let host = headers.iter().find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 name.eq_ignore_ascii_case("host")
                     .then(|| value.trim().to_string())
@@ -238,18 +239,32 @@ async fn run_http_redirect_on(
                     .to_string()
             };
             let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
+            // `HttpLocalRequestMiddleware`: an OPTIONS carrying
+            // `Access-Control-Request-Private-Network` gets the allowance header
+            // before any later middleware writes the response, so every local
+            // answer carries it.
+            let pna = if method.eq_ignore_ascii_case("OPTIONS")
+                && headers.iter().any(|line| {
+                    line.split_once(':').is_some_and(|(name, _)| {
+                        name.eq_ignore_ascii_case("Access-Control-Request-Private-Network")
+                    })
+                }) {
+                "Access-Control-Allow-Private-Network: true\r\n"
+            } else {
+                ""
+            };
             // Kestrel's local-answer shape: `Content-Length: 0`, the connection
-            // header, then `Date`, then the known `Location` header. The
-            // connection still closes after this one answer (the listener is
+            // header, then `Date`, then the known `Location`/unknown PNA headers.
+            // The connection still closes after this one answer (the listener is
             // Lite's own; see the 302-predicate ruling).
             let response = if accelerated {
                 format!(
-                    "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\nLocation: https://{hostname}{target}\r\n\r\n",
+                    "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\nLocation: https://{hostname}{target}\r\n{pna}\r\n",
                     crate::http1::http_date_now()
                 )
             } else {
                 format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\n\r\n",
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\n{pna}\r\n",
                     crate::http1::http_date_now()
                 )
             };
