@@ -153,6 +153,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                     29,
                 )
                 .domains("https://steamcommunity.com/comment;https://steamcommunity.com/forum;https://steamcommunity.com/discussions;https://steamcommunity.com/*/discussions;https://steamcommunity.com/tradingforum;https://steamcommunity.com/*/tradingforum;https://steamcommunity.com/eventcomments;https://steamcommunity.com/*/eventcomments;https://steamcommunity.com/chat/beginfileupload/")
+                .listen("steamcommunity.com;www.steamcommunity.com")
                 .forward("https://nl.mossimo.top/")
                 .sni("nl.mossimo.top")
                 .kind(ProxyType::ServerAccelerate)
@@ -164,6 +165,7 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
                     30,
                 )
                 .domains("https://steamcommunity.com/comment;https://steamcommunity.com/forum;https://steamcommunity.com/discussions;https://steamcommunity.com/*/discussions;https://steamcommunity.com/tradingforum;https://steamcommunity.com/*/tradingforum;https://steamcommunity.com/eventcomments;https://steamcommunity.com/*/eventcomments")
+                .listen("steamcommunity.com;www.steamcommunity.com")
                 .forward("steamimage.rmbgame.net")
                 .ignore_cert(true)
                 .checked(true)
