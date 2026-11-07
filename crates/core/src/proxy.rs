@@ -238,13 +238,20 @@ async fn run_http_redirect_on(
                     .to_string()
             };
             let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
+            // Kestrel's local-answer shape: `Content-Length: 0`, the connection
+            // header, then `Date`, then the known `Location` header. The
+            // connection still closes after this one answer (the listener is
+            // Lite's own; see the 302-predicate ruling).
             let response = if accelerated {
                 format!(
-                    "HTTP/1.1 302 Found\r\nLocation: https://{hostname}{target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\nLocation: https://{hostname}{target}\r\n\r\n",
+                    crate::http1::http_date_now()
                 )
             } else {
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string()
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\nDate: {}\r\n\r\n",
+                    crate::http1::http_date_now()
+                )
             };
             let _ = tcp.write_all(response.as_bytes()).await;
         });
