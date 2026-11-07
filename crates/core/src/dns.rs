@@ -384,12 +384,37 @@ fn qtypes_for(v6: bool) -> &'static [QType] {
 /// The plain-DNS legs, in the order the original yields them: AAAA first (only
 /// when the probe says the network is dual-stack), then A - both families land
 /// in the candidate list, so an unreachable IPv6 endpoint still falls through
-/// to IPv4 instead of failing the whole request. The system resolver is the
-/// original's `dnsServers == null` branch: it is consulted only when no DNS
-/// server is configured at all (`System Default`), never as an extra fallback
-/// for a configured server the original would have given up on.
+/// to IPv4 instead of failing the whole request.
+///
+/// With configured servers only those are asked. Without any, the original's
+/// `dnsServers == null` branch yields the **system resolver's** addresses first
+/// and only then queries the machine's DNS servers, so the stages run in that
+/// order here too.
 async fn plain_then_system(host: &str, configured: &[IpAddr], v6: bool) -> Vec<IpAddr> {
+    if !configured.is_empty() {
+        let mut ips = Vec::new();
+        if v6 {
+            ips.extend(
+                plain_lookup(host, configured, QType::Aaaa)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        ips.extend(
+            plain_lookup(host, configured, QType::A)
+                .await
+                .unwrap_or_default(),
+        );
+        return ips;
+    }
     let mut ips = Vec::new();
+    if v6 {
+        ips.extend(resolve_udp_typed(host, None, QType::Aaaa).await);
+    }
+    ips.extend(resolve_udp_typed(host, None, QType::A).await);
+    if !ips.is_empty() {
+        return ips;
+    }
     if v6 {
         ips.extend(
             plain_lookup(host, configured, QType::Aaaa)
@@ -402,13 +427,6 @@ async fn plain_then_system(host: &str, configured: &[IpAddr], v6: bool) -> Vec<I
             .await
             .unwrap_or_default(),
     );
-    if !ips.is_empty() || !configured.is_empty() {
-        return ips;
-    }
-    if v6 {
-        ips.extend(resolve_udp_typed(host, None, QType::Aaaa).await);
-    }
-    ips.extend(resolve_udp_typed(host, None, QType::A).await);
     ips
 }
 
