@@ -649,15 +649,13 @@ pub async fn pump_stream_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>
             loop {
                 let n = read_body(reader, &mut buf).await?;
                 if n == 0 {
-                    writer.write_all(b"0\r\n\r\n").await.map_err(|_| ())?;
+                    write_body(writer, b"0\r\n\r\n").await?;
                     return Ok(());
                 }
-                writer
-                    .write_all(format!("{n:x}\r\n").as_bytes())
-                    .await
-                    .map_err(|_| ())?;
-                writer.write_all(&buf[..n]).await.map_err(|_| ())?;
-                writer.write_all(b"\r\n").await.map_err(|_| ())?;
+                let size_line = format!("{n:x}\r\n");
+                write_body(writer, size_line.as_bytes()).await?;
+                write_body(writer, &buf[..n]).await?;
+                write_body(writer, b"\r\n").await?;
             }
         }
     }
@@ -1760,7 +1758,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    writer.write_all(&out).await.map_err(|_| ())?;
+    write_body(&mut writer, &out).await?;
 
     if bodyless {
         writer.flush().await.map_err(|_| ())?;
@@ -1787,7 +1785,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             if n == 0 {
                 break;
             }
-            writer.write_all(&buf[..n]).await.map_err(|_| ())?;
+            write_body(writer, &buf[..n]).await?;
         }
         return Ok((false, writer.moved));
     }
@@ -1858,7 +1856,7 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     loop {
         let size_line = read_line(reader, 4096).await?;
         let size = parse_chunk_size(&size_line)?;
-        writer.write_all(&size_line).await.map_err(|_| ())?;
+        write_body(writer, &size_line).await?;
         if size == 0 {
             loop {
                 let line = read_line(reader, 8192).await?;
@@ -1866,13 +1864,13 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
                     break;
                 }
             }
-            writer.write_all(b"\r\n").await.map_err(|_| ())?;
+            write_body(writer, b"\r\n").await?;
             return Ok(());
         }
         stream_exact_n(reader, writer, size).await?;
         let mut crlf = [0u8; 2];
         read_full(reader, &mut crlf).await?;
-        writer.write_all(&crlf).await.map_err(|_| ())?;
+        write_body(writer, &crlf).await?;
     }
 }
 
@@ -1884,13 +1882,13 @@ async fn relay_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     loop {
         let size_line = read_line(reader, 4096).await?;
         let size = parse_chunk_size(&size_line)?;
-        writer.write_all(&size_line).await.map_err(|_| ())?;
+        write_body(writer, &size_line).await?;
         if size == 0 {
             // Trailer section, terminated by an empty line (which is forwarded
             // too, so the client sees a complete message).
             loop {
                 let line = read_line(reader, 8192).await?;
-                writer.write_all(&line).await.map_err(|_| ())?;
+                write_body(writer, &line).await?;
                 if line == b"\r\n" {
                     return Ok(());
                 }
@@ -1899,7 +1897,7 @@ async fn relay_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         stream_exact_n(reader, writer, size).await?;
         let mut crlf = [0u8; 2];
         read_full(reader, &mut crlf).await?;
-        writer.write_all(&crlf).await.map_err(|_| ())?;
+        write_body(writer, &crlf).await?;
     }
 }
 
@@ -1915,14 +1913,12 @@ async fn relay_chunked_encode<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>
         if n == 0 {
             break;
         }
-        writer
-            .write_all(format!("{n:x}\r\n").as_bytes())
-            .await
-            .map_err(|_| ())?;
-        writer.write_all(&buf[..n]).await.map_err(|_| ())?;
-        writer.write_all(b"\r\n").await.map_err(|_| ())?;
+        let size_line = format!("{n:x}\r\n");
+        write_body(writer, size_line.as_bytes()).await?;
+        write_body(writer, &buf[..n]).await?;
+        write_body(writer, b"\r\n").await?;
     }
-    writer.write_all(b"0\r\n\r\n").await.map_err(|_| ())
+    write_body(writer, b"0\r\n\r\n").await
 }
 
 /// Relay one chunked body as decoded entity bytes: chunk sizes, CRLFs and the
@@ -1974,6 +1970,26 @@ async fn read_body<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> R
         .await
         .map_err(|_| ())?
         .map_err(|_| ())
+}
+
+/// Copy one body slice, bounding each individual write by the activity timeout.
+///
+/// `StreamCopier` resets YARP's `ActivityTimeout` on every read and write, so
+/// steady progress - however slow - never trips it while a peer that accepts no
+/// bytes for 100 s aborts. This is the write-side counterpart of `read_body`.
+async fn write_body<W: AsyncWriteExt + Unpin>(writer: &mut W, buf: &[u8]) -> Result<(), ()> {
+    let mut rest = buf;
+    while !rest.is_empty() {
+        let n = tokio::time::timeout(BODY_IDLE_TIMEOUT, writer.write(rest))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        rest = &rest[n..];
+    }
+    Ok(())
 }
 
 async fn read_full<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> Result<(), ()> {
@@ -2031,7 +2047,7 @@ async fn stream_exact_n<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         if r == 0 {
             return Err(());
         }
-        writer.write_all(&buf[..r]).await.map_err(|_| ())?;
+        write_body(writer, &buf[..r]).await?;
         n -= r;
     }
     Ok(())
