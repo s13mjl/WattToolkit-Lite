@@ -765,10 +765,13 @@ const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 
 /// `ReverseProxyHttpClientFactory`'s steady-state handler lifetime
 /// (`nextLifeTime = 100 s`): a connection older than this is not reused, so a
-/// busy origin is re-dialled at least every 100 s. The factory's first handler
-/// only lives `firstLiftTime = 10 s`, a first-use window this pool does not
-/// model and keeps registered.
+/// busy origin is re-dialled at least every 100 s.
 const POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
+
+/// `firstLiftTime`: the factory's **first** handler per origin only lives
+/// 10 seconds. Connections dialled under it die with that window; every later
+/// handler lives `nextLifeTime` (100 s).
+const POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Process-wide pool of idle upstream connections.
 ///
@@ -778,13 +781,41 @@ const POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
 /// vector.
 #[derive(Clone)]
 struct UpstreamPool {
-    inner: Arc<Mutex<Vec<PooledUpstream>>>,
+    inner: Arc<Mutex<PoolState>>,
+}
+
+struct PoolState {
+    connections: Vec<PooledUpstream>,
+    /// `LifeTimeKey`'s first handler deadline per origin: the first pool lives
+    /// `firstLiftTime` (10 s), every later one `nextLifeTime` (100 s).
+    first_deadline: std::collections::HashMap<String, std::time::Instant>,
+}
+
+/// Idle and max-age rules: an idle connection older than
+/// `PooledConnectionIdleTimeout` is dropped; a first-generation connection
+/// (established before the origin's first-handler deadline) dies with that
+/// 10-second window, and every later connection has the steady-state 100 s cap.
+fn still_reusable(
+    p: &PooledUpstream,
+    first_deadline: &std::collections::HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if p.returned_at.elapsed() >= POOL_IDLE_TIMEOUT {
+        return false;
+    }
+    match first_deadline.get(&p.host) {
+        Some(deadline) if p.created_at < *deadline => now < *deadline,
+        _ => p.created_at.elapsed() < POOL_MAX_AGE,
+    }
 }
 
 impl UpstreamPool {
     fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Vec::new())),
+            inner: Arc::new(Mutex::new(PoolState {
+                connections: Vec::new(),
+                first_deadline: std::collections::HashMap::new(),
+            })),
         }
     }
 
@@ -794,10 +825,13 @@ impl UpstreamPool {
         port: u16,
         allowed: impl Fn(&PooledUpstream) -> bool,
     ) -> Option<PooledUpstream> {
-        let mut connections = self.inner.lock().unwrap();
-        connections.retain(|p| {
-            p.returned_at.elapsed() < POOL_IDLE_TIMEOUT && p.created_at.elapsed() < POOL_MAX_AGE
-        });
+        let now = std::time::Instant::now();
+        let mut state = self.inner.lock().unwrap();
+        let PoolState {
+            connections,
+            first_deadline,
+        } = &mut *state;
+        connections.retain(|p| still_reusable(p, first_deadline, now));
         let index = connections
             .iter()
             .position(|p| p.host == host && p.port == port && allowed(p))?;
@@ -805,10 +839,17 @@ impl UpstreamPool {
     }
 
     fn put(&self, connection: PooledUpstream) {
-        let mut connections = self.inner.lock().unwrap();
-        connections.retain(|p| {
-            p.returned_at.elapsed() < POOL_IDLE_TIMEOUT && p.created_at.elapsed() < POOL_MAX_AGE
-        });
+        let now = std::time::Instant::now();
+        let mut state = self.inner.lock().unwrap();
+        state
+            .first_deadline
+            .entry(connection.host.clone())
+            .or_insert(connection.created_at + POOL_FIRST_AGE);
+        let PoolState {
+            connections,
+            first_deadline,
+        } = &mut *state;
+        connections.retain(|p| still_reusable(p, first_deadline, now));
         const POOL_MAX: usize = 64;
         if connections.len() < POOL_MAX {
             connections.push(connection);

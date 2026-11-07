@@ -41,12 +41,17 @@ pub struct FwdRuntime {
 /// are pooled, and only idempotent requests may pick a connection up, so a
 /// request whose bytes already left this process is never re-sent.
 pub struct PlainUpstreamPool {
-    idle: Mutex<
-        std::collections::HashMap<
-            (String, u16),
-            Vec<(TcpStream, std::time::Instant, std::time::Instant)>,
-        >,
+    idle: Mutex<PlainPoolState>,
+}
+
+struct PlainPoolState {
+    entries: std::collections::HashMap<
+        (String, u16),
+        Vec<(TcpStream, std::time::Instant, std::time::Instant)>,
     >,
+    /// `LifeTimeKey`'s first handler deadline per origin: the first pool lives
+    /// `firstLiftTime` (10 s), every later one `nextLifeTime` (100 s).
+    first_deadline: std::collections::HashMap<(String, u16), std::time::Instant>,
 }
 
 /// `SocketsHttpHandler.PooledConnectionIdleTimeout` default (1 minute), the same
@@ -54,16 +59,40 @@ pub struct PlainUpstreamPool {
 const PLAIN_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 /// `ReverseProxyHttpClientFactory`'s steady-state handler lifetime (100 s): a
 /// connection older than this is not reused, so a busy origin is re-dialled at
-/// least every 100 s. The first-use 10 s window is not modelled (the same
-/// registered residual as the decrypting pool).
+/// least every 100 s.
 const PLAIN_POOL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(100);
+
+/// `firstLiftTime`: the factory's first handler per origin only lives 10 s;
+/// connections dialled under it die with that window.
+const PLAIN_POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Idle/max-age rules shared by `take` and `put`: idle < 60 s, a
+/// first-generation connection dies with the origin's first-handler deadline,
+/// and every later connection has the 100 s cap.
+fn plain_reusable(
+    returned: &std::time::Instant,
+    created: &std::time::Instant,
+    deadline: Option<&std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if returned.elapsed() >= PLAIN_POOL_IDLE {
+        return false;
+    }
+    match deadline {
+        Some(deadline) if created < deadline => now < *deadline,
+        _ => created.elapsed() < PLAIN_POOL_MAX_AGE,
+    }
+}
 const PLAIN_POOL_PER_KEY: usize = 4;
 const PLAIN_POOL_TOTAL: usize = 32;
 
 impl Default for PlainUpstreamPool {
     fn default() -> Self {
         Self {
-            idle: Mutex::new(std::collections::HashMap::new()),
+            idle: Mutex::new(PlainPoolState {
+                entries: std::collections::HashMap::new(),
+                first_deadline: std::collections::HashMap::new(),
+            }),
         }
     }
 }
@@ -72,41 +101,53 @@ impl PlainUpstreamPool {
     /// Pop a live, idle connection for `host:port`, with the time it was
     /// established so reuse can keep the pool's max-age.
     fn take(&self, host: &str, port: u16) -> Option<(TcpStream, std::time::Instant)> {
-        let mut idle = self.idle.lock().unwrap();
+        let now = std::time::Instant::now();
+        let mut state = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
-        let entries = idle.get_mut(&key)?;
+        let deadline = state.first_deadline.get(&key).copied();
+        let entries = state.entries.get_mut(&key)?;
         while let Some((stream, returned, created)) = entries.pop() {
-            if created.elapsed() < PLAIN_POOL_MAX_AGE
-                && returned.elapsed() < PLAIN_POOL_IDLE
+            if plain_reusable(&returned, &created, deadline.as_ref(), now)
                 && connection_is_idle(&stream)
             {
                 if entries.is_empty() {
-                    idle.remove(&key);
+                    state.entries.remove(&key);
                 }
                 return Some((stream, created));
             }
         }
-        idle.remove(&key);
+        state.entries.remove(&key);
         None
     }
 
     /// Return a connection whose response was fully read and framed, and whose
     /// upstream did not ask for the connection to close.
     fn put(&self, host: &str, port: u16, stream: TcpStream, created_at: std::time::Instant) {
-        let mut idle = self.idle.lock().unwrap();
-        idle.retain(|_, entries| {
-            entries.retain(|(_, returned, created)| {
-                returned.elapsed() < PLAIN_POOL_IDLE && created.elapsed() < PLAIN_POOL_MAX_AGE
+        let now = std::time::Instant::now();
+        let mut state = self.idle.lock().unwrap();
+        let key = (host.to_string(), port);
+        state
+            .first_deadline
+            .entry(key.clone())
+            .or_insert(created_at + PLAIN_POOL_FIRST_AGE);
+        let PlainPoolState {
+            entries,
+            first_deadline,
+        } = &mut *state;
+        entries.retain(|entry_key, list| {
+            let deadline = first_deadline.get(entry_key).copied();
+            list.retain(|(_, returned, created)| {
+                plain_reusable(returned, created, deadline.as_ref(), now)
             });
-            !entries.is_empty()
+            !list.is_empty()
         });
-        let total: usize = idle.values().map(Vec::len).sum();
+        let total: usize = entries.values().map(Vec::len).sum();
         if total >= PLAIN_POOL_TOTAL {
             return;
         }
-        let entries = idle.entry((host.to_string(), port)).or_default();
-        if entries.len() < PLAIN_POOL_PER_KEY {
-            entries.push((stream, std::time::Instant::now(), created_at));
+        let list = entries.entry(key).or_default();
+        if list.len() < PLAIN_POOL_PER_KEY {
+            list.push((stream, now, created_at));
         }
     }
 }
