@@ -572,10 +572,10 @@ impl ProxyManager {
         // `DomainResolver.CheckIpv6SupportAsync` is called from the HTTPS
         // reverse proxy listener setup only (`ListenHttpsReverseProxy`, i.e.
         // Hosts/DNSIntercept). System/PAC start `ListenHttpProxy`, which never
-        // probes, so their resolver stays A-only. The original's probe is
+        // probes, so their fresh resolver stays A-only. The original's probe is
         // fire-and-forget (`async void`); warming it here keeps the first page's
-        // DNS resolution from paying the probe's ~1.5 s timeout, while the
-        // result stays process-wide.
+        // DNS resolution from paying the probe's ~1.5 s timeout. A start builds
+        // a new host, so the answer is re-probed per run rather than inherited.
         let probes_ipv6 = matches!(mode, ProxyMode::Hosts | ProxyMode::DnsIntercept);
         crate::dns::set_ipv6_resolution(probes_ipv6);
         if probes_ipv6 {

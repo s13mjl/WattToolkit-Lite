@@ -750,10 +750,23 @@ async fn plain_system_servers(host: &str, v6: bool, use_cache: bool) -> (Vec<IpA
 /// A-only - exactly like the original.
 static IPV6_RESOLUTION: AtomicBool = AtomicBool::new(false);
 
+/// Result of the last IPv6-support probe. A proxy start builds a fresh service
+/// host (and a fresh `DomainResolver`), so this cache is cleared whenever a run
+/// begins; only the current run reuses the answer.
+static IPV6_PROBE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+
+fn ipv6_probe() -> &'static Mutex<Option<bool>> {
+    IPV6_PROBE.get_or_init(|| Mutex::new(None))
+}
+
 /// The listener-setup side of `CheckIpv6SupportAsync`: only the modes that bind
 /// the HTTPS reverse proxy listener enable AAAA resolution.
 pub fn set_ipv6_resolution(enabled: bool) {
     IPV6_RESOLUTION.store(enabled, Ordering::Relaxed);
+    // `StartProxyCore` builds a new host for every start, and its
+    // `ListenHttpsReverseProxy` probes `isIpv6` again; the previous run's
+    // answer is never inherited.
+    *ipv6_probe().lock().unwrap() = None;
 }
 
 fn ipv6_resolution_enabled() -> bool {
@@ -769,9 +782,7 @@ fn ipv6_resolution_enabled() -> bool {
 /// caches it in `DomainResolver.isIpv6` for the lifetime of that resolver), so
 /// the probe costs one query per run.
 pub async fn is_support_ipv6() -> bool {
-    static PROBE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
-    let table = || PROBE.get_or_init(|| Mutex::new(None));
-    if let Some(known) = *table().lock().unwrap() {
+    if let Some(known) = *ipv6_probe().lock().unwrap() {
         return known;
     }
     let ok = tokio::task::spawn_blocking(|| {
@@ -806,7 +817,7 @@ pub async fn is_support_ipv6() -> bool {
     })
     .await
     .unwrap_or(false);
-    *table().lock().unwrap() = Some(ok);
+    *ipv6_probe().lock().unwrap() = Some(ok);
     ok
 }
 
