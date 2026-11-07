@@ -587,11 +587,13 @@ impl ProxyManager {
         }
 
         // The original Hosts branch points entries at the configured proxy IP
-        // (`IPAddress.Any` means loopback) and binds the 443 listener to that
-        // same IP. The previous code hard-coded 127.0.0.1 for both.
+        // (`IPAddress.Any`, i.e. IPv4 0.0.0.0, means loopback) and binds the 443
+        // listener to that same IP. IPv6Any is *not* rewritten by
+        // `GetProxyIp`/the hosts mapping, so `::` stays the entries' address -
+        // and the listener binds `[::]` - keeping the two sides consistent.
         let configured_proxy_ip = settings.system_proxy_ip.trim().parse::<IpAddr>().ok();
         let hosts_default_ip = match configured_proxy_ip {
-            Some(ip) if !ip.is_unspecified() => ip.to_string(),
+            Some(ip) if ip != IpAddr::from([0, 0, 0, 0]) => ip.to_string(),
             _ => "127.0.0.1".to_string(),
         };
         let hosts_bind_ip = configured_proxy_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
