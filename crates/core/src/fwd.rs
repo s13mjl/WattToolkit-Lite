@@ -49,8 +49,11 @@ struct PlainPoolState {
         (String, u16),
         Vec<(TcpStream, std::time::Instant, std::time::Instant)>,
     >,
-    /// Current handler generation per origin (see `PLAIN_POOL_FIRST_AGE`).
-    generation: std::collections::HashMap<(String, u16), PlainGeneration>,
+    /// Current handler generation per origin host (see `PLAIN_POOL_FIRST_AGE`).
+    /// The original factory keys its handlers by `LifeTimeKey.Domain` =
+    /// `Request.Host.Host`, without the port, so every port of a host shares
+    /// one generation even though connections are pooled per host:port.
+    generation: std::collections::HashMap<String, PlainGeneration>,
 }
 
 /// One handler generation for an origin: the factory replaces the
@@ -118,27 +121,27 @@ impl PlainUpstreamPool {
         // request is sent, whether or not that request ever returns a
         // connection to the pool; the 10 s first generation therefore starts
         // here, not on the first successful `put`.
-        if !state.generation.contains_key(&key) {
+        if !state.generation.contains_key(host) {
             state.generation.insert(
-                key.clone(),
+                host.to_string(),
                 PlainGeneration {
                     started: now,
                     deadline: now + PLAIN_POOL_FIRST_AGE,
                 },
             );
-        } else if let Some(gen) = state.generation.get_mut(&key) {
+        } else if let Some(gen) = state.generation.get_mut(host) {
             // Past the generation's deadline the next request creates a fresh
-            // handler: the new generation starts now and the old connections
-            // are unreachable.
+            // handler: the new generation starts now and every connection of
+            // the host - any port - is unreachable.
             if now >= gen.deadline {
                 *gen = PlainGeneration {
                     started: now,
                     deadline: now + PLAIN_POOL_NEXT_AGE,
                 };
-                state.entries.remove(&key);
+                state.entries.retain(|(h, _), _| h.as_str() != host);
             }
         }
-        let generation = state.generation.get(&key).copied();
+        let generation = state.generation.get(host).copied();
         let entries = state.entries.get_mut(&key)?;
         while let Some((stream, returned, created)) = entries.pop() {
             if plain_reusable(&returned, &created, generation.as_ref(), now)
@@ -167,9 +170,9 @@ impl PlainUpstreamPool {
         let now = std::time::Instant::now();
         let mut state = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
-        if !state.generation.contains_key(&key) {
+        if !state.generation.contains_key(host) {
             state.generation.insert(
-                key.clone(),
+                host.to_string(),
                 PlainGeneration {
                     started: first_use_at,
                     deadline: first_use_at + PLAIN_POOL_FIRST_AGE,
@@ -177,28 +180,28 @@ impl PlainUpstreamPool {
             );
         } else if state
             .generation
-            .get(&key)
+            .get(host)
             .is_some_and(|gen| now >= gen.deadline)
         {
             // The handler that sent this request expired while it was in
             // flight; its connections are retired with it, so this one is not
             // pooled for the successor. The next request advances the origin
             // to the 100 s generation in `take`.
-            state.entries.remove(&key);
+            state.entries.retain(|(h, _), _| h.as_str() != host);
             return;
         }
         let PlainPoolState {
             entries,
             generation,
         } = &mut *state;
-        entries.retain(|entry_key, list| {
-            let gen = generation.get(entry_key).copied();
+        entries.retain(|(entry_host, _), list| {
+            let gen = generation.get(entry_host).copied();
             list.retain(|(_, returned, created)| {
                 plain_reusable(returned, created, gen.as_ref(), now)
             });
             !list.is_empty()
         });
-        let Some(gen) = generation.get(&key).copied() else {
+        let Some(gen) = generation.get(host).copied() else {
             return;
         };
         // A connection created under an expired generation (a slow dial across
