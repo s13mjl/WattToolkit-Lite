@@ -1289,7 +1289,16 @@ fn dns_query_udp_once(
     if rcode != 0 {
         return Err(DnsAttemptError::Response(rcode));
     }
-    parse_a_response(&buf[..n], qtype).map_err(DnsAttemptError::Fatal)
+    match parse_a_response(&buf[..n], qtype) {
+        Ok(answer) => Ok(answer),
+        Err(e) => {
+            // `HandleDnsResponeParseException`: a malformed UDP response is
+            // retried over TCP - the truncated/fragmented shapes this parser
+            // rejects are exactly that exception's case.
+            log::debug!("[dns] UDP response parse failed: {e}");
+            Err(DnsAttemptError::Truncated)
+        }
+    }
 }
 
 fn dns_query_tcp_once(
@@ -1445,6 +1454,9 @@ pub async fn resolve_tcp(host: &str, server: IpAddr) -> Vec<IpAddr> {
 /// sections), and whether the answer section carried a CNAME. Addresses still
 /// come only from the answer section and only from the queried family, so no
 /// address leaks across families.
+///
+/// A declared section or RDATA that runs past the datagram is an error
+/// (`HandleDnsResponeParseException`), not a partial answer.
 fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
     if buf.len() < 12 {
         return Err("short packet".into());
@@ -1457,6 +1469,9 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
         let len = buf[i] as usize;
         i += 1 + len;
     }
+    if i + 5 > buf.len() {
+        return Err("truncated question".into());
+    }
     i += 5;
     let mut out = Vec::new();
     let mut min_ttl = u32::MAX;
@@ -1464,7 +1479,7 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
     for section in 0..(ancount + nscount + arcount) {
         let in_answers = section < ancount;
         if i >= buf.len() {
-            break;
+            return Err("truncated record".into());
         }
         if buf[i] & 0xC0 == 0xC0 {
             i += 2;
@@ -1476,13 +1491,16 @@ fn parse_a_response(buf: &[u8], qtype: QType) -> Result<ParsedAnswer, String> {
             i += 1;
         }
         if i + 10 > buf.len() {
-            break;
+            return Err("truncated record".into());
         }
         let rtype = u16::from_be_bytes([buf[i], buf[i + 1]]);
         // NAME(已跳过) TYPE(2) CLASS(2) TTL(4) RDLENGTH(2) -> TTL 在 i+4..i+8。
         let ttl = u32::from_be_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
         let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
         i += 10;
+        if i + rdlen > buf.len() {
+            return Err("truncated rdata".into());
+        }
         // OPT 记录（TYPE 41）的 TTL 字段不是寿命，`ResponseCache` 不计入。
         if rtype != 41 {
             min_ttl = min_ttl.min(ttl);
@@ -1682,6 +1700,20 @@ mod tests {
         // OPT（TYPE 41）的 TTL 字段不是寿命，不得把缓存寿命压成 0。
         let opt = response_sections(&[(300, 1, &[1, 2, 3, 4])], &[], &[(0, 41, &[])]);
         assert_eq!(parse_a_response(&opt, QType::A).unwrap().min_ttl, 300);
+    }
+
+    /// A record whose RDATA runs past the datagram is a parse error, not a
+    /// partial answer (`HandleDnsResponeParseException` maps this to the TCP
+    /// retry on the UDP path); a truncated question is rejected too.
+    #[test]
+    fn a_truncated_response_is_a_parse_error() {
+        let mut buf = response_with(&[(60, 1, &[1, 2, 3, 4])]);
+        buf.truncate(buf.len() - 2);
+        assert!(parse_a_response(&buf, QType::A).is_err());
+
+        let mut question = response_with(&[]);
+        question.truncate(13);
+        assert!(parse_a_response(&question, QType::A).is_err());
     }
 
     /// `HandleDnsResponseException`: only SERVFAIL/FORMERR retry the same server.
