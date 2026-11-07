@@ -66,20 +66,25 @@ impl AccelerateService {
         if let Some(groups) = api {
             return Ok(groups);
         }
-        // 2. Local cache.
+        // 2. Local cache. Only Steam and Github projects are accelerated, so a
+        //    cache holding nothing in scope is skipped like an unreadable one.
         let path = paths::local_accelerate_path();
         if path.exists() {
             match tokio::fs::read(&path).await {
                 Ok(bytes) => match serde_json::from_slice::<Vec<AccelerateProjectGroup>>(&bytes) {
-                    Ok(groups) if !groups.is_empty() => {
-                        self.store(groups.clone(), "local cache");
-                        return Ok(groups);
+                    Ok(groups) => {
+                        let groups = data::scope_groups(groups);
+                        if groups.is_empty() {
+                            log::warn!(
+                                target: "wtlite_core::service",
+                                "加速清单 {} 没有 Steam/Github 项目，改用下一来源",
+                                path.display()
+                            );
+                        } else {
+                            self.store(groups.clone(), "local cache");
+                            return Ok(groups);
+                        }
                     }
-                    Ok(_) => log::warn!(
-                        target: "wtlite_core::service",
-                        "加速清单 {} 解析结果为空，改用下一来源",
-                        path.display()
-                    ),
                     Err(e) => log::warn!(
                         target: "wtlite_core::service",
                         "加速清单 {} 解析失败（{e}），改用下一来源",
@@ -113,15 +118,19 @@ impl AccelerateService {
         if path.exists() {
             match std::fs::read(&path) {
                 Ok(bytes) => match serde_json::from_slice::<Vec<AccelerateProjectGroup>>(&bytes) {
-                    Ok(groups) if !groups.is_empty() => {
-                        self.store(groups.clone(), "local cache");
-                        return Ok(groups);
+                    Ok(groups) => {
+                        let groups = data::scope_groups(groups);
+                        if groups.is_empty() {
+                            log::warn!(
+                                target: "wtlite_core::service",
+                                "加速清单 {} 没有 Steam/Github 项目，改用下一来源",
+                                path.display()
+                            );
+                        } else {
+                            self.store(groups.clone(), "local cache");
+                            return Ok(groups);
+                        }
                     }
-                    Ok(_) => log::warn!(
-                        target: "wtlite_core::service",
-                        "加速清单 {} 解析结果为空，改用下一来源",
-                        path.display()
-                    ),
                     Err(e) => log::warn!(
                         target: "wtlite_core::service",
                         "加速清单 {} 解析失败（{e}），改用下一来源",
@@ -150,14 +159,7 @@ impl AccelerateService {
     /// below answer instead.
     fn load_api(&self) -> Option<Vec<AccelerateProjectGroup>> {
         let groups = match crate::manifest_api::fetch() {
-            Ok(groups) if !groups.is_empty() => groups,
-            Ok(_) => {
-                log::warn!(
-                    target: "wtlite_core::service",
-                    "加速清单 API 返回空分组，改用本地缓存"
-                );
-                return None;
-            }
+            Ok(groups) => data::scope_groups(groups),
             Err(e) => {
                 log::warn!(
                     target: "wtlite_core::service",
@@ -166,6 +168,13 @@ impl AccelerateService {
                 return None;
             }
         };
+        if groups.is_empty() {
+            log::warn!(
+                target: "wtlite_core::service",
+                "加速清单 API 没有返回 Steam/Github 分组，改用本地缓存"
+            );
+            return None;
+        }
         log::info!(
             target: "wtlite_core::service",
             "加速清单（API）已加载：{} 个分组",
@@ -211,6 +220,15 @@ impl AccelerateService {
             }
             match crate::manifest_cache::load(&path) {
                 Ok(groups) => {
+                    let groups = data::scope_groups(groups);
+                    if groups.is_empty() {
+                        log::warn!(
+                            target: "wtlite_core::service",
+                            "加速清单 {}（原版缓存）没有 Steam/Github 项目，继续下一条来源",
+                            path.display()
+                        );
+                        continue;
+                    }
                     log::info!(
                         target: "wtlite_core::service",
                         "加速清单 {}（原版缓存）已加载：{} 个分组",

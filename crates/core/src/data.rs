@@ -1,189 +1,563 @@
-//! Built-in acceleration project data.
-//! Patterns are written the way the original's manifest writes them: an entry that
-//! means a host *and* its sub-domains carries both forms as one `;`-separated blob
-//! (`github.com;*.github.com`), because the PAC script and the domain matcher both
-//! take the pattern text as it is spelled and a `*` never crosses a dot.
+//! Built-in acceleration project data and the acceleration scope filter.
 //!
-//! The original project loads acceleration projects from the official
-//! microservice API and caches them in LOCAL_ACCELERATE.json. This secondary
-//! development removes login and cannot rely on the live API, so a built-in
-//! fallback list is provided here. The domain content below is copied from the
-//! official client's acceleration list (Steam 服务 + Github). When a local cache
-//! is present it takes precedence over this list (see AccelerateService::load).
+//! The built-in list mirrors the Steam and Github groups of the original's
+//! current manifest (`%LOCALAPPDATA%\Steam++\Plugins\Accelerator\LOCAL_ACCELERATE.json`),
+//! field for field: patterns, listen hosts, forwarding destination, fake SNI /
+//! User-Agent and the per-item checked state. The original loads the manifest
+//! from the official microservice API and rewrites that cache; this secondary
+//! development removes login and cannot rely on the live API, so this snapshot
+//! is the offline fallback.
+//!
+//! Only the Steam and Github services are in scope. Upstream files a few
+//! third-party websites under those groups - YouTube cover images, Hugging
+//! Face, Docker Hub, Greasy Fork - and lists every other service (Twitch,
+//! Spotify, Google, cloud drives, ...) in groups of their own; none of them is
+//! accelerated by this build, so they are absent here and [`scope_groups`]
+//! strips them from any loaded manifest (API, local cache or the original's).
 
 use crate::model::{AccelerateProject, AccelerateProjectGroup, ProxyType};
 
-/// Leaf project (no children).
-fn leaf(id: &str, name: &str, order: i32, domains: &str) -> AccelerateProject {
-    AccelerateProject {
-        id: id.to_string(),
-        name: name.to_string(),
-        order,
-        proxy_type: ProxyType::Normal,
-        match_domain_names: domains.to_string(),
-        forward_domain_names: None,
-        ip_address: Vec::new(),
-        ignore_ssl_cert_verification: false,
-        port: 0,
-        fake_server_name: None,
-        fake_user_agent: None,
-        listen_domain_names: domains.to_string(),
-        checked: false,
-        three_state_enable: Some(true),
-        items: Vec::new(),
+/// Readable construction of one manifest project. The manifest spells most
+/// fields the same way for every entry; the builder keeps the data below close
+/// to the original JSON.
+struct Project(AccelerateProject);
+
+impl Project {
+    fn new(id: &str, name: &str, order: i32) -> Self {
+        Self(AccelerateProject {
+            id: id.to_string(),
+            name: name.to_string(),
+            order,
+            proxy_type: ProxyType::Normal,
+            match_domain_names: String::new(),
+            forward_domain_names: None,
+            ip_address: Vec::new(),
+            ignore_ssl_cert_verification: false,
+            port: 0,
+            fake_server_name: None,
+            fake_user_agent: None,
+            listen_domain_names: String::new(),
+            checked: false,
+            three_state_enable: Some(false),
+            items: Vec::new(),
+        })
+    }
+
+    /// `MatchDomainNames`; `ListenDomainNames` defaults to the same text.
+    fn domains(mut self, domains: &str) -> Self {
+        self.0.match_domain_names = domains.to_string();
+        self.0.listen_domain_names = domains.to_string();
+        self
+    }
+
+    fn listen(mut self, listen: &str) -> Self {
+        self.0.listen_domain_names = listen.to_string();
+        self
+    }
+
+    /// `ForwardDomainNames` plus the manifest's `Port: 443`.
+    fn forward(mut self, forward: &str) -> Self {
+        self.0.forward_domain_names = Some(forward.to_string());
+        self.0.port = 443;
+        self
+    }
+
+    fn sni(mut self, sni: &str) -> Self {
+        self.0.fake_server_name = Some(sni.to_string());
+        self
+    }
+
+    fn user_agent(mut self, ua: &str) -> Self {
+        self.0.fake_user_agent = Some(ua.to_string());
+        self
+    }
+
+    fn ignore_cert(mut self, ignore: bool) -> Self {
+        self.0.ignore_ssl_cert_verification = ignore;
+        self
+    }
+
+    fn checked(mut self, checked: bool) -> Self {
+        self.0.checked = checked;
+        self.0.three_state_enable = Some(checked);
+        self
+    }
+
+    fn kind(mut self, kind: ProxyType) -> Self {
+        self.0.proxy_type = kind;
+        self
+    }
+
+    fn children(mut self, items: Vec<AccelerateProject>) -> Self {
+        self.0.items = items;
+        self
+    }
+
+    fn done(self) -> AccelerateProject {
+        self.0
     }
 }
 
-/// Leaf project whose upstream is dialled through a substitute hostname.
-///
-/// Mirrors the original `ForwardDestination` + `TlsSni` data: when a domain is
-/// blocked at the IP layer (steamcommunity.com resolves to a poisoned address
-/// here), its CDN alias still resolves to a reachable edge. The request keeps
-/// its original Host header; only the TCP/TLS target changes.
-fn leaf_fwd(id: &str, name: &str, order: i32, domains: &str, forward: &str) -> AccelerateProject {
-    let mut p = leaf(id, name, order, domains);
-    p.forward_domain_names = Some(forward.to_string());
-    p
-}
-
-/// Project with children.
-fn p(id: &str, name: &str, order: i32, children: Vec<AccelerateProject>) -> AccelerateProject {
-    AccelerateProject {
-        id: id.to_string(),
-        name: name.to_string(),
-        order,
-        proxy_type: ProxyType::Normal,
-        match_domain_names: String::new(),
-        forward_domain_names: None,
-        ip_address: Vec::new(),
-        ignore_ssl_cert_verification: false,
-        port: 0,
-        fake_server_name: None,
-        fake_user_agent: None,
-        listen_domain_names: String::new(),
-        checked: false,
-        three_state_enable: Some(true),
-        items: children,
-    }
-}
-
-fn grp(name: &str, order: i32, items: Vec<AccelerateProject>) -> AccelerateProjectGroup {
+fn group(
+    name: &str,
+    order: i32,
+    checked: bool,
+    items: Vec<AccelerateProject>,
+) -> AccelerateProjectGroup {
     AccelerateProjectGroup {
         name: name.to_string(),
         icon_url: None,
         order,
-        three_state_enable: Some(true),
+        three_state_enable: Some(checked),
         items,
     }
 }
 
-/// Built-in acceleration groups (offline fallback), copied from the official
-/// client's default list: Steam 服务 and Github.
+/// The built-in acceleration groups: Steam 服务 and Github, exactly the two
+/// in-scope groups of the original's manifest.
 pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
-    vec![
-        grp(
-            "Steam 服务",
-            1,
-            vec![
-                // steamcommunity.com is DNS-poisoned here, so it is dialled
-                // through its reachable CDN alias (Host header unchanged).
-                leaf_fwd(
-                    "steam-community",
-                    "Steam 社区",
-                    4,
-                    "steamcommunity.com;*.steamcommunity.com",
-                    "steamcommunity-a.akamaihd.net",
-                ),
-                leaf("steam-image", "Steam 图片", 1, "steamcdn-a.akamaihd.net"),
-                leaf(
-                    "steam-static",
-                    "Steam 静态资源",
-                    2,
-                    "community.steamstatic.com",
-                ),
-                leaf("steam-update", "Steam 更新", 3, "media.steampowered.com"),
-                leaf("steam-store", "Steam 商店", 5, "store.steampowered.com"),
-                leaf(
-                    "steam-community-video",
-                    "Steam 社区视频封面加载 Beta",
-                    6,
-                    "img.youtube.com",
-                ),
-                leaf(
-                    "steam-baiyun-cdn",
-                    "Steam 白山云CDN 修复",
-                    7,
-                    "*.st.dl.eccdnx.com",
-                ),
-                // 官方该项不含域名（需配合下面的 IPv4 项使用），这里同样留空。
-                leaf("steam-discussion", "Steam 讨论/留言 修复项 Beta", 8, ""),
-                leaf(
-                    "steam-discussion-ipv4",
+    let steam = vec![
+        Project::new("bbd6dafa-c295-eb11-abaa-a0d3c1f2a15d", "Steam 图片", 32)
+            .domains("steamcdn-a.akamaihd.net;steamuserimages-a.akamaihd.net;cdn.akamai.steamstatic.com;community.akamai.steamstatic.com;avatars.akamai.steamstatic.com;store.akamai.steamstatic.com")
+            .forward("steamimage.rmbgame.net")
+            .ignore_cert(true)
+            .checked(true)
+            .done(),
+        Project::new(
+            "e21aeaca-1641-4b53-a738-b49864b53c02",
+            "Steam 静态资源",
+            32,
+        )
+        .domains("community.steamstatic.com")
+        .forward("steamstatic.rmbgame.net")
+        .ignore_cert(true)
+        .checked(true)
+        .done(),
+        Project::new("bcd6dafa-c295-eb11-abaa-a0d3c1f2a15d", "Steam 更新", 33)
+            .domains("media.steampowered.com")
+            .forward("steammedia.rmbgame.net")
+            .ignore_cert(true)
+            .checked(true)
+            .done(),
+        Project::new("abd6dafa-c295-eb11-abaa-a0d3c1f2a15d", "Steam 社区", 37)
+            .domains("steamcommunity.com;www.steamcommunity.com")
+            .forward("steamcommunity.rmbgame.net")
+            .sni("steamstore-a.akamaihd.net")
+            .user_agent("Chrome/150.0.6478.183; ${origin}")
+            .ignore_cert(false)
+            .checked(true)
+            .children(vec![
+                Project::new(
+                    "43059edf-6291-4ac6-8d69-8446a3469b20",
                     "Steam 讨论/留言 (IPv4)",
-                    9,
-                    "*.steamcommunity.com",
-                ),
-            ],
-        ),
-        grp(
-            "Github",
-            2,
-            vec![
-                leaf(
-                    "gh-huggingface",
-                    "huggingface.co Beta",
-                    1,
-                    "huggingface.co;*.huggingface.co",
-                ),
-                leaf("gh-dev", "Github Dev", 2, "github.dev;*.github.dev"),
-                leaf("gh-api", "Github Api", 3, "api.github.com"),
-                leaf("gh-assets", "Github Assets", 4, "github.githubassets.com"),
-                leaf(
-                    "gh-education",
-                    "Github Education",
-                    5,
-                    "education.github.com",
-                ),
-                leaf(
-                    "gh-resources",
-                    "Github Resources",
-                    6,
-                    "resources.github.com",
-                ),
-                leaf("gh-uploads", "Github Uploads", 7, "uploads.github.com"),
-                leaf(
-                    "gh-archiveprogram",
-                    "Github Archiveprogram",
-                    8,
-                    "archiveprogram.github.com",
-                ),
-                leaf(
-                    "gh-usercontent",
-                    "Github UserContent",
-                    9,
-                    "githubusercontent.com;*.githubusercontent.com",
-                ),
-                // No `IPAddress` here, unlike entries in the official manifest
-                // (its Github items carry fixed IPs): the endpoint comes from the
-                // DoH answer. Hard-coding a US edge made every request that edge
-                // could not serve wait out the 10 s per-endpoint timeout before
-                // falling back.
-                leaf(
-                    "gh-website",
-                    "Github 网站 (Git Push)",
-                    10,
-                    "github.com;*.github.com",
-                ),
-                leaf("gh-app", "Github App", 11, "githubapp.com;*.githubapp.com"),
-                leaf("gh-docker", "Docker Hub", 12, "hub.docker.com"),
-                leaf(
-                    "gh-greasyfork",
-                    "greasyfork Beta",
-                    13,
-                    "greasyfork.org;*.greasyfork.org",
-                ),
-                leaf("gh-io", "Github.io", 14, "github.io;*.github.io"),
-            ],
-        ),
+                    29,
+                )
+                .domains("https://steamcommunity.com/comment;https://steamcommunity.com/forum;https://steamcommunity.com/discussions;https://steamcommunity.com/*/discussions;https://steamcommunity.com/tradingforum;https://steamcommunity.com/*/tradingforum;https://steamcommunity.com/eventcomments;https://steamcommunity.com/*/eventcomments;https://steamcommunity.com/chat/beginfileupload/")
+                .forward("https://nl.mossimo.top/")
+                .sni("nl.mossimo.top")
+                .kind(ProxyType::ServerAccelerate)
+                .checked(true)
+                .done(),
+                Project::new(
+                    "163eb6b7-9be6-4b62-86c8-90a981ac151b",
+                    "Steam 讨论/留言 (IPv6)",
+                    30,
+                )
+                .domains("https://steamcommunity.com/comment;https://steamcommunity.com/forum;https://steamcommunity.com/discussions;https://steamcommunity.com/*/discussions;https://steamcommunity.com/tradingforum;https://steamcommunity.com/*/tradingforum;https://steamcommunity.com/eventcomments;https://steamcommunity.com/*/eventcomments")
+                .forward("steamimage.rmbgame.net")
+                .ignore_cert(true)
+                .checked(true)
+                .done(),
+                Project::new(
+                    "379bf61c-398c-444e-968a-1dccc3202e55",
+                    "Steam 社区(解锁访问限制)",
+                    35,
+                )
+                .domains("https://steamcommunity.com/*/discussions/")
+                .listen("steamcommunity.com")
+                .forward("steamuserimages-a.akamaihd.net.edgesuite.net")
+                .sni("officecdn-microsoft-com.akamaized.net")
+                .user_agent("${origin} Googlebot/2.1 (+http://www.google.com/bot.html)")
+                .ignore_cert(false)
+                .checked(true)
+                .done(),
+            ])
+            .done(),
+        Project::new("bdd6dafa-c295-eb11-abaa-a0d3c1f2a15d", "Steam 商店", 38)
+            .domains("store.steampowered.com;api.steampowered.com;help.steampowered.com;login.steampowered.com;checkout.steampowered.com")
+            .forward("steamstore.rmbgame.net")
+            .sni("steamstore-a.akamaihd.net")
+            .ignore_cert(false)
+            .checked(true)
+            .children(vec![Project::new(
+                "2f3698d0-72c3-494f-b520-d65ec812bfe4",
+                "Steam 商店(解锁访问限制)",
+                34,
+            )
+            .domains("https://store.steampowered.com/app/*;https://store.steampowered.com/agecheck/*")
+            .listen("store.steampowered.com")
+            .forward("steamstore.rmbgame.net")
+            .user_agent("${origin} Googlebot/2.1 (+http://www.google.com/bot.html)")
+            .ignore_cert(true)
+            .checked(true)
+            .done()])
+            .done(),
+        Project::new(
+            "fa00e37f-d42d-4c34-ad5c-78c8656af769",
+            "Steam 白山云CDN 修复",
+            99,
+        )
+        .domains("*.st.dl.eccdnx.com")
+        .listen("shared.st.dl.eccdnx.com;clan.st.dl.eccdnx.com;store.st.dl.eccdnx.com;avatars.st.dl.eccdnx.com;media.st.dl.eccdnx.com;video.st.dl.eccdnx.com")
+        .forward("store.cdn.queniuqe.com")
+        .sni("store.cdn.queniuqe.com")
+        .ignore_cert(false)
+        .checked(false)
+        .children(vec![
+            Project::new(
+                "53556a54-d8d9-4e5b-870b-0303bd1a46d0",
+                "Steam 视频播放 修复项",
+                99,
+            )
+            .domains("https://video.st.dl.eccdnx.com")
+            .forward("video.cdn.queniuqe.com")
+            .kind(ProxyType::Redirect)
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "48619cb8-373d-413c-858b-7bc805544dd9",
+                "Steam 图片 修复项",
+                99,
+            )
+            .domains("https://shared.st.dl.eccdnx.com")
+            .forward("shared.akamai.steamstatic.com")
+            .kind(ProxyType::Redirect)
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "adc98902-7fe5-47f1-9f3b-c09f653c19a7",
+                "Steam 静态资源 修复项",
+                99,
+            )
+            .domains("https://store.st.dl.eccdnx.com")
+            .forward("store.cdn.queniuqe.com")
+            .kind(ProxyType::Redirect)
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "f3ce179e-7de7-4bc9-a81b-a0e3fdfee372",
+                "Steam 头像 修复项",
+                99,
+            )
+            .domains("https://avatars.st.dl.eccdnx.com")
+            .forward("avatars.akamai.steamstatic.com")
+            .kind(ProxyType::Redirect)
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "ec118c6d-4733-4cc9-b727-2258037e2418",
+                "Steam 媒体 修复项",
+                99,
+            )
+            .domains("https://media.st.dl.eccdnx.com")
+            .forward("media.cdn.queniuqe.com")
+            .kind(ProxyType::Redirect)
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "245eeba0-0c25-4630-b17a-4eee2acad14e",
+                "Steam 图片 修复项2",
+                99,
+            )
+            .domains("https://clan.st.dl.eccdnx.com")
+            .forward("clan.cdn.queniuqe.com")
+            .kind(ProxyType::Redirect)
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+        ])
+        .done(),
+    ];
+
+    let github = vec![
+        Project::new("c055cec0-d2fb-4de8-9ee1-10a75dbabb4f", "Github Dev", 66)
+            .domains("github.dev")
+            .forward("20.43.185.14")
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+        Project::new("bbe64f8e-9d3c-4700-964f-8d26e7e6de58", "Github Api", 68)
+            .domains("api.github.com")
+            .forward("githubapi.rmbgame.net")
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+        Project::new(
+            "e8cdee27-225b-4a5f-a7dd-70723ccb3159",
+            "Github Assets",
+            69,
+        )
+        .domains("github.githubassets.com;support-assets.githubassets.com;")
+        .forward("githubdocs.rmbgame.net")
+        .ignore_cert(true)
+        .checked(false)
+        .done(),
+        Project::new(
+            "9317fb5b-2548-480c-9737-3439f7a6e6d4",
+            "Github Education",
+            69,
+        )
+        .domains("education.github.com")
+        .forward("educationgithub.rmbgame.net")
+        .ignore_cert(true)
+        .checked(false)
+        .done(),
+        Project::new(
+            "775a81da-45de-427e-b742-321db419d9b0",
+            "Github Resources",
+            69,
+        )
+        .domains("resources.github.com")
+        .forward("resources.github.com")
+        .ignore_cert(true)
+        .checked(false)
+        .done(),
+        Project::new(
+            "2d37acd0-5181-4163-9000-6bc9cef7d7e2",
+            "Github Uploads",
+            69,
+        )
+        .domains("uploads.github.com")
+        .forward("uploads.github.com")
+        .ignore_cert(true)
+        .checked(false)
+        .done(),
+        Project::new(
+            "ce4ab3b2-2961-4bcd-86c0-01e5ee67cdad",
+            "Github Archiveprogram",
+            69,
+        )
+        .domains("archiveprogram.github.com")
+        .forward("archiveprogram.github.com")
+        .ignore_cert(true)
+        .checked(false)
+        .done(),
+        Project::new(
+            "add6dafa-c295-eb11-abaa-a0d3c1f2a15d",
+            "Github UserContent",
+            70,
+        )
+        .domains("githubusercontent.com;raw.github.com")
+        .listen("raw.github.com;githubusercontent.com;raw.githubusercontent.com;camo.githubusercontent.com;cloud.githubusercontent.com;avatars.githubusercontent.com;avatars0.githubusercontent.com;avatars1.githubusercontent.com;avatars2.githubusercontent.com;avatars3.githubusercontent.com;user-images.githubusercontent.com;objects.githubusercontent.com;private-user-images.githubusercontent.com")
+        .forward("23.235.37.133")
+        .sni("Github")
+        .ignore_cert(true)
+        .checked(false)
+        .children(vec![Project::new(
+            "8684eea1-f292-48d1-95d2-8580b2ce64ae",
+            "Github Pipelines Download",
+            67,
+        )
+        .domains("https://pipelines.actions.githubusercontent.com")
+        .forward("githubpipelines.rmbgame.net")
+        .ignore_cert(true)
+        .checked(false)
+        .done()])
+        .done(),
+        Project::new(
+            "d916433e-f36b-1410-8745-00bf2430ffa9",
+            "Github 网站 (Git Push)",
+            72,
+        )
+        .domains("github.com;pages.github.com;gist.github.com")
+        .forward("20.207.73.82")
+        .ignore_cert(true)
+        .checked(false)
+        .done(),
+        Project::new("2b58c6ca-f776-4f28-ae57-eda1caa4130c", "Github App", 73)
+            .domains("githubapp.com")
+            .listen("githubapp.com;")
+            .forward("140.82.112.29")
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+        Project::new("72ed0d0a-20ef-406f-9bf5-c1c60cfc7b17", "Github.io", 74)
+            .domains("github.io;*.github.io")
+            .listen("github.io;www.github.io")
+            .forward("185.199.110.153")
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+    ];
+
+    vec![
+        group("Steam 服务", 1, true, steam),
+        group("Github", 10, false, github),
     ]
+}
+
+/// The host suffixes this build accelerates: Steam's own services and GitHub.
+const SUPPORTED_HOSTS: &[&str] = &[
+    "steamcommunity.com",
+    "steampowered.com",
+    "steamstatic.com",
+    "steamcdn-a.akamaihd.net",
+    "steamuserimages-a.akamaihd.net",
+    "st.dl.eccdnx.com",
+    "github.com",
+    "github.dev",
+    "githubassets.com",
+    "githubusercontent.com",
+    "githubapp.com",
+    "github.io",
+];
+
+/// The host of one `MatchDomainNames` entry: a bare host, a `*.host` wildcard or
+/// a full URL (the manifest writes path-matched children as `https://...`).
+fn pattern_host(pattern: &str) -> Option<String> {
+    let mut host = pattern.trim();
+    if let Some(rest) = host.strip_prefix("*.") {
+        host = rest;
+    }
+    if let Some((_, rest)) = host.split_once("://") {
+        host = rest;
+    }
+    let host = host.split(['/', '?', '#']).next()?.trim();
+    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn host_supported(host: &str) -> bool {
+    SUPPORTED_HOSTS.iter().any(|suffix| {
+        host == *suffix
+            || host
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// A container (no patterns) belongs to its group and stays; every pattern of a
+/// leaf must point at Steam or GitHub.
+fn project_supported(proj: &AccelerateProject) -> bool {
+    proj.match_domain_names
+        .split(';')
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .filter_map(pattern_host)
+        .all(|host| host_supported(&host))
+}
+
+fn scope_project(mut proj: AccelerateProject) -> Option<AccelerateProject> {
+    if !project_supported(&proj) {
+        return None;
+    }
+    proj.items = proj.items.into_iter().filter_map(scope_project).collect();
+    Some(proj)
+}
+
+/// Keep only the Steam and Github groups, and inside them only the projects
+/// whose patterns belong to Steam or GitHub. Applied to every manifest source
+/// (API, local cache, the original's cache) so no other website is accelerated.
+pub fn scope_groups(groups: Vec<AccelerateProjectGroup>) -> Vec<AccelerateProjectGroup> {
+    let mut out = Vec::new();
+    for mut grp in groups {
+        let name = grp.name.to_lowercase();
+        if !name.contains("steam") && !name.contains("github") {
+            continue;
+        }
+        grp.items = grp.items.into_iter().filter_map(scope_project).collect();
+        if !grp.items.is_empty() {
+            out.push(grp);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_built_in_list_only_covers_steam_and_github() {
+        let groups = built_in_groups();
+        assert_eq!(
+            groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            vec!["Steam 服务", "Github"]
+        );
+        fn check(proj: &AccelerateProject) {
+            for pattern in proj.match_domain_names.split(';') {
+                if pattern.trim().is_empty() {
+                    continue;
+                }
+                let host = pattern_host(pattern).expect(pattern);
+                assert!(host_supported(&host), "{host} via {pattern}");
+            }
+            for child in &proj.items {
+                check(child);
+            }
+        }
+        for group in &groups {
+            for proj in &group.items {
+                check(proj);
+            }
+        }
+    }
+
+    #[test]
+    fn other_services_and_third_party_items_are_dropped() {
+        let twitch = group(
+            "Twitch 直播",
+            3,
+            false,
+            vec![Project::new("t", "Twitch", 1)
+                .domains("twitch.tv;*.twitch.tv")
+                .done()],
+        );
+        let github = group(
+            "Github",
+            10,
+            false,
+            vec![
+                Project::new("g", "Github", 1)
+                    .domains("github.com;*.github.com")
+                    .done(),
+                Project::new("h", "huggingface.co", 2)
+                    .domains("huggingface.co;*.huggingface.co")
+                    .done(),
+                Project::new("d", "Docker Hub", 3)
+                    .domains("hub.docker.com")
+                    .done(),
+            ],
+        );
+        let scoped = scope_groups(vec![twitch, github]);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].name, "Github");
+        let ids: Vec<&str> = scoped[0].items.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["g"]);
+    }
+
+    #[test]
+    fn url_and_wildcard_patterns_resolve_to_their_host() {
+        assert_eq!(
+            pattern_host("https://steamcommunity.com/*/discussions").as_deref(),
+            Some("steamcommunity.com")
+        );
+        assert_eq!(
+            pattern_host("*.st.dl.eccdnx.com").as_deref(),
+            Some("st.dl.eccdnx.com")
+        );
+        assert_eq!(
+            pattern_host("github.githubassets.com").as_deref(),
+            Some("github.githubassets.com")
+        );
+        assert!(host_supported("raw.githubusercontent.com"));
+        assert!(host_supported("cdn.akamai.steamstatic.com"));
+        assert!(!host_supported("img.youtube.com"));
+        assert!(!host_supported("github.com.evil.example"));
+    }
 }
