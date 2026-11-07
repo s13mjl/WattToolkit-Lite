@@ -741,11 +741,11 @@ pub(crate) fn select_manifest(
 /// Expands a manifest `FakeServerName` the way the original's `TlsSniPattern`
 /// does: `@domain` becomes the requested host and `@random` a varying tick, both
 /// replaced case-insensitively (`WithDomain` / `WithRandom`, TlsSniPattern.cs
-/// L58-L94). `@ipaddress` is deliberately not expanded: the original substitutes it
-/// per connect attempt, producing an IP literal as the SNI
-/// (`WithIPAddress`), and rustls only emits the SNI extension for
-/// `ServerName::DnsName` (client/hs.rs), so an IP-literal SNI cannot be sent
-/// through it at all - such an entry would need a hand-written ClientHello.
+/// L58-L94). `@ipaddress` stays in place here: the original substitutes it per
+/// connect attempt (`WithIPAddress`), so `mitm::dial_targets` expands it against
+/// each endpoint address. A resulting IP-literal name makes rustls omit the SNI
+/// extension and verify the IP SANs, which is what .NET does for an IP
+/// `TargetHost` as well.
 pub(crate) fn expand_sni_template(template: &str, domain: &str) -> String {
     // `TlsSniPattern.WithRandom` substitutes `Environment.TickCount64` - millis
     // since the machine booted, not the epoch.
@@ -791,7 +791,7 @@ pub(crate) fn apply_fake_user_agent(req: &mut http1::HttpRequest, template: &str
     }
 }
 
-fn replace_ignore_case(hay: &str, needle: &str, with: &str) -> String {
+pub(crate) fn replace_ignore_case(hay: &str, needle: &str, with: &str) -> String {
     let h = hay.as_bytes();
     let n = needle.as_bytes();
     let mut out = String::with_capacity(hay.len());

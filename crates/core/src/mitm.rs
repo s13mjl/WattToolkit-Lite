@@ -1022,6 +1022,11 @@ impl DialTarget {
 /// The candidate sequence for a set of endpoints: every endpoint without SNI first
 /// - the original's own choice when no `FakeServerName` is configured - then every
 /// endpoint with each SNI candidate.
+///
+/// `@ipaddress` is substituted per endpoint here, exactly like the original's
+/// `TlsSniValue.WithIPAddress(ipEndPoint.Address)`: rustls maps an IP-literal
+/// `ServerName` to "no SNI extension, validate the IP SANs", which is what
+/// .NET's `SslStream` does for an IP `TargetHost` too.
 fn dial_targets(addrs: &[SocketAddr], sni_list: &[String], no_sni: bool) -> Vec<DialTarget> {
     let mut out = Vec::new();
     if no_sni {
@@ -1032,8 +1037,13 @@ fn dial_targets(addrs: &[SocketAddr], sni_list: &[String], no_sni: bool) -> Vec<
     }
     for sni in sni_list {
         for addr in addrs {
+            let sni = if sni.to_ascii_lowercase().contains("@ipaddress") {
+                crate::fwd::replace_ignore_case(sni, "@ipaddress", &addr.ip().to_string())
+            } else {
+                sni.clone()
+            };
             out.push(DialTarget {
-                mode: TlsMode::Sni(sni.clone()),
+                mode: TlsMode::Sni(sni),
                 addr: *addr,
             });
         }
@@ -2419,6 +2429,35 @@ mod tests {
             .collect();
         assert_eq!(without.len(), 4);
         assert!(without.iter().all(|label| label.starts_with("sni=")));
+    }
+
+    /// `@ipaddress` is expanded per endpoint (`WithIPAddress`), inside longer
+    /// templates too and case-insensitively; other candidates keep their text.
+    #[test]
+    fn at_ipaddress_expands_per_endpoint() {
+        let addrs = vec![
+            SocketAddr::new(IpAddr::from([1, 2, 3, 4]), 443),
+            SocketAddr::new(IpAddr::from([5, 6, 7, 8]), 443),
+        ];
+        let sni = vec!["@IPAddress".to_string(), "github.com".to_string()];
+        let labels: Vec<String> = dial_targets(&addrs, &sni, false)
+            .iter()
+            .map(DialTarget::label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "sni=1.2.3.4",
+                "sni=5.6.7.8",
+                "sni=github.com",
+                "sni=github.com",
+            ]
+        );
+        let mixed = vec!["pre-@ipaddress.post".to_string()];
+        assert_eq!(
+            dial_targets(&addrs[..1], &mixed, false)[0].label(),
+            "sni=pre-1.2.3.4.post"
+        );
     }
 
     /// `TlsIgnoreNameMismatch`, verbatim: a certificate the chain accepts but
