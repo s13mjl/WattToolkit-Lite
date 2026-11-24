@@ -220,17 +220,18 @@ fn node_of(proj: &AccelerateProject, default_ip: &str) -> Node {
 /// patterns keeps its children as `Items`, exactly like the original.
 ///
 /// The gates are the original's: `ThreeStateEnable != false` on a project (an
-/// indeterminate box counts as enabled - the group's own state is cascaded into
-/// its projects there), and the same test on the children. Top-level entries are
-/// sorted by `Order` then `DomainPattern.CompareTo`, which is the order the
-/// original's `SortedDictionary` enumerates them in and therefore decides which
-/// entry wins.
+/// indeterminate box counts as enabled), and the same test on the children.
+/// A **group's** flag is never consulted: upstream's `GetEnableProxyDomains`
+/// filters the group's projects, and a group checkbox only drives those
+/// projects through the UI bindings. Filtering by the group here would drop a
+/// whole group whose derived flag is stale - e.g. the saved-selection restore
+/// in `AccelerateService::apply_enabled` runs before any recompute. Top-level
+/// entries are sorted by `Order` then `DomainPattern.CompareTo`, which is the
+/// order the original's `SortedDictionary` enumerates them in and therefore
+/// decides which entry wins.
 pub fn build(groups: &[AccelerateProjectGroup], default_listen_ip: &str) -> Vec<Node> {
     let mut tops: Vec<Node> = Vec::new();
     for grp in groups {
-        if grp.three_state_enable == Some(false) {
-            continue;
-        }
         for proj in &grp.items {
             collect_toplevel(proj, default_listen_ip, &mut tops);
         }
@@ -560,6 +561,24 @@ mod tests {
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].patterns(), ["may.example.com"]);
         assert!(select(&tree, "child.example.com", None).is_none());
+    }
+
+    /// A group whose flag says "off" must not hide a project the user enabled:
+    /// the original reads the projects, and the saved-selection restore can
+    /// leave the derived group flag stale until the next recompute.
+    #[test]
+    fn a_group_flag_does_not_gate_its_projects() {
+        let mut off_group = group(vec![
+            project("on.example.com", 0, None),
+            AccelerateProject {
+                three_state_enable: Some(false),
+                ..project("off.example.com", 1, None)
+            },
+        ]);
+        off_group.three_state_enable = Some(false);
+        let tree = build(&[off_group], "127.0.0.1");
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].patterns(), ["on.example.com"]);
     }
 
     /// The per-project field mapping the original does in `AccelerateProjectDTO`.

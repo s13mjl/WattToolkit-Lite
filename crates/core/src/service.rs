@@ -271,6 +271,11 @@ impl AccelerateService {
             for proj in grp.items.iter_mut() {
                 proj.restore_enable(&set);
             }
+            // The original's DTO bindings recompute a container checkbox from
+            // its leaves; without this the group keeps the flag derived from
+            // the manifest's `Checked` defaults and every consumer of this
+            // snapshot (`App.groups` at startup) sees a stale group state.
+            grp.recompute_enable();
         }
         *self.enabled_ids.lock().unwrap() = ids.to_vec();
     }
@@ -312,5 +317,36 @@ mod tests {
         assert_eq!(saved.len(), groups.len());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Restoring saved IDs must also refresh the derived group flag: the
+    /// startup snapshot (`App.groups`) is taken right after this call, and a
+    /// stale `Some(false)` would make the tree builder skip the whole group.
+    #[test]
+    fn restoring_enabled_ids_recomputes_the_group_flag() {
+        fn leaf(id: &str) -> crate::model::AccelerateProject {
+            crate::model::AccelerateProject {
+                id: id.to_string(),
+                name: id.to_string(),
+                match_domain_names: format!("{id}.example.com"),
+                three_state_enable: Some(false),
+                ..Default::default()
+            }
+        }
+        let service = AccelerateService::new();
+        service.store(
+            vec![crate::model::AccelerateProjectGroup {
+                name: "Github".to_string(),
+                three_state_enable: Some(false),
+                items: vec![leaf("a"), leaf("b")],
+                ..Default::default()
+            }],
+            "test",
+        );
+        service.apply_enabled(&["a".to_string()]);
+        let saved = service.groups();
+        assert_eq!(saved[0].three_state_enable, None);
+        assert_eq!(saved[0].items[0].three_state_enable, Some(true));
+        assert_eq!(saved[0].items[1].three_state_enable, Some(false));
     }
 }
