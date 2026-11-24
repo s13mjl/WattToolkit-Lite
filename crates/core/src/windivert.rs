@@ -6,7 +6,7 @@
 use libloading::{Library, Symbol};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 type WinDivertOpenFn = unsafe extern "system" fn(*const i8, u32, i32, u64) -> *mut c_void;
 // WinDivert 1.4 ABI (proved by probe): (handle, pPacket, packetLen, pAddr, pLen).
@@ -56,6 +56,31 @@ pub struct DnsInterceptRuntime {
     pub domains: Arc<RwLock<Vec<String>>>,
     pub log_tx: tokio::sync::mpsc::UnboundedSender<String>,
     stop: Arc<AtomicBool>,
+    /// The open handle and its close function, shared with [`DnsStopHandle`] so
+    /// a stop from another thread can unblock a waiting `WinDivertRecv`.
+    handle: Arc<Mutex<Option<(isize, WinDivertCloseFn)>>>,
+}
+
+/// Cross-thread stop control for the DNS hook.
+///
+/// The flag alone only stops the loop at its next iteration; the original's
+/// cancellation callback also closes the handle, which is what wakes a
+/// `WinDivertRecv` that is already blocked. Closing happens at most once: the
+/// stop path and the loop's own cleanup both `take()` the cell.
+#[derive(Clone)]
+pub struct DnsStopHandle {
+    stop: Arc<AtomicBool>,
+    handle: Arc<Mutex<Option<(isize, WinDivertCloseFn)>>>,
+}
+
+impl DnsStopHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut handle = self.handle.lock().unwrap();
+        if let Some((raw, close)) = handle.take() {
+            unsafe { close(raw as *mut c_void) };
+        }
+    }
 }
 
 impl DnsInterceptRuntime {
@@ -67,11 +92,15 @@ impl DnsInterceptRuntime {
             domains,
             log_tx,
             stop: Arc::new(AtomicBool::new(false)),
+            handle: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
+    pub fn stop_handle(&self) -> DnsStopHandle {
+        DnsStopHandle {
+            stop: self.stop.clone(),
+            handle: self.handle.clone(),
+        }
     }
 
     fn send_log(&self, msg: String) {
@@ -150,6 +179,11 @@ impl DnsInterceptRuntime {
             ));
             return;
         }
+        {
+            let mut cell = self.handle.lock().unwrap();
+            let close_fn: WinDivertCloseFn = *close;
+            *cell = Some((handle as isize, close_fn));
+        }
         self.send_log("[WinDivert] DNS 拦截已启动".to_string());
         unsafe { DnsFlushResolverCache() };
 
@@ -168,6 +202,11 @@ impl DnsInterceptRuntime {
                 )
             };
             if ok == 0 {
+                // A stop closes the handle from another thread; the aborted
+                // receive is the normal way out, not an error.
+                if self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let err = unsafe { GetLastError() };
                 self.send_log(format!(
                     "[WinDivert] WinDivertRecv 失败 GetLastError={err:#x}"
@@ -222,10 +261,11 @@ impl DnsInterceptRuntime {
                 }
             }
         }
-        unsafe {
-            close(handle);
-            DnsFlushResolverCache()
-        };
+        let pending = self.handle.lock().unwrap().take();
+        if let Some((raw, close_fn)) = pending {
+            unsafe { close_fn(raw as *mut c_void) };
+        }
+        unsafe { DnsFlushResolverCache() };
         self.send_log("[WinDivert] DNS 拦截已停止".to_string());
     }
 }
@@ -1019,5 +1059,27 @@ mod tests {
             &mut short, 30, &mut addr, 443, 444
         ));
         assert_eq!(&short[22..24], &444u16.to_be_bytes());
+    }
+
+    /// The cross-thread stop sets the loop's flag and closes the handle at most
+    /// once - closing is what unblocks a `WinDivertRecv` already waiting, and a
+    /// second stop must not call into a freed handle.
+    #[test]
+    fn the_dns_stop_handle_closes_the_handle_once() {
+        static CLOSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "system" fn fake_close(_: *mut c_void) {
+            CLOSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = Arc::new(Mutex::new(Some((1isize, fake_close as WinDivertCloseFn))));
+        let control = DnsStopHandle {
+            stop: stop.clone(),
+            handle: handle.clone(),
+        };
+        control.stop();
+        control.stop();
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(handle.lock().unwrap().is_none());
+        assert_eq!(CLOSED.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

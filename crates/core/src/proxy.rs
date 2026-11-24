@@ -8,7 +8,7 @@ use crate::mitm::{run_mitm_on, MitmRuntime};
 use crate::model::{AccelerateProjectGroup, ProxyMode};
 use crate::settings::ProxySettings;
 use crate::sysproxy;
-use crate::windivert::DnsInterceptRuntime;
+use crate::windivert::{DnsInterceptRuntime, DnsStopHandle};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -378,7 +378,7 @@ struct Inner {
     /// is actually bound).
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     tasks: Vec<JoinHandle<()>>,
-    windivert_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    windivert_stop: Option<DnsStopHandle>,
     /// Stop flag of the Hosts-mode re-apply poller (`HostsFileServiceImpl`'s
     /// `FileSystemWatcher` equivalent).
     hosts_watch_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1113,7 +1113,7 @@ impl ProxyManager {
                     domains_arc.clone(),
                     log_tx.clone(),
                 ));
-                let stop_flag = wd.stop_flag();
+                let stop_handle = wd.stop_handle();
                 tokio::task::spawn_blocking({
                     let wd = wd.clone();
                     move || wd.run()
@@ -1161,7 +1161,7 @@ impl ProxyManager {
                 let mut g = self.inner.lock().unwrap();
                 g.tasks.extend(tasks_443);
                 g.tasks.extend(redirect_tasks);
-                g.windivert_stop = Some(stop_flag);
+                g.windivert_stop = Some(stop_handle);
             }
         }
         // `AddFlowAnalyze` registers a fresh `IFlowAnalyzer` on every start's
@@ -1303,8 +1303,8 @@ impl ProxyManager {
     fn stop_inner(&self) {
         let mut g = self.inner.lock().unwrap();
         g.cert_timer_stop.take();
-        if let Some(f) = g.windivert_stop.take() {
-            f.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = g.windivert_stop.take() {
+            handle.stop();
         }
         if let Some(f) = g.hosts_watch_stop.take() {
             f.store(true, std::sync::atomic::Ordering::Relaxed);
