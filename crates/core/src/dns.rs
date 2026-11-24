@@ -16,7 +16,34 @@ use std::time::{Duration, Instant};
 /// view of operational, non-loopback adapters first (falling back to the
 /// registry scan when the call fails), then the NRPT policy servers, then the
 /// site-local/ANY filters `ResolveNameServers` applies.
+///
+/// `LookupClient` resolves its name servers once and re-checks them at most
+/// every 60 seconds (`SkipWorker(60_000)` on each query); the cache below has
+/// the same window and is cleared at every proxy start, when a fresh host (and
+/// `LookupClient`) would be built.
 pub fn system_dns_servers() -> Vec<IpAddr> {
+    const SYSTEM_DNS_TTL: Duration = Duration::from_secs(60);
+    let mut cache = system_dns_cache().lock().unwrap();
+    if let Some((at, servers)) = cache.as_ref() {
+        if at.elapsed() < SYSTEM_DNS_TTL {
+            return servers.clone();
+        }
+    }
+    let servers = discover_system_dns_servers();
+    *cache = Some((Instant::now(), servers.clone()));
+    servers
+}
+
+fn system_dns_cache() -> &'static Mutex<Option<(Instant, Vec<IpAddr>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<IpAddr>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn clear_system_dns_cache() {
+    *system_dns_cache().lock().unwrap() = None;
+}
+
+fn discover_system_dns_servers() -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
     // `DnsClient.NameServer.QueryNetworkInterfaces` reads the DNS addresses of
     // operational, non-loopback adapters; when the .NET NetworkInformation

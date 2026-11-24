@@ -565,10 +565,11 @@ impl ProxyManager {
         // caches, DoH clients and connection pools - for every start, so a
         // stop/start must not carry answers, DoH agents or connections across
         // runs. (The plain leg's pool already lives in this run's `FwdRuntime`;
-        // the DoH/plain DNS cache, DoH agents and the decrypting pool are
-        // process-wide.)
+        // the DoH/plain DNS cache, the system-DNS cache, DoH agents and the
+        // decrypting pool are process-wide.)
         crate::dns::clear_cache();
         crate::dns::clear_doh_agents();
+        crate::dns::clear_system_dns_cache();
         crate::mitm::clear_upstream_pool();
 
         // `DomainResolver.CheckIpv6SupportAsync` is called from the HTTPS
