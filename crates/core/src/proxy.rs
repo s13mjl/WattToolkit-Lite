@@ -8,7 +8,7 @@ use crate::mitm::{run_mitm_on, MitmRuntime};
 use crate::model::{AccelerateProjectGroup, ProxyMode};
 use crate::settings::ProxySettings;
 use crate::sysproxy;
-use crate::windivert::{DnsInterceptRuntime, DnsStopHandle};
+use crate::windivert::{DnsInterceptRuntime, DnsStopHandle, TcpStopHandle};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -387,7 +387,7 @@ struct Inner {
     hosts_watch_lock: Arc<Mutex<()>>,
     /// One stop flag per running loopback port rewrite (`TcpInterceptHostedService`
     /// runs one interceptor per port pair, and they stop with the proxy).
-    tcp_redirect_stop: Vec<Arc<std::sync::atomic::AtomicBool>>,
+    tcp_redirect_stop: Vec<TcpStopHandle>,
     log_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub stats: Arc<Mutex<FlowStats>>,
     pub config: Arc<RwLock<ProxySettings>>,
@@ -446,7 +446,7 @@ impl ProxyManager {
                 bound_port,
                 log_tx,
             ));
-            g.tcp_redirect_stop.push(rt.stop_flag());
+            g.tcp_redirect_stop.push(rt.stop_handle());
             rt
         };
         tokio::task::spawn_blocking(move || redirect.run());
@@ -1309,8 +1309,8 @@ impl ProxyManager {
         if let Some(f) = g.hosts_watch_stop.take() {
             f.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        for f in g.tcp_redirect_stop.drain(..) {
-            f.store(true, std::sync::atomic::Ordering::Relaxed);
+        for handle in g.tcp_redirect_stop.drain(..) {
+            handle.stop();
         }
         for t in g.tasks.drain(..) {
             t.abort();

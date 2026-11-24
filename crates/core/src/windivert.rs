@@ -83,6 +83,10 @@ impl DnsStopHandle {
     }
 }
 
+/// The TCP port rewrite uses the same cross-thread stop control: the original
+/// `TcpInterceptor` also closes its handle from the cancellation callback.
+pub type TcpStopHandle = DnsStopHandle;
+
 impl DnsInterceptRuntime {
     pub fn new(
         domains: Arc<RwLock<Vec<String>>>,
@@ -291,6 +295,9 @@ pub struct TcpRedirectRuntime {
     pub bound_port: u16,
     pub log_tx: tokio::sync::mpsc::UnboundedSender<String>,
     stop: Arc<AtomicBool>,
+    /// Same purpose as the DNS hook's cell: a stop from another thread closes
+    /// the handle and thereby wakes a blocked `WinDivertRecv`.
+    handle: Arc<Mutex<Option<(isize, WinDivertCloseFn)>>>,
 }
 
 impl TcpRedirectRuntime {
@@ -304,11 +311,15 @@ impl TcpRedirectRuntime {
             bound_port,
             log_tx,
             stop: Arc::new(AtomicBool::new(false)),
+            handle: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
+    pub fn stop_handle(&self) -> TcpStopHandle {
+        TcpStopHandle {
+            stop: self.stop.clone(),
+            handle: self.handle.clone(),
+        }
     }
 
     fn send_log(&self, msg: String) {
@@ -393,6 +404,11 @@ impl TcpRedirectRuntime {
             ));
             return;
         }
+        {
+            let mut cell = self.handle.lock().unwrap();
+            let close_fn: WinDivertCloseFn = *close;
+            *cell = Some((handle as isize, close_fn));
+        }
         // The original logs one line per address family at start-up and nothing per
         // packet - a per-packet log would drown the panel.
         self.send_log(format!(
@@ -418,6 +434,9 @@ impl TcpRedirectRuntime {
                 )
             };
             if ok == 0 {
+                if self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let err = unsafe { GetLastError() };
                 self.send_log(format!(
                     "[WinDivert] WinDivertRecv 失败 GetLastError={err:#x}"
@@ -448,7 +467,10 @@ impl TcpRedirectRuntime {
                 }
             }
         }
-        unsafe { close(handle) };
+        let pending = self.handle.lock().unwrap().take();
+        if let Some((raw, close_fn)) = pending {
+            unsafe { close_fn(raw as *mut c_void) };
+        }
         self.send_log(format!(
             "[WinDivert] 回环端口改写已停止（{} => {}）",
             self.standard_port, self.bound_port
