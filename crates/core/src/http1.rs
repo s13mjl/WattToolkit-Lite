@@ -817,14 +817,12 @@ pub fn write_request_head_version(
             }
             continue;
         }
-        // YARP's excluded set, plus the two this program handles itself: the
-        // client's `Expect` is answered locally and `Trailer` was already
-        // consumed by the chunked reader. `Transfer-Encoding` falls through to
-        // the framing branch below (it decides `body_was_framed`).
-        if (is_excluded_header(&kl) && kl != "transfer-encoding")
-            || kl == "expect"
-            || kl == "trailer"
-        {
+        // YARP's excluded set, plus `Trailer`, which was already consumed by
+        // the chunked reader. `Transfer-Encoding` falls through to the framing
+        // branch below (it decides `body_was_framed`). `Expect` is not
+        // excluded: YARP copies it, and the origin may answer a
+        // `100-continue` request before reading the body (`EXPECT_100_TIMEOUT`).
+        if (is_excluded_header(&kl) && kl != "transfer-encoding") || kl == "trailer" {
             continue;
         }
         if kl == "transfer-encoding" || kl == "content-length" {
@@ -940,6 +938,55 @@ pub async fn read_response_head_checked<R: AsyncReadExt + Unpin>(
         }
         return Ok(head);
     }
+}
+
+/// `SocketsHttpHandler.Expect100ContinueTimeout` (1 s): a request that carries
+/// `Expect: 100-continue` waits this long for the origin's interim reply before
+/// it starts sending the content.
+pub(crate) const EXPECT_100_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the request declares `Expect: 100-continue`. The header is forwarded
+/// to the origin, whose reply decides whether the body is sent at all.
+pub(crate) fn expects_continue(req: &HttpRequest) -> bool {
+    req.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("Expect")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("100-continue"))
+    })
+}
+
+/// Whether a request body still has bytes to send. A declared zero length and
+/// a missing framing carry none, so there is nothing to gate on the origin's
+/// interim reply.
+pub(crate) fn framing_has_body(framing: Option<BodyFraming>) -> bool {
+    match framing {
+        Some(BodyFraming::Chunked) => true,
+        Some(BodyFraming::Length(n)) => n > 0,
+        Some(BodyFraming::None) | None => false,
+    }
+}
+
+/// Read exactly one response head, informational ones included. The expect
+/// gate needs the origin's `100 Continue` when it arrives; the skipping reader
+/// would wait for a final response that cannot come before the body.
+pub async fn read_single_response_head<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    timeout: std::time::Duration,
+) -> Result<ResponseHead, HeadError> {
+    let mut too_large = false;
+    let head = tokio::time::timeout(timeout, read_one_response_head(reader, &mut too_large))
+        .await
+        .ok()
+        .flatten();
+    let Some(head) = head else {
+        return Err(if too_large {
+            HeadError::TooLarge
+        } else {
+            HeadError::Malformed
+        });
+    };
+    Ok(head)
 }
 
 /// `SocketsHttpHandler.MaxResponseHeadersLength` (64 KiB). Exceeding it is a
@@ -3117,6 +3164,68 @@ mod tests {
         assert!(wire.starts_with("GET /x HTTP/1.0\r\n"), "{wire}");
         let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
+    }
+
+    /// YARP copies `Expect` to the origin (it is not in its excluded set): the
+    /// origin decides whether it wants the body, and the upstream leg waits up
+    /// to `EXPECT_100_TIMEOUT` for its interim reply before sending it.
+    #[test]
+    fn the_expect_header_is_forwarded_to_the_origin() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/upload".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Expect".to_string(), "100-continue".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            Some(BodyFraming::Length(5)),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(wire.contains("\r\nExpect: 100-continue\r\n"), "{wire}");
+        assert!(expects_continue(&req));
+        let bare = HttpRequest {
+            method: "POST".to_string(),
+            path: "/upload".to_string(),
+            headers: vec![("Host".to_string(), "example.com".to_string())],
+            body: Vec::new(),
+        };
+        assert!(!expects_continue(&bare));
+    }
+
+    /// A declared zero length carries no body to wait for; chunked and a
+    /// positive length do.
+    #[test]
+    fn only_a_real_body_waits_for_the_interim_reply() {
+        assert!(framing_has_body(Some(BodyFraming::Chunked)));
+        assert!(framing_has_body(Some(BodyFraming::Length(5))));
+        assert!(!framing_has_body(Some(BodyFraming::Length(0))));
+        assert!(!framing_has_body(Some(BodyFraming::None)));
+        assert!(!framing_has_body(None));
+    }
+
+    /// The expect gate needs the origin's `100 Continue` as a head of its own;
+    /// the regular reader would skip it and wait for the final response.
+    #[tokio::test]
+    async fn the_single_head_reader_returns_an_interim_response() {
+        let mut reader: &[u8] =
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let head = read_single_response_head(&mut reader, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(head.status, 100);
+        let next = read_single_response_head(&mut reader, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(next.status, 200);
     }
 
     /// A 304 keeps the resource length the origin advertised (Kestrel probe:

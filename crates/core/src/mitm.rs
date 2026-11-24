@@ -974,8 +974,10 @@ fn upstream_pool() -> UpstreamPool {
 }
 
 /// A completed upstream leg: the stream, its response head, the endpoint
-/// that answered, the SNI the handshake used, whether SNI was omitted, and when
-/// the connection was established (the pool's max-age is measured from here).
+/// that answered, the SNI the handshake used, whether SNI was omitted, when
+/// the connection was established (the pool's max-age is measured from here),
+/// and whether the request body was actually sent (an early final response to
+/// `Expect: 100-continue` leaves it unsent and both connections are closed).
 type UpstreamAnswer = (
     tokio_rustls::client::TlsStream<TcpStream>,
     http1::ResponseHead,
@@ -983,6 +985,7 @@ type UpstreamAnswer = (
     String,
     bool,
     std::time::Instant,
+    bool,
 );
 
 /// An `AsyncRead` over an HTTP/2 request body: each DATA frame's flow-control
@@ -1095,7 +1098,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     body: BodySource<'_>,
     http10: bool,
     te_trailers: bool,
-) -> Result<http1::ResponseHead, AttemptFailure> {
+) -> Result<(http1::ResponseHead, bool), AttemptFailure> {
     // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
     // target the client sent.
     let outbound = {
@@ -1139,6 +1142,43 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     {
         return Err(AttemptFailure::Write);
     }
+    // `Expect: 100-continue` is forwarded like YARP does, and the upstream leg
+    // waits as long as `SocketsHttpHandler.Expect100ContinueTimeout` (1 s) for
+    // the origin's interim reply before it starts the body. A final response
+    // that arrives first means the origin rejected the request without reading
+    // it: the body stays unsent and the caller closes both connections.
+    if http1::expects_continue(req) && http1::framing_has_body(framing) {
+        let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(
+                left,
+                http1::read_single_response_head(stream, http1::RESPONSE_HEAD_TIMEOUT),
+            )
+            .await
+            {
+                // The wait elapsed: send the body like SocketsHttpHandler does.
+                Err(_) => break,
+                Ok(Err(http1::HeadError::TooLarge)) => return Err(AttemptFailure::TooLarge),
+                Ok(Err(http1::HeadError::Malformed)) => return Err(AttemptFailure::NoResponse),
+                Ok(Ok(head)) => {
+                    // The origin is ready for the content.
+                    if head.status == 100 {
+                        break;
+                    }
+                    // Other informational responses are skipped, like the
+                    // response reader does.
+                    if (100..200).contains(&head.status) && head.status != 101 {
+                        continue;
+                    }
+                    return Ok((head, false));
+                }
+            }
+        }
+    }
     // No deadline on the body itself: an upload may legitimately take minutes,
     // and the original sets no per-request body timeout either.
     let pumped = match prebuffered {
@@ -1160,7 +1200,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         return Err(AttemptFailure::Write);
     }
     match http1::read_response_head_checked(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
-        Ok(head) => Ok(head),
+        Ok(head) => Ok((head, true)),
         Err(http1::HeadError::TooLarge) => Err(AttemptFailure::TooLarge),
         Err(http1::HeadError::Malformed) => Err(AttemptFailure::NoResponse),
     }
@@ -1317,7 +1357,17 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
         )
         .await
         {
-            Ok(head) => return Ok((stream, head, target.addr, sni, no_sni, established_at)),
+            Ok((head, body_sent)) => {
+                return Ok((
+                    stream,
+                    head,
+                    target.addr,
+                    sni,
+                    no_sni,
+                    established_at,
+                    body_sent,
+                ))
+            }
             Err(failure) => {
                 rt.send_log(format!(
                     "[MITM] {host} via {via} {} failed after the handshake: {failure:?}",
@@ -1635,7 +1685,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         )
         .await
         {
-            Ok(head) => {
+            Ok((head, body_sent)) => {
                 return finish_response(
                     write_half,
                     req,
@@ -1652,6 +1702,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         previous.sni.clone(),
                         previous.no_sni,
                         previous.created_at,
+                        body_sent,
                     )),
                     http10,
                     client_close,
@@ -1943,7 +1994,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     client_close: bool,
     bodyless: bool,
 ) -> bool {
-    let (mut stream, mut head, _, sni, no_sni, created_at) = match outcome {
+    let (mut stream, mut head, _, sni, no_sni, created_at, body_sent) = match outcome {
         Ok(answer) => answer,
         Err(failure) => {
             // The specific cause was logged where it was detected; what matters
@@ -1990,13 +2041,15 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     if let Some(message) = http1::invalid_content_length(&head) {
         // Kestrel's Content-Length setter rejects duplicate or non-numeric
         // values while YARP copies the headers: a 502 before anything starts.
+        // An unsent request body also costs the connection: Kestrel closes a
+        // client connection whose body was never read.
         let keep = write_forwarder_error(
             write_half,
             http1::ForwarderError::ResponseHeaders,
             &message,
             crate::fwd::allow_private_network(req),
             http10,
-            client_close,
+            client_close || !body_sent,
             bodyless,
             req.method.eq_ignore_ascii_case("HEAD"),
         )
@@ -2063,11 +2116,15 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         &head,
         &req.method,
         http10,
-        client_close,
+        client_close || !body_sent,
     )
     .await
     {
         Ok((keep, moved)) => {
+            // An unsent request body also retires the upstream connection:
+            // SocketsHttpHandler never reuses a connection whose request
+            // content was not written.
+            let keep = keep && body_sent;
             let now = std::time::Instant::now();
             let mut s = rt.stats.lock().unwrap();
             s.on_flow(crate::proxy::FlowType::Write, moved, now);
@@ -3840,9 +3897,9 @@ mod tests {
         );
     }
 
-    /// `Expect: 100-continue` is answered before the body is waited for, and the
-    /// body that follows still reaches the upstream - the interim reply belongs to
-    /// the head reader, the body to the pump.
+    /// `Expect: 100-continue` is answered before the body is waited for, the
+    /// expectation is forwarded (YARP copies it), and the body that follows
+    /// still reaches the upstream after the origin's 1 s interim window.
     #[tokio::test]
     async fn expect_continue_is_answered_before_the_decrypted_body() {
         let root = crate::cert::test_root();
@@ -3873,10 +3930,74 @@ mod tests {
             String::from_utf8_lossy(&answer)
         );
         let (head, body) = seen.await.unwrap();
-        // The interim was answered here, so the expectation itself is not
-        // forwarded - the request body is pumped by this program either way.
-        assert!(!head.to_lowercase().contains("expect"), "{head}");
+        // The expectation is forwarded - the origin decides whether the body
+        // is wanted - while the interim answer to the client comes from the
+        // local head reader.
+        assert!(
+            head.to_lowercase().contains("expect: 100-continue"),
+            "{head}"
+        );
         assert_eq!(&body, b"hello");
+    }
+    /// A final response inside the expect window is relayed with the body left
+    /// unsent: `SocketsHttpHandler` starts the content only after the origin's
+    /// interim reply or its 1 s wait, and both connections close because the
+    /// client body was never consumed.
+    #[tokio::test]
+    async fn an_early_final_response_skips_the_expect_body() {
+        let root = crate::cert::test_root();
+        let cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // Reject without reading the content, like an origin that checks
+            // the request line and headers first.
+            tls.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut body = [0u8; 5];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_millis(500), tls.read(&mut body))
+                    .await;
+            (String::from_utf8_lossy(&head).to_string(), read)
+        });
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("HTTP/1.1 401 Unauthorized\r\n"), "{text}");
+        assert!(text.contains("Connection: close"), "{text}");
+        let (head, body_read) = seen.await.unwrap();
+        assert!(
+            head.to_lowercase().contains("expect: 100-continue"),
+            "{head}"
+        );
+        let got_body = matches!(body_read, Ok(Ok(n)) if n > 0);
+        assert!(!got_body, "the body must stay unsent");
     }
     /// A `101 Switching Protocols` is relayed with `Connection: Upgrade` (the
     /// handshake the original's YARP forwarder preserves), and from then on the two

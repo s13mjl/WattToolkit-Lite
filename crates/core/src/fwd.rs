@@ -5578,72 +5578,123 @@ where
     if upstream.write_all(&wire).await.is_err() || upstream.flush().await.is_err() {
         return Ok(TransmitOutcome::NoResponse);
     }
-    if let Some(bytes) = prebuffered {
-        // The request body was read from the client before the head; it goes
-        // out as one length-delimited write.
-        if upstream.write_all(&bytes).await.is_err() || upstream.flush().await.is_err() {
-            return Ok(TransmitOutcome::NoResponse);
-        }
-    } else if let Some(framing) = streamed {
-        // The body may take minutes; the original sets no per-request body
-        // timeout, so only the head above is bounded.
-        if http1::pump_request_body(tcp, upstream, framing)
+    // `Expect: 100-continue` is forwarded like YARP does, and the upstream leg
+    // waits as long as `SocketsHttpHandler.Expect100ContinueTimeout` (1 s) for
+    // the origin's interim reply before it starts the body. A final response
+    // that arrives first means the origin rejected the request without reading
+    // it: the body stays unsent and both connections are closed.
+    let mut early_head: Option<http1::ResponseHead> = None;
+    let mut early_error: Option<http1::HeadError> = None;
+    if http1::expects_continue(&outbound) && http1::framing_has_body(framing) {
+        let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(
+                left,
+                http1::read_single_response_head(upstream, http1::RESPONSE_HEAD_TIMEOUT),
+            )
             .await
-            .is_err()
-            || upstream.flush().await.is_err()
-        {
-            return Ok(TransmitOutcome::ClientBroken);
+            {
+                // The wait elapsed: send the body like SocketsHttpHandler does.
+                Err(_) => break,
+                Ok(Err(error)) => {
+                    early_error = Some(error);
+                    break;
+                }
+                Ok(Ok(head)) => {
+                    // The origin is ready for the content.
+                    if head.status == 100 {
+                        break;
+                    }
+                    // Other informational responses are skipped, like the
+                    // response reader does.
+                    if (100..200).contains(&head.status) && head.status != 101 {
+                        continue;
+                    }
+                    early_head = Some(head);
+                    break;
+                }
+            }
         }
     }
-    let mut head =
-        match http1::read_response_head_checked(upstream, http1::RESPONSE_HEAD_TIMEOUT).await {
-            Ok(head) => head,
-            Err(http1::HeadError::TooLarge) => {
-                // HttpClient's own limit, reported as a Request failure. The request
-                // body was written before the response head was read.
-                let message = format!(
-                    "The HTTP response headers length exceeded the set limit of {} bytes.",
-                    http1::MAX_RESPONSE_HEADERS_LENGTH
-                );
-                let keep = !http10 && !client_close;
-                let _ = tcp
-                    .write_all(&http1::forwarder_error(
-                        http1::ForwarderError::Request,
-                        &message,
-                        allow_private_network(req2),
-                        http10,
-                        client_close,
-                        method.eq_ignore_ascii_case("HEAD"),
-                    ))
-                    .await;
-                let _ = tcp.flush().await;
-                rt.send_log(request_log_line(
-                    method,
-                    scheme,
-                    req2.header("Host").unwrap_or(host),
-                    &req2.path,
-                    502,
-                    started.elapsed(),
-                ));
-                return Ok(TransmitOutcome::Done {
-                    keep,
-                    reusable: false,
-                });
+    let body_sent = early_head.is_none() && early_error.is_none();
+    if body_sent {
+        if let Some(bytes) = prebuffered {
+            // The request body was read from the client before the head; it goes
+            // out as one length-delimited write.
+            if upstream.write_all(&bytes).await.is_err() || upstream.flush().await.is_err() {
+                return Ok(TransmitOutcome::NoResponse);
             }
-            Err(http1::HeadError::Malformed) => return Ok(TransmitOutcome::NoResponse),
-        };
+        } else if let Some(framing) = streamed {
+            // The body may take minutes; the original sets no per-request body
+            // timeout, so only the head above is bounded.
+            if http1::pump_request_body(tcp, upstream, framing)
+                .await
+                .is_err()
+                || upstream.flush().await.is_err()
+            {
+                return Ok(TransmitOutcome::ClientBroken);
+            }
+        }
+    }
+    let head_result = match early_head {
+        Some(head) => Ok(head),
+        None => match early_error {
+            Some(error) => Err(error),
+            None => http1::read_response_head_checked(upstream, http1::RESPONSE_HEAD_TIMEOUT).await,
+        },
+    };
+    let mut head = match head_result {
+        Ok(head) => head,
+        Err(http1::HeadError::TooLarge) => {
+            // HttpClient's own limit, reported as a Request failure. The request
+            // body was written before the response head was read.
+            let message = format!(
+                "The HTTP response headers length exceeded the set limit of {} bytes.",
+                http1::MAX_RESPONSE_HEADERS_LENGTH
+            );
+            let keep = body_sent && !http10 && !client_close;
+            let _ = tcp
+                .write_all(&http1::forwarder_error(
+                    http1::ForwarderError::Request,
+                    &message,
+                    allow_private_network(req2),
+                    http10,
+                    client_close || !body_sent,
+                    method.eq_ignore_ascii_case("HEAD"),
+                ))
+                .await;
+            let _ = tcp.flush().await;
+            rt.send_log(request_log_line(
+                method,
+                scheme,
+                req2.header("Host").unwrap_or(host),
+                &req2.path,
+                502,
+                started.elapsed(),
+            ));
+            return Ok(TransmitOutcome::Done {
+                keep,
+                reusable: false,
+            });
+        }
+        Err(http1::HeadError::Malformed) => return Ok(TransmitOutcome::NoResponse),
+    };
     if let Some(message) = http1::invalid_content_length(&head) {
         // YARP copies the headers into Kestrel, whose Content-Length setter
         // rejects duplicate or non-numeric values with a 502 before the
         // response starts.
-        let keep = !http10 && !client_close;
+        let keep = body_sent && !http10 && !client_close;
         let _ = tcp
             .write_all(&http1::forwarder_error(
                 http1::ForwarderError::ResponseHeaders,
                 &message,
                 allow_private_network(req2),
                 http10,
-                client_close,
+                client_close || !body_sent,
                 method.eq_ignore_ascii_case("HEAD"),
             ))
             .await;
@@ -5670,7 +5721,7 @@ where
             && v.split(',')
                 .any(|token| token.trim().eq_ignore_ascii_case("close"))
     });
-    let reusable = http1::response_is_framed(&head, method) && !upstream_close;
+    let reusable = body_sent && http1::response_is_framed(&head, method) && !upstream_close;
     if head.status == 101 {
         // WebSocket (or another Upgrade protocol) over the plain proxy: relay
         // the switching headers and then copy both directions. YARP does the
@@ -5709,7 +5760,7 @@ where
         &head,
         method,
         http10,
-        client_close,
+        client_close || !body_sent,
     )
     .await
     {
