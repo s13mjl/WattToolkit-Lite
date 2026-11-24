@@ -1189,6 +1189,14 @@ impl ProxyManager {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         {
             let mut g = self.inner.lock().unwrap();
+            // A stop may land between `start` returning and this call. The
+            // original arms its timer while starting and `StopCertificateTimer`
+            // disposes it on stop, so never arm one for a run that has already
+            // ended (or been superseded) - the waiter would otherwise hold the
+            // manager until the certificate's expiry.
+            if !g.running || g.start_generation != generation {
+                return;
+            }
             g.cert_timer_stop = Some(stop_tx);
         }
         let this = self.clone();
