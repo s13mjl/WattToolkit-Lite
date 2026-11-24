@@ -1390,6 +1390,21 @@ mod tests {
         IpAddr::from([127, 0, 0, 1])
     }
 
+    /// A timer must not be armed for a run that is not running (or whose
+    /// generation was superseded): the stop-side cleanup has already run and
+    /// would never collect a later sender.
+    #[test]
+    fn the_renewal_timer_is_not_armed_for_an_ended_run() {
+        let manager = super::ProxyManager::new();
+        manager.schedule_certificate_renewal(
+            0,
+            ProxyMode::System,
+            &crate::settings::ProxySettings::default(),
+            &[],
+        );
+        assert!(manager.inner.lock().unwrap().cert_timer_stop.is_none());
+    }
+
     /// `CheckRootCertificate` arms the renewal timer only while the remaining
     /// lifetime fits `int.MaxValue` milliseconds; an expired root never does.
     #[test]
