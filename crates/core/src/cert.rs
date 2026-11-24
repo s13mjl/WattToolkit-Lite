@@ -753,4 +753,19 @@ mod tests {
         assert!(names.contains("127, 0, 0, 1"), "{names}");
         assert!(names.contains("0, 0, 0, 0, 0, 0, 0, 1"), "{names}");
     }
+
+    /// The Windows `ROOT` walk must yield anchors on a normal machine; running
+    /// the enumeration at test time catches a wrong context walk or an empty
+    /// store, which would otherwise silently fall back to webpki.
+    #[test]
+    fn the_windows_root_store_yields_anchors() {
+        assert!(
+            !system_root_certs().is_empty(),
+            "the Windows ROOT stores yielded no certificates"
+        );
+        assert!(
+            !system_root_store().is_empty(),
+            "the Windows ROOT stores yielded no usable rustls anchors"
+        );
+    }
 }
