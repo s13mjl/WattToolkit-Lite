@@ -1225,7 +1225,7 @@ fn socks4_agent_target(cfg: &ProxySettings, addrs: &[SocketAddr]) -> Option<Stri
 /// `ConnectThroughProxyAsync`'s `context.DnsEndPoint.Host`; SOCKS4 receives the
 /// first resolved candidate address (`socks4_agent_target`).
 /// The certificate check is decided by the **connector the caller passes**:
-/// strict webpki verification by default; an accepting connector when the
+/// strict system-root verification by default; an accepting connector when the
 /// second-level agent is on, mirroring the original, which disables verification
 /// on exactly that path (`ReverseProxyHttpClientHandler.cs` L103-L114, `=> true`).
 pub(crate) async fn dial_upstream_tls(

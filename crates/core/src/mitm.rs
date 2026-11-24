@@ -2154,13 +2154,21 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
     writer.flush().await.map_err(|_| ())
 }
 
-fn webpki_roots() -> Arc<rustls::RootCertStore> {
+/// The upstream trust anchors: the Windows `ROOT` store (machine + current
+/// user), which is what .NET's `SslStream`/`X509Chain` consults. If the store
+/// yields no usable anchor the webpki bundle keeps TLS working instead of
+/// failing every handshake.
+fn trust_roots() -> Arc<rustls::RootCertStore> {
     static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
-            Arc::new(rustls::RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            ))
+            let mut store = crate::cert::system_root_store();
+            if store.is_empty() {
+                store = rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                );
+            }
+            Arc::new(store)
         })
         .clone()
 }
@@ -2183,18 +2191,19 @@ pub(crate) fn upstream_connector(agent_on: bool, cert_relaxed: bool) -> tokio_ru
 /// TLS client connector for upstream dialling, with standard certificate
 /// verification.
 ///
-/// Built once: `RootCertStore::from_iter` parses the whole webpki bundle, and
-/// doing that per request was pure CPU on the page's critical path. The
+/// Built once: parsing the Windows `ROOT` store is CPU on the critical path of
+/// the first handshake, and doing that per request was pure waste. The
 /// connector is cheap to clone (an `Arc` inside).
 ///
-/// "Standard" here means webpki's chain and name rules **plus** the original's
-/// second look at a name mismatch - see `SanFallbackVerifier`.
+/// "Standard" here means the Windows `ROOT` anchors checked by webpki's chain
+/// and name rules **plus** the original's second look at a name mismatch - see
+/// `SanFallbackVerifier`.
 pub(crate) fn tls_connector() -> tokio_rustls::TlsConnector {
     static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     CONNECTOR
         .get_or_init(|| {
             ensure_crypto_provider();
-            let inner = WebPkiServerVerifier::builder(webpki_roots())
+            let inner = WebPkiServerVerifier::builder(trust_roots())
                 .build()
                 .expect("webpki verifier");
             let verifier = Arc::new(SanFallbackVerifier {
@@ -2224,7 +2233,7 @@ pub(crate) fn tls_connector_for_host(host: &str) -> tokio_rustls::TlsConnector {
         .get_or_init(|| {
             ensure_crypto_provider();
             Arc::new(
-                WebPkiServerVerifier::builder(webpki_roots())
+                WebPkiServerVerifier::builder(trust_roots())
                     .build()
                     .expect("webpki verifier"),
             )
@@ -2431,7 +2440,7 @@ fn no_sni_connector(
     tolerate_name_mismatch: bool,
 ) -> Option<tokio_rustls::TlsConnector> {
     ensure_crypto_provider();
-    let inner = WebPkiServerVerifier::builder(webpki_roots()).build().ok()?;
+    let inner = WebPkiServerVerifier::builder(trust_roots()).build().ok()?;
     let verifier = Arc::new(NoSniVerifier {
         host: verify_host.to_string(),
         tolerate_name_mismatch,
@@ -2510,13 +2519,14 @@ impl ServerCertVerifier for NameMismatchTolerantVerifier {
 }
 
 /// SNI connector for manifest hosts that tolerate a name mismatch
-/// (`TlsIgnoreNameMismatch`); the chain is still validated against webpki roots.
+/// (`TlsIgnoreNameMismatch`); the chain is still validated against the Windows
+/// `ROOT` anchors.
 fn relaxed_tls_connector() -> tokio_rustls::TlsConnector {
     static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     CONNECTOR
         .get_or_init(|| {
             ensure_crypto_provider();
-            let inner = WebPkiServerVerifier::builder(webpki_roots())
+            let inner = WebPkiServerVerifier::builder(trust_roots())
                 .build()
                 .expect("webpki verifier");
             let verifier = Arc::new(NameMismatchTolerantVerifier { inner });

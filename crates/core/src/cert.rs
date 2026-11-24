@@ -501,6 +501,52 @@ impl Drop for StoreHandle {
     }
 }
 
+impl StoreHandle {
+    /// Add every certificate in this store to `roots`, skipping entries rustls
+    /// cannot use as an anchor (unparsable encodings, duplicate roots, ...).
+    fn add_roots(&self, roots: &mut rustls::RootCertStore) {
+        // `CertEnumCertificatesInStore` frees the context handed back as
+        // `pPrevCertContext` itself (like `CertFindCertificateInStore`), so the
+        // walk must not release it again; a null return ends it.
+        let mut prev: *mut crypt::CERT_CONTEXT = std::ptr::null_mut();
+        loop {
+            // SAFETY: `prev` is null or the context from the previous iteration,
+            // which the callee owns from here on; a null return is checked.
+            let ctx = unsafe { crypt::CertEnumCertificatesInStore(self.0, prev) };
+            if ctx.is_null() {
+                break;
+            }
+            prev = ctx;
+            // SAFETY: `ctx` is a live context; `pbCertEncoded` is checked and
+            // holds `cbCertEncoded` readable bytes.
+            let der = unsafe {
+                let c = &*ctx;
+                if c.pbCertEncoded.is_null() || c.cbCertEncoded == 0 {
+                    continue;
+                }
+                std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize).to_vec()
+            };
+            let _ = roots.add(CertificateDer::from(der));
+        }
+    }
+}
+
+/// The Windows `ROOT` trust anchors that .NET's `SslStream`/`X509Chain` sees:
+/// the machine and current-user stores merged. Roots rustls cannot use are
+/// skipped; an empty result means the caller should fall back to a bundled set.
+pub(crate) fn system_root_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    for location in [
+        crypt::CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        crypt::CERT_SYSTEM_STORE_CURRENT_USER,
+    ] {
+        if let Some(store) = StoreHandle::open(location) {
+            store.add_roots(&mut roots);
+        }
+    }
+    roots
+}
+
 impl Default for CertificateManager {
     fn default() -> Self {
         Self::new()
