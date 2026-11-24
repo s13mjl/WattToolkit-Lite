@@ -9,7 +9,7 @@ use std::net::IpAddr;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The system DNS servers, in DnsClient's order of discovery: the IP Helper
@@ -1281,6 +1281,27 @@ fn doh_agents() -> &'static Mutex<HashMap<String, ureq::Agent>> {
     AGENTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// ureq's TLS roots: the Windows `ROOT` anchors the proxy legs verify against
+/// (what .NET's `SslStream` uses), built once. An empty store leaves ureq's
+/// webpki default in place.
+fn doh_tls_config() -> ureq::tls::TlsConfig {
+    use ureq::tls::{Certificate, RootCerts, TlsConfig};
+    static CERTS: OnceLock<Option<Arc<Vec<Certificate<'static>>>>> = OnceLock::new();
+    let certs = CERTS.get_or_init(|| {
+        let certs: Vec<Certificate<'static>> = crate::cert::system_root_certs()
+            .iter()
+            .map(|der| Certificate::from_der(der.as_ref()).to_owned())
+            .collect();
+        (!certs.is_empty()).then(|| Arc::new(certs))
+    });
+    match certs {
+        Some(certs) => TlsConfig::builder()
+            .root_certs(RootCerts::Specific(certs.clone()))
+            .build(),
+        None => TlsConfig::builder().build(),
+    }
+}
+
 fn doh_agent(doh_address: &str) -> ureq::Agent {
     let mut agents = doh_agents().lock().unwrap();
     agents
@@ -1300,6 +1321,8 @@ fn doh_agent(doh_address: &str) -> ureq::Agent {
                 .accept("")
                 // `HttpClientHandler.MaxAutomaticRedirections` defaults to 50.
                 .max_redirects(50)
+                // `.NET SslStream` trusts the Windows ROOT store.
+                .tls_config(doh_tls_config())
                 .build()
                 .into()
         })
@@ -1407,6 +1430,9 @@ async fn doh_probe_text(host: &str, doh_address: &str) -> Result<String, String>
             .user_agent("")
             .accept("")
             .max_redirects(50)
+            // The probe's own HttpClient also validates against the Windows
+            // ROOT store.
+            .tls_config(doh_tls_config())
             .build();
         let agent: ureq::Agent = config.into();
         let mut resp = agent.get(&url).call().map_err(|e| e.to_string())?;

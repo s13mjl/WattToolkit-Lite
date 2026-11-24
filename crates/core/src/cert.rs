@@ -502,9 +502,9 @@ impl Drop for StoreHandle {
 }
 
 impl StoreHandle {
-    /// Add every certificate in this store to `roots`, skipping entries rustls
-    /// cannot use as an anchor (unparsable encodings, duplicate roots, ...).
-    fn add_roots(&self, roots: &mut rustls::RootCertStore) {
+    /// Append every certificate in this store as DER, skipping entries without
+    /// an encoded body. Consumers ignore certificates they cannot parse.
+    fn add_certificates(&self, out: &mut Vec<CertificateDer<'static>>) {
         // `CertEnumCertificatesInStore` frees the context handed back as
         // `pPrevCertContext` itself (like `CertFindCertificateInStore`), so the
         // walk must not release it again; a null return ends it.
@@ -526,9 +526,23 @@ impl StoreHandle {
                 }
                 std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize).to_vec()
             };
-            let _ = roots.add(CertificateDer::from(der));
+            out.push(CertificateDer::from(der));
         }
     }
+}
+
+/// Every certificate in the machine and current-user `ROOT` stores, as DER.
+pub(crate) fn system_root_certs() -> Vec<CertificateDer<'static>> {
+    let mut certs = Vec::new();
+    for location in [
+        crypt::CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        crypt::CERT_SYSTEM_STORE_CURRENT_USER,
+    ] {
+        if let Some(store) = StoreHandle::open(location) {
+            store.add_certificates(&mut certs);
+        }
+    }
+    certs
 }
 
 /// The Windows `ROOT` trust anchors that .NET's `SslStream`/`X509Chain` sees:
@@ -536,13 +550,8 @@ impl StoreHandle {
 /// skipped; an empty result means the caller should fall back to a bundled set.
 pub(crate) fn system_root_store() -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
-    for location in [
-        crypt::CERT_SYSTEM_STORE_LOCAL_MACHINE,
-        crypt::CERT_SYSTEM_STORE_CURRENT_USER,
-    ] {
-        if let Some(store) = StoreHandle::open(location) {
-            store.add_roots(&mut roots);
-        }
+    for der in system_root_certs() {
+        let _ = roots.add(der);
     }
     roots
 }
