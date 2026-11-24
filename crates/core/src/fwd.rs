@@ -41,7 +41,7 @@ pub struct FwdRuntime {
 /// are pooled, and only idempotent requests may pick a connection up, so a
 /// request whose bytes already left this process is never re-sent.
 pub struct PlainUpstreamPool {
-    idle: Mutex<PlainPoolState>,
+    idle: Arc<Mutex<PlainPoolState>>,
 }
 
 struct PlainPoolState {
@@ -101,12 +101,43 @@ const PLAIN_POOL_TOTAL: usize = 32;
 impl Default for PlainUpstreamPool {
     fn default() -> Self {
         Self {
-            idle: Mutex::new(PlainPoolState {
+            idle: Arc::new(Mutex::new(PlainPoolState {
                 entries: std::collections::HashMap::new(),
                 generation: std::collections::HashMap::new(),
-            }),
+            })),
         }
     }
+}
+
+/// `LifetimeHttpHandlerCleaner` disposes an expired handler at its deadline and
+/// closes its idle connections even when no request follows; schedule the same
+/// cleanup per generation. The entries are only touched while this is still the
+/// host's current generation - a request after the deadline rolls it over and
+/// retires the old connections in `take`.
+fn schedule_plain_generation_cleanup(
+    inner: &Arc<Mutex<PlainPoolState>>,
+    host: &str,
+    deadline: std::time::Instant,
+) {
+    if deadline <= std::time::Instant::now() {
+        return;
+    }
+    let weak = Arc::downgrade(inner);
+    let host = host.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let mut state = inner.lock().unwrap();
+        let still_current = state
+            .generation
+            .get(&host)
+            .is_some_and(|gen| gen.deadline == deadline);
+        if still_current && std::time::Instant::now() >= deadline {
+            state.entries.retain(|(h, _), _| h.as_str() != host);
+        }
+    });
 }
 
 impl PlainUpstreamPool {
@@ -122,23 +153,27 @@ impl PlainUpstreamPool {
         // connection to the pool; the 10 s first generation therefore starts
         // here, not on the first successful `put`.
         if !state.generation.contains_key(host) {
+            let deadline = now + PLAIN_POOL_FIRST_AGE;
             state.generation.insert(
                 host.to_string(),
                 PlainGeneration {
                     started: now,
-                    deadline: now + PLAIN_POOL_FIRST_AGE,
+                    deadline,
                 },
             );
+            schedule_plain_generation_cleanup(&self.idle, host, deadline);
         } else if let Some(gen) = state.generation.get_mut(host) {
             // Past the generation's deadline the next request creates a fresh
             // handler: the new generation starts now and every connection of
             // the host - any port - is unreachable.
             if now >= gen.deadline {
+                let deadline = now + PLAIN_POOL_NEXT_AGE;
                 *gen = PlainGeneration {
                     started: now,
-                    deadline: now + PLAIN_POOL_NEXT_AGE,
+                    deadline,
                 };
                 state.entries.retain(|(h, _), _| h.as_str() != host);
+                schedule_plain_generation_cleanup(&self.idle, host, deadline);
             }
         }
         let generation = state.generation.get(host).copied();
@@ -171,13 +206,15 @@ impl PlainUpstreamPool {
         let mut state = self.idle.lock().unwrap();
         let key = (host.to_string(), port);
         if !state.generation.contains_key(host) {
+            let deadline = first_use_at + PLAIN_POOL_FIRST_AGE;
             state.generation.insert(
                 host.to_string(),
                 PlainGeneration {
                     started: first_use_at,
-                    deadline: first_use_at + PLAIN_POOL_FIRST_AGE,
+                    deadline,
                 },
             );
+            schedule_plain_generation_cleanup(&self.idle, host, deadline);
         } else if state
             .generation
             .get(host)

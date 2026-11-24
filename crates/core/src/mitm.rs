@@ -820,6 +820,37 @@ fn still_reusable(
     }
 }
 
+/// `LifetimeHttpHandlerCleaner` disposes an expired handler at its deadline and
+/// closes its idle connections even when no request follows; schedule the same
+/// cleanup per generation. The connection list is only touched while this is
+/// still the host's current generation - a request that arrived after the
+/// deadline has already rolled it over and retired the old connections.
+fn schedule_generation_cleanup(
+    inner: &Arc<Mutex<PoolState>>,
+    host: &str,
+    deadline: std::time::Instant,
+) {
+    if deadline <= std::time::Instant::now() {
+        return;
+    }
+    let weak = Arc::downgrade(inner);
+    let host = host.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let mut state = inner.lock().unwrap();
+        let still_current = state
+            .generation
+            .get(&host)
+            .is_some_and(|gen| gen.deadline == deadline);
+        if still_current && std::time::Instant::now() >= deadline {
+            state.connections.retain(|p| p.host != host);
+        }
+    });
+}
+
 impl UpstreamPool {
     fn new() -> Self {
         Self {
@@ -843,23 +874,27 @@ impl UpstreamPool {
         // connection to the pool; the 10 s first generation therefore starts
         // here, not on the first successful `put`.
         if !state.generation.contains_key(host) {
+            let deadline = now + POOL_FIRST_AGE;
             state.generation.insert(
                 host.to_string(),
                 Generation {
                     started: now,
-                    deadline: now + POOL_FIRST_AGE,
+                    deadline,
                 },
             );
+            schedule_generation_cleanup(&self.inner, host, deadline);
         } else if let Some(gen) = state.generation.get_mut(host) {
             // Past the generation's deadline the next request creates a fresh
             // handler: the new generation starts now and the old connections
             // are unreachable.
             if now >= gen.deadline {
+                let deadline = now + POOL_NEXT_AGE;
                 *gen = Generation {
                     started: now,
-                    deadline: now + POOL_NEXT_AGE,
+                    deadline,
                 };
                 state.connections.retain(|p| p.host != host);
+                schedule_generation_cleanup(&self.inner, host, deadline);
             }
         }
         let PoolState {
@@ -878,13 +913,15 @@ impl UpstreamPool {
         let mut state = self.inner.lock().unwrap();
         let host = connection.host.clone();
         if !state.generation.contains_key(&host) {
+            let deadline = first_use_at + POOL_FIRST_AGE;
             state.generation.insert(
                 host.clone(),
                 Generation {
                     started: first_use_at,
-                    deadline: first_use_at + POOL_FIRST_AGE,
+                    deadline,
                 },
             );
+            schedule_generation_cleanup(&self.inner, &host, deadline);
         } else if state
             .generation
             .get(&host)
