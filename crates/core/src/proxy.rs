@@ -561,15 +561,15 @@ impl ProxyManager {
         if g.running {
             return Err("proxy already running".into());
         }
-        // `StartProxyCore` builds a new service host - and with it new DNS
-        // caches, DoH clients and connection pools - for every start, so a
-        // stop/start must not carry answers, DoH agents or connections across
-        // runs. (The plain leg's pool already lives in this run's `FwdRuntime`;
-        // the DoH/plain DNS cache, the system-DNS cache, DoH agents and the
-        // decrypting pool are process-wide.)
-        crate::dns::clear_cache();
-        crate::dns::clear_doh_agents();
-        crate::dns::clear_system_dns_cache();
+        // `StartProxyCore` builds a new service host, but the DNS analysis
+        // services are registered on the IPC subprocess' root container
+        // (`Program.ConfigureServices -> AddDnsAnalysisService`) and the
+        // singleton `YarpReverseProxyServiceImpl` hands their process-wide
+        // caches to every host. Stop/start therefore keeps the DnsClient/DoH
+        // answers, the DoH clients and the 60 s name-server list, exactly like
+        // the tool. Only the decrypting upstream pool is per host
+        // (`AddReverseProxyHttpClient` runs on every start), so that is the one
+        // cache cleared here.
         crate::mitm::clear_upstream_pool();
 
         // `DomainResolver.CheckIpv6SupportAsync` is called from the HTTPS
@@ -1255,11 +1255,9 @@ impl ProxyManager {
         for t in g.tasks.drain(..) {
             t.abort();
         }
-        // The original's service host (and its `DnsDohAnalysisService`) is
-        // disposed on stop, closing the DoH clients; in-flight resolutions keep
-        // their cloned agents, but the cached ones release their connections
-        // at the same boundary.
-        crate::dns::clear_doh_agents();
+        // The DoH clients live on the IPC subprocess' root DnsDohAnalysisService,
+        // not on the disposed WebApplication host: `StopProxyAsync` only tears
+        // the host down, so the clients and their connections survive a stop.
         g.log_tx = None;
         g.running = false;
         g.mode = None;

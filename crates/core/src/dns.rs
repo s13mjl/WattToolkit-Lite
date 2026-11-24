@@ -509,13 +509,6 @@ fn cache_table() -> &'static Mutex<HashMap<CacheKey, CacheEntry>> {
     DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Drop every cached resolution. The original builds a fresh service host - and
-/// with it a fresh `DomainResolver`/DoH cache - for every acceleration start,
-/// so a restart must not reuse an answer from the previous run.
-pub fn clear_cache() {
-    cache_table().lock().unwrap().clear();
-}
-
 /// Cache lifetime per source.
 ///
 /// The original pins every DoH answer for exactly 9.9 minutes
@@ -1327,13 +1320,6 @@ fn doh_agent(doh_address: &str) -> ureq::Agent {
                 .into()
         })
         .clone()
-}
-
-/// Every start builds a new service host - and with it a new
-/// `DnsDohAnalysisService` whose `dnsClients` starts empty - so the cached
-/// agents (and their pooled DoH connections) do not survive a stop/start.
-pub fn clear_doh_agents() {
-    doh_agents().lock().unwrap().clear();
 }
 
 /// One DoH query on a single endpoint, optionally answered from the cache.
