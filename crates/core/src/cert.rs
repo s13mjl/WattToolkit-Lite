@@ -774,6 +774,18 @@ mod tests {
         assert!(names.contains("0, 0, 0, 0, 0, 0, 0, 1"), "{names}");
     }
 
+    /// A cached verdict must not survive into the next start: `proxy::start`
+    /// calls this before asking, so an externally installed or removed root is
+    /// seen by the next start instead of a process restart.
+    #[test]
+    fn resetting_the_trust_verdict_forces_a_fresh_probe() {
+        let root = test_root();
+        let cm = CertificateManager::with_root(root);
+        cm.trusted.store(2, std::sync::atomic::Ordering::Relaxed);
+        cm.reset_trust();
+        assert_eq!(cm.trusted.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     /// A ClientHello without SNI gets the leaf the original issues for a null
     /// name: an empty `CN` (its `Add("")` throws and is swallowed) and only the
     /// machine name plus both loopback addresses in the SAN, so a client that
