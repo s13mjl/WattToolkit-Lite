@@ -138,9 +138,10 @@ pub async fn run_mitm_on(listener: tokio::net::TcpListener, rt: MitmRuntime) -> 
     loop {
         match listener.accept().await {
             Ok((tcp, peer)) => {
-                // The forward-proxy listener already does this for PAC/System
-                // CONNECTs; the Hosts/DNS-intercept 443 listener needs it for the
-                // same Nagle/delayed-ACK reason (see http1::tune).
+                // Client-facing socket: Kestrel's `SocketTransportOptions.NoDelay`
+                // defaults to true. Upstream dials keep .NET's default (Nagle on),
+                // because the custom `ConnectCallback` creates its sockets
+                // without `NoDelay`.
                 let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let rt = rt.clone();

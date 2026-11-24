@@ -294,8 +294,10 @@ pub async fn run_forward_proxy_on(listener: TcpListener, rt: FwdRuntime) -> Resu
     loop {
         match listener.accept().await {
             Ok((tcp, _peer)) => {
-                // Disable Nagle on the client side too: the relay writes whole
-                // buffers, and Nagle only added latency here (see http1.rs).
+                // The client-facing socket matches Kestrel, whose
+                // `SocketTransportOptions.NoDelay` defaults to true; upstream
+                // dials keep .NET's default (no `NoDelay`), see
+                // `http1::connect_upstream`.
                 let _ = tcp.set_nodelay(true);
                 let rt = rt.clone();
                 tokio::spawn(async move {
@@ -330,8 +332,7 @@ pub async fn run_steered_tunnel_on(listener: TcpListener, rt: FwdRuntime) -> Res
     loop {
         match listener.accept().await {
             Ok((tcp, _peer)) => {
-                // Disable Nagle on the client side too, like the forward proxy:
-                // the relay writes whole buffers (see http1.rs).
+                // Client-facing socket: Kestrel's `NoDelay` default applies.
                 let _ = tcp.set_nodelay(true);
                 let rt = rt.clone();
                 tokio::spawn(async move {
@@ -1109,7 +1110,7 @@ async fn connect_agent(
         .map(|(user, password)| (user.as_str(), password.as_str()));
     for addr in &addrs {
         let attempt = async {
-            let mut stream = http1::tune(TcpStream::connect(addr).await.ok()?);
+            let mut stream = TcpStream::connect(addr).await.ok()?;
             crate::agent::handshake(
                 &mut stream,
                 agent.proxy_type,
@@ -1198,7 +1199,7 @@ pub(crate) async fn system_addrs(host: &str, port: u16) -> Vec<IpAddr> {
 async fn dial_by_name(host: &str, port: u16) -> Option<TcpStream> {
     let attempt = async {
         let stream = TcpStream::connect((host, port)).await.ok()?;
-        Some(http1::tune(stream))
+        Some(stream)
     };
     tokio::time::timeout(http1::CONNECT_TIMEOUT, attempt)
         .await

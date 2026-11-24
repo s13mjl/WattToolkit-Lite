@@ -2470,7 +2470,11 @@ pub async fn connect_upstream(addrs: &[std::net::SocketAddr]) -> Option<TcpStrea
             tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
         {
             log::info!(target: "wtlite_core::proxy", "[dial] {addr} ok in {:?}", started.elapsed());
-            return Some(tune(stream));
+            // No `set_nodelay`: the original's custom `ConnectCallback` creates
+            // its sockets without `NoDelay`, so upstream connections keep
+            // Nagle enabled. Only Kestrel's client-facing sockets default to
+            // `NoDelay = true`.
+            return Some(stream);
         }
         log::warn!(target: "wtlite_core::proxy", "[dial] {addr} failed after {:?}", started.elapsed());
     }
@@ -2500,7 +2504,7 @@ pub async fn connect_upstream_tls(
         let mut stage = "timeout";
         let attempt = async {
             let stream = match TcpStream::connect(addr).await {
-                Ok(s) => tune(s),
+                Ok(s) => s,
                 Err(_) => {
                     stage = "tcp-failed";
                     return None;
@@ -2542,7 +2546,7 @@ pub async fn connect_upstream_tls_no_sni(
         let mut stage = "timeout";
         let attempt = async {
             let stream = match TcpStream::connect(addr).await {
-                Ok(s) => tune(s),
+                Ok(s) => s,
                 Err(_) => {
                     stage = "tcp-failed";
                     return None;
@@ -2571,11 +2575,6 @@ pub async fn connect_upstream_tls_no_sni(
 /// reached over a trans-Pacific path here): partial segments were held back
 /// waiting for an ACK, which showed up as ~1.7s of extra transfer time per
 /// page. The proxy relays whole buffers, so coalescing buys us nothing.
-pub(crate) fn tune(stream: TcpStream) -> TcpStream {
-    let _ = stream.set_nodelay(true);
-    stream
-}
-
 // Note for callers: do NOT resolve the host through the system resolver before
 // dialling it. In DNS-interception mode a lookup for an accelerated host is
 // answered 127.0.0.1 by our own hook, and 127.0.0.1 is the fastest to connect
