@@ -170,6 +170,28 @@ fn proxy_bind_ip(configured: &str) -> IpAddr {
 /// that redirects accelerated hosts to https. Without it a user typing
 /// `github.com` (browser defaults to http) lands on `127.0.0.1:80` and gets a
 /// connection refused instead of the original's 302.
+/// `Request.RawUrl()` for the port-80 listener: an absolute-form target keeps
+/// its path and query but never its authority (`PathBase + Path + QueryString`).
+/// A target without a path (`http://host?x=1`) still carries the query, so
+/// `RawUrl` is `/?x=1`.
+fn redirect_raw_path(target: &str) -> String {
+    let rest = if crate::fwd::is_plain_http(target) {
+        Some(&target[7..])
+    } else if matches!(target.get(..8), Some(prefix) if prefix.eq_ignore_ascii_case("https://")) {
+        Some(&target[8..])
+    } else {
+        None
+    };
+    let Some(rest) = rest else {
+        return target.to_string();
+    };
+    match rest.find(['/', '?']) {
+        Some(index) if rest.as_bytes()[index] == b'/' => rest[index..].to_string(),
+        Some(index) => format!("/{}", &rest[index..]),
+        None => "/".to_string(),
+    }
+}
+
 async fn run_http_redirect_on(
     listener: tokio::net::TcpListener,
     domains: Arc<RwLock<Vec<String>>>,
@@ -199,19 +221,7 @@ async fn run_http_redirect_on(
                 };
                 // `Request.RawUrl()` is the path and query, never the absolute
                 // target's authority.
-                let raw_path =
-                    if req.path.starts_with("http://") || req.path.starts_with("https://") {
-                        match req
-                            .path
-                            .split_once("://")
-                            .and_then(|(_, rest)| rest.find('/').map(|i| rest[i..].to_string()))
-                        {
-                            Some(path) => path,
-                            None => "/".to_string(),
-                        }
-                    } else {
-                        req.path.clone()
-                    };
+                let raw_path = redirect_raw_path(&req.path);
                 let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
                 // `HttpLocalRequestMiddleware`: an OPTIONS carrying
                 // `Access-Control-Request-Private-Network` gets the allowance
@@ -1574,6 +1584,23 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 302 Found\r\n"), "{text}");
         assert!(
             text.contains("Location: https://github.com/foo?x=1\r\n"),
+            "{text}"
+        );
+
+        // An absolute-form target without a path keeps its query in RawUrl:
+        // Kestrel's Path is "/" and the QueryString still follows it.
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET http://github.com?x=1 HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 302 Found\r\n"), "{text}");
+        assert!(
+            text.contains("Location: https://github.com/?x=1\r\n"),
             "{text}"
         );
 
