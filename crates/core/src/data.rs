@@ -2,10 +2,10 @@
 //!
 //! The built-in list mirrors the Steam and Github groups of the original's
 //! current manifest (the vendor API's `accelerator/projectgroups`, snapshot
-//! fetched 2026-11-07), field for field: patterns, listen hosts, forwarding
-//! destination, fake SNI / User-Agent and the per-item checked state. The
-//! runtime asks that API first and only falls back to this snapshot (or the
-//! original's own cache) when the request fails.
+//! refreshed from the original's 2026-11-23 cache), field for field: patterns,
+//! listen hosts, forwarding destination, fake SNI / User-Agent and the
+//! per-item checked state. The runtime asks that API first and only falls back
+//! to this snapshot (or the original's own cache) when the request fails.
 //!
 //! Only the Steam and Github services are in scope. Upstream files a few
 //! third-party websites under those groups - YouTube cover images, Hugging
@@ -87,6 +87,11 @@ impl Project {
         self
     }
 
+    fn redirect(mut self) -> Self {
+        self.0.proxy_type = ProxyType::Redirect;
+        self
+    }
+
     fn done(self) -> AccelerateProject {
         self.0
     }
@@ -112,7 +117,7 @@ fn group(
 pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
     let steam = vec![
         Project::new("bbd6dafa-c295-eb11-abaa-a0d3c1f2a15d", "Steam 图片", 32)
-            .domains("steamcdn-a.akamaihd.net;steamuserimages-a.akamaihd.net;cdn.akamai.steamstatic.com;community.akamai.steamstatic.com;avatars.akamai.steamstatic.com;store.akamai.steamstatic.com")
+            .domains("steamcdn-a.akamaihd.net;steamuserimages-a.akamaihd.net;cdn.akamai.steamstatic.com;community.akamai.steamstatic.com;avatars.akamai.steamstatic.com;store.akamai.steamstatic.com;avatars.steamstatic.com")
             .forward("steamimage.rmbgame.net")
             .ignore_cert(true)
             .checked(true)
@@ -197,6 +202,80 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
         .sni("store.cdn.queniuqe.com")
         .ignore_cert(false)
         .checked(false)
+        .children(vec![
+            Project::new(
+                "53556a54-d8d9-4e5b-870b-0303bd1a46d0",
+                "Steam 视频播放 修复项",
+                99,
+            )
+            .domains("https://video.st.dl.eccdnx.com")
+            .listen("video.st.dl.eccdnx.com")
+            .forward("video.cdn.queniuqe.com")
+            .redirect()
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "48619cb8-373d-413c-858b-7bc805544dd9",
+                "Steam 图片 修复项",
+                99,
+            )
+            .domains("https://shared.st.dl.eccdnx.com")
+            .listen("shared.st.dl.eccdnx.com")
+            .forward("shared.akamai.steamstatic.com")
+            .redirect()
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "adc98902-7fe5-47f1-9f3b-c09f653c19a7",
+                "Steam 静态资源 修复项",
+                99,
+            )
+            .domains("https://store.st.dl.eccdnx.com")
+            .listen("store.st.dl.eccdnx.com")
+            .forward("store.cdn.queniuqe.com")
+            .redirect()
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "f3ce179e-7de7-4bc9-a81b-a0e3fdfee372",
+                "Steam 头像 修复项",
+                99,
+            )
+            .domains("https://avatars.st.dl.eccdnx.com")
+            .listen("avatars.st.dl.eccdnx.com")
+            .forward("avatars.akamai.steamstatic.com")
+            .redirect()
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "ec118c6d-4733-4cc9-b727-2258037e2418",
+                "Steam 媒体 修复项",
+                99,
+            )
+            .domains("https://media.st.dl.eccdnx.com")
+            .listen("media.st.dl.eccdnx.com")
+            .forward("media.cdn.queniuqe.com")
+            .redirect()
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+            Project::new(
+                "245eeba0-0c25-4630-b17a-4eee2acad14e",
+                "Steam 图片 修复项2",
+                99,
+            )
+            .domains("https://clan.st.dl.eccdnx.com")
+            .listen("clan.st.dl.eccdnx.com")
+            .forward("clan.cdn.queniuqe.com")
+            .redirect()
+            .ignore_cert(true)
+            .checked(false)
+            .done(),
+        ])
         .done(),
     ];
 
@@ -268,8 +347,8 @@ pub fn built_in_groups() -> Vec<AccelerateProjectGroup> {
             "Github UserContent",
             70,
         )
-        .domains("githubusercontent.com;raw.github.com")
-        .listen("raw.github.com;githubusercontent.com;raw.githubusercontent.com;camo.githubusercontent.com;cloud.githubusercontent.com;avatars.githubusercontent.com;avatars0.githubusercontent.com;avatars1.githubusercontent.com;avatars2.githubusercontent.com;avatars3.githubusercontent.com;user-images.githubusercontent.com;objects.githubusercontent.com;private-user-images.githubusercontent.com")
+        .domains("githubusercontent.com;raw.github.com;*.githubusercontent.com")
+        .listen("raw.github.com;githubusercontent.com;raw.githubusercontent.com;camo.githubusercontent.com;cloud.githubusercontent.com;avatars.githubusercontent.com;avatars0.githubusercontent.com;avatars1.githubusercontent.com;avatars2.githubusercontent.com;avatars3.githubusercontent.com;user-images.githubusercontent.com;objects.githubusercontent.com;private-user-images.githubusercontent.com;github-releases.githubusercontent.com;release-assets.githubusercontent.com")
         .forward("23.235.37.133")
         .sni("Github")
         .ignore_cert(true)
@@ -475,6 +554,58 @@ mod tests {
         assert!(host_supported("cdn.akamai.steamstatic.com"));
         assert!(!host_supported("img.youtube.com"));
         assert!(!host_supported("github.com.evil.example"));
+    }
+
+    /// The 2026-11-23 manifest added one Steam CDN host and the GitHub
+    /// UserContent wildcard (plus the two release hosts in its listen list).
+    /// Losing any of them silently stops accelerating raw files, avatars,
+    /// release assets and the extra avatar CDN.
+    #[test]
+    fn the_built_in_list_carries_the_latest_in_scope_hosts() {
+        let groups = built_in_groups();
+        let steam = groups.iter().find(|g| g.name == "Steam 服务").unwrap();
+        let image = steam.items.iter().find(|p| p.name == "Steam 图片").unwrap();
+        assert!(image
+            .match_domain_names
+            .split(';')
+            .any(|h| h == "avatars.steamstatic.com"));
+
+        let github = groups.iter().find(|g| g.name == "Github").unwrap();
+        let content = github
+            .items
+            .iter()
+            .find(|p| p.name == "Github UserContent")
+            .unwrap();
+        assert!(content
+            .match_domain_names
+            .split(';')
+            .any(|h| h == "*.githubusercontent.com"));
+        for host in [
+            "github-releases.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ] {
+            assert!(
+                content.listen_domain_names.split(';').any(|h| h == host),
+                "{host} missing from the listen list"
+            );
+        }
+
+        // The same cache update still carries the six CDN repair redirects;
+        // they are off by default but must come back with the parent.
+        let cdn = steam
+            .items
+            .iter()
+            .find(|p| p.name == "Steam 白山云CDN 修复")
+            .unwrap();
+        assert_eq!(cdn.items.len(), 6);
+        assert!(cdn
+            .items
+            .iter()
+            .all(|c| c.proxy_type == ProxyType::Redirect));
+        assert!(cdn.items.iter().any(|c| c
+            .forward_domain_names
+            .as_deref()
+            .is_some_and(|f| f == "video.cdn.queniuqe.com")));
     }
 
     /// The live vendor manifest, filtered: only Steam/Github groups survive and
