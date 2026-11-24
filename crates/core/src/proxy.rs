@@ -846,6 +846,13 @@ impl ProxyManager {
                     Ok(pair) => pair,
                     Err(e) => {
                         self.stop_inner();
+                        // The poller was already running while 443 was being
+                        // bound; stop_inner set its flag, but an in-flight
+                        // re-apply must finish before the block is removed or it
+                        // could write the block back. Same serialisation as
+                        // `stop`.
+                        let watch_lock = self.inner.lock().unwrap().hosts_watch_lock.clone();
+                        let _guard = watch_lock.lock().unwrap();
                         let _ = hosts::remove_by_tag();
                         return Err(format!("443 起无可用端口（可能需要管理员权限）: {e}"));
                     }
