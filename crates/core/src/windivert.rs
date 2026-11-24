@@ -1083,6 +1083,18 @@ mod tests {
         assert_eq!(&short[22..24], &444u16.to_be_bytes());
     }
 
+    /// The TCP rewrite's stop handle shares the runtime's flag: the manager's
+    /// stop must reach the loop (and the handle cell) rather than a copy.
+    #[test]
+    fn the_tcp_stop_handle_shares_the_runtime_flag() {
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = TcpRedirectRuntime::new(80, 81, log_tx);
+        let control = runtime.stop_handle();
+        control.stop();
+        assert!(runtime.stop.load(Ordering::Relaxed));
+        assert!(runtime.handle.lock().unwrap().is_none());
+    }
+
     /// The cross-thread stop sets the loop's flag and closes the handle at most
     /// once - closing is what unblocks a `WinDivertRecv` already waiting, and a
     /// second stop must not call into a freed handle.
