@@ -217,10 +217,23 @@ impl CertificateManager {
         // The original leaf SAN is domain + MachineName + both loopback IPs; the
         // loopback entries matter when a client connects to 127.0.0.1 / ::1
         // directly (Hosts mode) and validates the name against the address.
-        let mut dns_names = vec![sni.to_string()];
+        //
+        // A ClientHello without SNI reaches here as an empty `sni`
+        // (`GetOrCreateServerCert(ctx.ClientHelloInfo.ServerName)` with a null
+        // name): the original's subject is `CN=` and its `Add("")` throws, so the
+        // leaf carries no domain SAN at all - only the machine name and the two
+        // loopback addresses.
+        let mut dns_names = Vec::new();
+        if !sni.is_empty() {
+            dns_names.push(sni.to_string());
+        }
         if let Ok(machine) = std::env::var("COMPUTERNAME") {
-            if !machine.is_empty() {
-                dns_names.push(machine);
+            let machine = machine.trim();
+            // `CertGenerator.Add` catches the IDN failure of an unusable machine
+            // name and keeps the certificate; rcgen would fail the whole leaf,
+            // so validate each optional name the same way it will be encoded.
+            if !machine.is_empty() && CertificateParams::new(vec![machine.to_string()]).is_ok() {
+                dns_names.push(machine.to_string());
             }
         }
         let mut params = CertificateParams::new(dns_names).map_err(|e| e.to_string())?;
@@ -750,6 +763,26 @@ mod tests {
         let names = format!("{:?}", san.value.general_names);
         assert!(names.contains("example.com"), "{names}");
         // The debug form of an IP SAN is the raw address array.
+        assert!(names.contains("127, 0, 0, 1"), "{names}");
+        assert!(names.contains("0, 0, 0, 0, 0, 0, 0, 1"), "{names}");
+    }
+
+    /// A ClientHello without SNI gets the leaf the original issues for a null
+    /// name: an empty `CN` (its `Add("")` throws and is swallowed) and only the
+    /// machine name plus both loopback addresses in the SAN, so a client that
+    /// dials `https://127.0.0.1` can still complete the handshake.
+    #[test]
+    fn a_leaf_without_sni_covers_the_local_names() {
+        let root = test_root();
+        let cm = CertificateManager::with_root(root.clone());
+        let (der, _key, _not_after) = cm.leaf_for("", &root).unwrap();
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+
+        let cn = parsed.subject().iter_common_name().next().unwrap();
+        assert_eq!(cn.as_str().unwrap_or(""), "");
+
+        let san = parsed.subject_alternative_name().unwrap().unwrap();
+        let names = format!("{:?}", san.value.general_names);
         assert!(names.contains("127, 0, 0, 1"), "{names}");
         assert!(names.contains("0, 0, 0, 0, 0, 0, 0, 1"), "{names}");
     }

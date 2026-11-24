@@ -55,10 +55,12 @@ impl rustls::server::ResolvesServerCert for DynCertResolver {
         client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         ensure_crypto_provider();
-        let Some(sni) = client_hello.server_name() else {
-            log::warn!(target: "wtlite_core::proxy", "[mitm-resolver] no SNI in ClientHello");
-            return None;
-        };
+        // The original passes `ctx.ClientHelloInfo.ServerName` straight to
+        // `GetOrCreateServerCert`, which accepts a null name and issues the
+        // `CN=` fallback leaf (machine name + 127.0.0.1 + ::1). A client that
+        // dials `https://127.0.0.1` sends no SNI, so returning None here would
+        // abort its handshake where the original's succeeds.
+        let sni = client_hello.server_name().unwrap_or_default();
         let Some((cert_der, key_der)) = self.cache.get_or_create(sni, &self.cm, &self.root) else {
             log::warn!(target: "wtlite_core::proxy", "[mitm-resolver] leaf cert generation failed for {sni}");
             return None;
