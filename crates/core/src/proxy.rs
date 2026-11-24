@@ -1138,6 +1138,12 @@ impl ProxyManager {
                 g.windivert_stop = Some(stop_flag);
             }
         }
+        // `AddFlowAnalyze` registers a fresh `IFlowAnalyzer` on every start's
+        // WebApplication host, so the totals and 5 s rates the traffic page
+        // reads begin at zero for each run. Reset only once the start has
+        // succeeded: a failed start leaves the previous run's last values on
+        // screen, like the original's null `GetFlowStatistics`.
+        *self.stats().lock().unwrap() = FlowStats::default();
         Ok(())
     }
 
