@@ -1,8 +1,9 @@
 //! Certificate management, mirroring the original CertificateManager.
 //!
 //! Generates a self-signed root CA and per-SNI leaf certificates for the
-//! MITM reverse proxy (Hosts mode). Uses rcgen with an ECDSA P-256 key
-//! (ring provider). The root cert is stored in the app data directory;
+//! MITM reverse proxy (Hosts mode). Both use RSA-2048/SHA-256, like the
+//! original's `CertGenerator` (rcgen's aws-lc-rs backend generates the keys).
+//! The root cert is stored in the app data directory;
 //! install/remove use certutil / PowerShell against the LocalMachine Root
 //! store (requires elevation, like the original). Whether the system trusts
 //! the certificate is answered in-process from the certificate stores.
@@ -10,9 +11,9 @@
 use crate::paths;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    PKCS_ECDSA_P256_SHA256,
+    PKCS_RSA_SHA256,
 };
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::CertificateDer;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,9 +53,8 @@ pub struct RootCertificate {
 /// plus the validity window `CertificateManagerImpl` passes it: subject
 /// `C=CN, O=BeyondDimension, OU=Technical Department, CN={name}` with the same SAN,
 /// `CA=true, pathLenConstraint=1`, `DigitalSignature|CrlSign|KeyCertSign` and the
-/// server+client EKUs. Only the key algorithm differs: the original builds the CA
-/// from a fresh RSA-2048 key, this program from an ECDSA P-256 key (rcgen cannot
-/// generate RSA; Windows and every browser this proxy serves accept either).
+/// server+client EKUs. The key is RSA-2048/SHA-256, exactly the original's
+/// `CertGenerator.CreateCACertificate`.
 fn root_params() -> CertificateParams {
     let mut params = CertificateParams::new(vec![ROOT_CERT_NAME.to_string()])
         .expect("the root SAN name is a valid DNS name");
@@ -84,7 +84,7 @@ fn root_params() -> CertificateParams {
 /// tests that need a CA without touching the user's app data.
 #[cfg(test)]
 pub fn test_root() -> Arc<RootCertificate> {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("test key");
+    let key = KeyPair::generate_for(&PKCS_RSA_SHA256).expect("test key");
     let cert = root_params().self_signed(&key).expect("test root");
     Arc::new(RootCertificate {
         der: cert.der().to_vec(),
@@ -168,7 +168,7 @@ impl CertificateManager {
 
     /// Generate the root certificate (mirrors GenerateCertificate).
     pub fn generate(&self) -> Result<Arc<RootCertificate>, String> {
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
+        let key = KeyPair::generate_for(&PKCS_RSA_SHA256).map_err(|e| e.to_string())?;
         let params = root_params();
         let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
 
@@ -207,15 +207,13 @@ impl CertificateManager {
         sni: &str,
         rc: &Arc<RootCertificate>,
     ) -> Result<(Vec<u8>, Vec<u8>, SystemTime), String> {
-        let root_key = KeyPair::from_pkcs8_der_and_sign_algo(
-            &PrivatePkcs8KeyDer::from(rc.key_pkcs8.clone()),
-            &PKCS_ECDSA_P256_SHA256,
-        )
-        .map_err(|e| e.to_string())?;
+        // The stored root may predate the switch to RSA (an ECDSA key from an
+        // older build); `TryFrom` detects the algorithm from the PKCS#8 key.
+        let root_key = KeyPair::try_from(rc.key_pkcs8.as_slice()).map_err(|e| e.to_string())?;
         let issuer = Issuer::from_ca_cert_der(&CertificateDer::from(rc.der.clone()), root_key)
             .map_err(|e| e.to_string())?;
 
-        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
+        let leaf_key = KeyPair::generate_for(&PKCS_RSA_SHA256).map_err(|e| e.to_string())?;
         // The original leaf SAN is domain + MachineName + both loopback IPs; the
         // loopback entries matter when a client connects to 127.0.0.1 / ::1
         // directly (Hosts mode) and validates the name against the address.
@@ -686,7 +684,7 @@ mod tests {
     /// program keeps in its data directory.
     #[test]
     fn the_root_carries_the_originals_identity() {
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let key = KeyPair::generate_for(&PKCS_RSA_SHA256).unwrap();
         let cert = root_params().self_signed(&key).unwrap();
         let (_, parsed) = x509_parser::parse_x509_certificate(cert.der()).unwrap();
 
