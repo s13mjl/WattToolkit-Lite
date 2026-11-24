@@ -349,4 +349,22 @@ mod tests {
         assert_eq!(saved[0].items[0].three_state_enable, Some(true));
         assert_eq!(saved[0].items[1].three_state_enable, Some(false));
     }
+
+    /// The end-to-end shape of the bug above on the real built-in list: every
+    /// GitHub project starts unchecked, so a cold start restores a saved GitHub
+    /// id while the group flag is still the manifest's "off". The tree must
+    /// still contain the enabled project.
+    #[test]
+    fn a_saved_github_selection_survives_the_startup_snapshot() {
+        let service = AccelerateService::new();
+        service.store(crate::data::built_in_groups(), "test");
+        // The built-in `Github App` project id.
+        service.apply_enabled(&["2b58c6ca-f776-4f28-ae57-eda1caa4130c".to_string()]);
+        let tree = crate::manifest::build(&service.groups(), "127.0.0.1");
+        assert!(
+            tree.iter()
+                .any(|node| node.patterns().iter().any(|p| p == "githubapp.com")),
+            "the enabled GitHub project must build a node"
+        );
+    }
 }
