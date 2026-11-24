@@ -526,6 +526,31 @@ mod tests {
         }
     }
 
+    /// The real built-in list's URL-scoped children win over their parent on
+    /// the matching URL (the original's `RecursionMatchDomainConfig`), carrying
+    /// the child's own alias, User-Agent and certificate rule.
+    #[test]
+    fn the_built_in_tree_selects_the_path_scoped_children() {
+        let tree = build(&crate::data::built_in_groups(), "127.0.0.1");
+
+        let steam = select(&tree, "steamcommunity.com/discussions", Some("https")).unwrap();
+        assert_eq!(
+            steam.config().alias.as_deref(),
+            Some("steamimage.rmbgame.net")
+        );
+        assert!(steam
+            .patterns()
+            .iter()
+            .any(|pattern| pattern.contains("steamcommunity.com/discussions")));
+
+        let store = select(&tree, "store.steampowered.com/app/1", Some("https")).unwrap();
+        assert_eq!(
+            store.config().user_agent.as_deref(),
+            Some("${origin} Googlebot/2.1 (+http://www.google.com/bot.html)")
+        );
+        assert!(store.config().ignore_cert);
+    }
+
     /// A container without patterns is not an entry: its projects take its place,
     /// which is how Lite's built-in list is shaped.
     #[test]
