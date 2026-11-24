@@ -1,6 +1,7 @@
 //! Forward proxy (System / PAC mode), mirroring the original forward-proxy
 //! behavior: CONNECT tunneling to the (accelerated-resolved) upstream,
-//! absolute-URI HTTP forwarding, and a PAC endpoint at /proxy.pac.
+//! absolute-URI HTTP forwarding, and the PAC file answered for every request
+//! whose target is not an absolute URI.
 
 use crate::dns;
 use crate::http1;
@@ -369,9 +370,9 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         }
         // The original `HttpProxyPacMiddleware` answers **every** request whose
         // target is not an absolute URI (`ProxyProtocol.None`) with the PAC file -
-        // it tests neither the path nor the method - while a proxied absolute PAC
-        // fetch keeps its own branch below. Everything absolute is forwarded.
-        if !is_absolute_http_target(&target) || is_pac_absolute_path(&target) {
+        // it tests neither the path nor the method - while every absolute URI is
+        // forwarded, even when its path happens to be `/pac`.
+        if !is_absolute_http_target(&target) {
             let keep_alive = serve_pac(&mut tcp, &req, &rt, http10, client_close).await?;
             if client_close || !keep_alive {
                 return Ok(());
@@ -2756,6 +2757,44 @@ mod tests {
         }
     }
 
+    /// An absolute-form request is never a PAC fetch, whatever its path: the
+    /// original only serves the PAC file for `ProxyProtocol.None`, so
+    /// `GET http://host/pac` goes through the proxy pipeline to the origin.
+    #[tokio::test]
+    async fn an_absolute_pac_path_is_forwarded_not_answered_locally() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nvia-origin",
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+
+        let answer = proxy_answer(&format!("GET http://127.0.0.1:{up_port}/pac HTTP/1.1")).await;
+        assert!(
+            answer.contains("via-origin"),
+            "the absolute target must reach the origin: {answer}"
+        );
+        assert!(
+            !answer.contains("FindProxyForURL"),
+            "an absolute PAC path is not a PAC fetch: {answer}"
+        );
+        let head = fake.await.unwrap();
+        assert!(head.starts_with("GET /pac HTTP/1.1\r\n"), "{head}");
+    }
+
     /// A locally answered request with an unread body still keeps the
     /// connection: the body is drained before the next request (Kestrel
     /// probe-confirmed for small, chunked and 2 MB bodies).
@@ -4391,24 +4430,6 @@ fn socks4_agent_target_is_the_first_resolved_address() {
     assert_eq!(socks4_agent_target(&cfg, &addrs), None);
     cfg.two_level_agent_type = ExternalProxyType::Http;
     assert_eq!(socks4_agent_target(&cfg, &addrs), None);
-}
-
-/// True when an absolute-URI request targets the PAC endpoint
-/// (e.g. `GET http://127.0.0.1:{port}/pac HTTP/1.1`).
-fn is_pac_absolute_path(target: &str) -> bool {
-    if let Some(rest) = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-    {
-        if let Some(i) = rest.find('/') {
-            let path = &rest[i..];
-            // Exact endpoint (optionally with a query), not a prefix: a
-            // `/package` request is not a PAC fetch.
-            let path = path.split('?').next().unwrap_or(path);
-            return path == "/pac" || path == "/proxy.pac";
-        }
-    }
-    false
 }
 
 /// True for an absolute-URI request whose scheme is plain HTTP
