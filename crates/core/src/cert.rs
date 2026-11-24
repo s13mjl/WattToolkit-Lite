@@ -356,9 +356,10 @@ impl CertificateManager {
     /// original checks (`X509Store(StoreName.Root, StoreLocation.LocalMachine)`),
     /// and a user-store copy alone does not count. Expired certificates are not
     /// installed either (`NotAfter <= DateTime.Now -> false`).
-    /// Probed once per process:
-    /// a certificate installed while the app is running is picked up on the next
-    /// start, which is the hint the caller logs.
+    /// The verdict is cached between calls but `ProxyManager::start` clears it
+    /// first: the original's `CheckRootCertificate` re-reads the store on every
+    /// start, so a certificate installed or removed while this program is
+    /// running is picked up by the next start, not only by a process restart.
     pub fn is_installed(&self) -> bool {
         const TRUSTED: u8 = 1;
         const UNTRUSTED: u8 = 2;
@@ -377,6 +378,12 @@ impl CertificateManager {
                 installed
             }
         }
+    }
+
+    /// Forget the cached trust verdict so the next [`is_installed`] walks the
+    /// stores again - the original checks the root certificate on every start.
+    pub fn reset_trust(&self) {
+        self.trusted.store(0, Ordering::Relaxed);
     }
 
     /// Human-readable certificate info (mirrors GetCertificateInfo).

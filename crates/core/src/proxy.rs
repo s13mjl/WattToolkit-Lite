@@ -696,6 +696,10 @@ impl ProxyManager {
         // ignores a failed install and starts anyway; this program aborts
         // instead - a deliberate, stricter choice, since every locally
         // decrypted connection would fail with a certificate error.
+        // `CheckRootCertificate` runs on every start and re-reads the stores;
+        // drop the cached verdict so a certificate installed or removed while
+        // this program is running is seen by this start, not only a restart.
+        cert.reset_trust();
         if !cert.is_installed() {
             if let Err(e) = cert.install() {
                 self.stop_inner();
