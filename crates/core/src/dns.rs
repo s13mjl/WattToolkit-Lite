@@ -20,9 +20,11 @@ use std::time::{Duration, Instant};
 /// `LookupClient` resolves its name servers once and re-checks them at most
 /// every 60 seconds (`SkipWorker(60_000)` on each query); the cache below has
 /// the same window and is cleared at every proxy start, when a fresh host (and
-/// `LookupClient`) would be built.
+/// `LookupClient`) would be built. Network address changes clear it at once,
+/// mirroring `NetworkChange.NetworkAddressChanged`.
 pub fn system_dns_servers() -> Vec<IpAddr> {
     const SYSTEM_DNS_TTL: Duration = Duration::from_secs(60);
+    start_system_dns_watcher();
     let mut cache = system_dns_cache().lock().unwrap();
     if let Some((at, servers)) = cache.as_ref() {
         if at.elapsed() < SYSTEM_DNS_TTL {
@@ -41,6 +43,26 @@ fn system_dns_cache() -> &'static Mutex<Option<(Instant, Vec<IpAddr>)>> {
 
 pub fn clear_system_dns_cache() {
     *system_dns_cache().lock().unwrap() = None;
+}
+
+/// `NetworkChange.NetworkAddressChanged`: DnsClient re-resolves its name
+/// servers when the machine's address list changes. A blocking
+/// `NotifyAddrChange` loop drops the cached list so the next query discovers
+/// it immediately instead of waiting up to the 60 s window.
+fn start_system_dns_watcher() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        std::thread::spawn(|| loop {
+            use windows_sys::Win32::NetworkManagement::IpHelper::NotifyAddrChange;
+            // Both arguments null: the call blocks until an address change.
+            let rc = unsafe { NotifyAddrChange(std::ptr::null_mut(), std::ptr::null()) };
+            if rc != 0 {
+                log::debug!("[dns] NotifyAddrChange stopped: {rc}");
+                return;
+            }
+            clear_system_dns_cache();
+        });
+    });
 }
 
 fn discover_system_dns_servers() -> Vec<IpAddr> {
