@@ -608,6 +608,58 @@ mod tests {
             .is_some_and(|f| f == "video.cdn.queniuqe.com")));
     }
 
+    /// The built-in snapshot must list every in-scope project the current
+    /// original cache carries, children included - an accidental deletion (like
+    /// the CDN repair children once were) silently stops accelerating them.
+    #[test]
+    fn the_built_in_snapshot_lists_every_in_scope_project() {
+        fn push_name(proj: &AccelerateProject, out: &mut Vec<String>) {
+            out.push(proj.name.clone());
+            for child in &proj.items {
+                push_name(child, out);
+            }
+        }
+        let groups = built_in_groups();
+        let mut got = Vec::new();
+        for group in &groups {
+            for proj in &group.items {
+                push_name(proj, &mut got);
+            }
+        }
+        assert_eq!(
+            got.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "Steam 图片",
+                "Steam 静态资源",
+                "Steam 更新",
+                "Steam 社区",
+                "Steam 讨论/留言 (IPv6)",
+                "Steam 社区(解锁访问限制)",
+                "Steam 商店",
+                "Steam 商店(解锁访问限制)",
+                "Steam 白山云CDN 修复",
+                "Steam 视频播放 修复项",
+                "Steam 图片 修复项",
+                "Steam 静态资源 修复项",
+                "Steam 头像 修复项",
+                "Steam 媒体 修复项",
+                "Steam 图片 修复项2",
+                "Github Dev",
+                "Github Api",
+                "Github Assets",
+                "Github Education",
+                "Github Resources",
+                "Github Uploads",
+                "Github Archiveprogram",
+                "Github UserContent",
+                "Github Pipelines Download",
+                "Github 网站 (Git Push)",
+                "Github App",
+                "Github.io",
+            ]
+        );
+    }
+
     /// The live vendor manifest, filtered: only Steam/Github groups survive and
     /// every host is inside the allowlist. Ignored (network); run with
     /// `cargo test -p wtlite-core --lib -- --ignored --test-threads=1`.
