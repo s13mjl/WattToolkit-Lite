@@ -12,31 +12,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Read the DNS servers currently configured on every network adapter
-/// (HKLM\...\Tcpip\Parameters\Interfaces\<guid>\{NameServer, DhcpNameServer}).
+/// The system DNS servers, in DnsClient's order of discovery: the IP Helper
+/// view of operational, non-loopback adapters first (falling back to the
+/// registry scan when the call fails), then the NRPT policy servers, then the
+/// site-local/ANY filters `ResolveNameServers` applies.
 pub fn system_dns_servers() -> Vec<IpAddr> {
-    use winreg::enums::HKEY_LOCAL_MACHINE;
-    use winreg::RegKey;
     let mut out: Vec<IpAddr> = Vec::new();
-    let ifaces = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces")
-        .ok();
-    if let Some(ifaces) = ifaces {
-        for name in ifaces.enum_keys().filter_map(|r| r.ok()) {
-            if let Ok(sub) = ifaces.open_subkey(&name) {
-                for val in ["NameServer", "DhcpNameServer"] {
-                    if let Ok(s) = sub.get_value::<String, _>(val) {
-                        for part in s.split(|c: char| c == ',' || c == ' ' || c == ';') {
-                            if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                                if !out.contains(&ip) {
-                                    out.push(ip);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // `DnsClient.NameServer.QueryNetworkInterfaces` reads the DNS addresses of
+    // operational, non-loopback adapters; when the .NET NetworkInformation
+    // call throws it falls back to the native IP Helper implementation. The IP
+    // Helper call below is therefore the primary source, and the registry scan
+    // stands in for that native fallback.
+    if !active_interface_dns_servers(&mut out) {
+        registry_dns_servers(&mut out);
     }
     // `NameServer.ResolveNameServers(skipIPv6SiteLocal: true)` drops the
     // deprecated IPv6 site-local range, and `ValidateNameServers` drops the
@@ -56,6 +44,118 @@ pub fn system_dns_servers() -> Vec<IpAddr> {
         filtered
     } else {
         usable
+    }
+}
+
+/// The DNS servers `NetworkInterface.GetAllNetworkInterfaces()` would offer:
+/// adapters that are up (or of unknown status), excluding the loopback and
+/// "other/unknown" interface types. Returns `false` when the IP Helper call
+/// fails, so the caller can use the registry fallback.
+fn active_interface_dns_servers(out: &mut Vec<IpAddr>) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        GAA_FLAG_SKIP_MULTICAST, IF_TYPE_OTHER, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUnknown, IfOperStatusUp};
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+
+    // The first call returns ERROR_BUFFER_OVERFLOW and the required size; a
+    // few retries cover adapters appearing between calls. The buffer is a
+    // `Vec<u64>` so the adapter structs inside it keep their 8-byte alignment.
+    let mut size: u32 = 15_000;
+    for _ in 0..4 {
+        let mut buf = vec![0u64; (size as usize + 7) / 8];
+        size = (buf.len() * 8) as u32;
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if rc != 0 {
+            return false;
+        }
+        let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter.is_null() {
+            let a = unsafe { &*adapter };
+            let operational = a.OperStatus == IfOperStatusUp || a.OperStatus == IfOperStatusUnknown;
+            let unsupported_type =
+                a.IfType == IF_TYPE_OTHER || a.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+            if operational && !unsupported_type {
+                let mut server = a.FirstDnsServerAddress;
+                while !server.is_null() {
+                    let s = unsafe { &*server };
+                    if let Some(ip) = unsafe { sockaddr_ip(&s.Address) } {
+                        if !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                    server = s.Next;
+                }
+            }
+            adapter = a.Next;
+        }
+        return true;
+    }
+    false
+}
+
+/// The address inside one `SOCKET_ADDRESS`: a `sockaddr_in` keeps it at offset
+/// 4 (after the 2-byte family and port), a `sockaddr_in6` at offset 8 (after
+/// family, port and flow info).
+unsafe fn sockaddr_ip(
+    address: &windows_sys::Win32::Networking::WinSock::SOCKET_ADDRESS,
+) -> Option<IpAddr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    let sa = address.lpSockaddr;
+    if sa.is_null() || address.iSockaddrLength < 2 {
+        return None;
+    }
+    let family = std::ptr::read_unaligned(sa.cast::<u16>());
+    if family == AF_INET && address.iSockaddrLength >= 8 {
+        let mut octets = [0u8; 4];
+        std::ptr::copy_nonoverlapping(sa.cast::<u8>().add(4), octets.as_mut_ptr(), 4);
+        Some(IpAddr::from(octets))
+    } else if family == AF_INET6 && address.iSockaddrLength >= 24 {
+        let mut octets = [0u8; 16];
+        std::ptr::copy_nonoverlapping(sa.cast::<u8>().add(8), octets.as_mut_ptr(), 16);
+        Some(IpAddr::from(octets))
+    } else {
+        None
+    }
+}
+
+/// The registry scan used when the IP Helper call fails: the DNS values of
+/// every configured interface, static and DHCP alike.
+fn registry_dns_servers(out: &mut Vec<IpAddr>) {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    let ifaces = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces")
+        .ok();
+    if let Some(ifaces) = ifaces {
+        for name in ifaces.enum_keys().filter_map(|r| r.ok()) {
+            if let Ok(sub) = ifaces.open_subkey(&name) {
+                for val in ["NameServer", "DhcpNameServer"] {
+                    if let Ok(s) = sub.get_value::<String, _>(val) {
+                        for part in s.split(|c: char| c == ',' || c == ' ' || c == ';') {
+                            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                                if !out.contains(&ip) {
+                                    out.push(ip);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2059,6 +2159,20 @@ mod tests {
         }
         for usable in ["fe80::1", "2400:3200::1", "1.1.1.1", "::1"] {
             assert!(!is_ipv6_site_local(&usable.parse().unwrap()), "{usable}");
+        }
+    }
+
+    /// The interface discovery runs on this machine: every entry is unique and
+    /// outside the deprecated site-local range (the IP Helper path and the
+    /// registry fallback both feed the same filters).
+    #[test]
+    fn the_system_dns_servers_are_deduplicated_and_filtered() {
+        let servers = system_dns_servers();
+        let mut seen: Vec<IpAddr> = Vec::new();
+        for ip in servers {
+            assert!(!is_ipv6_site_local(&ip), "{ip}");
+            assert!(!seen.contains(&ip), "duplicate {ip}");
+            seen.push(ip);
         }
     }
 
