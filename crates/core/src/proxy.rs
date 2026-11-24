@@ -382,6 +382,9 @@ struct Inner {
     /// Stop flag of the Hosts-mode re-apply poller (`HostsFileServiceImpl`'s
     /// `FileSystemWatcher` equivalent).
     hosts_watch_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Serialises the poller's re-apply with `stop`'s block removal, so the
+    /// poller cannot write the block back between the removal and its own stop.
+    hosts_watch_lock: Arc<Mutex<()>>,
     /// One stop flag per running loopback port rewrite (`TcpInterceptHostedService`
     /// runs one interceptor per port pair, and they stop with the proxy).
     tcp_redirect_stop: Vec<Arc<std::sync::atomic::AtomicBool>>,
@@ -463,6 +466,7 @@ impl ProxyManager {
                 tasks: Vec::new(),
                 windivert_stop: None,
                 hosts_watch_stop: None,
+                hosts_watch_lock: Arc::new(Mutex::new(())),
                 tcp_redirect_stop: Vec::new(),
                 log_tx: None,
                 stats,
@@ -801,15 +805,20 @@ impl ProxyManager {
                     // same guarantee without a directory handle; it stops with
                     // the proxy.
                     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    {
+                    let watch_lock = {
                         let mut g = self.inner.lock().unwrap();
                         g.hosts_watch_stop = Some(stop.clone());
-                    }
+                        g.hosts_watch_lock.clone()
+                    };
                     let entries = hosts_entries.clone();
                     std::thread::spawn(move || {
                         use std::sync::atomic::Ordering;
-                        while !stop.load(Ordering::Relaxed) {
+                        loop {
                             std::thread::sleep(std::time::Duration::from_millis(2000));
+                            // The lock serialises this check-and-rewrite with
+                            // `stop`'s removal: a block removed there is never
+                            // written back afterwards.
+                            let _guard = watch_lock.lock().unwrap();
                             if stop.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -1235,6 +1244,18 @@ impl ProxyManager {
         // hosts file without our block is not normalized just to stop.
         match mode {
             Some(ProxyMode::Hosts) => {
+                // `HostsFileServiceImpl.RemoveHostsByTag` disposes the watcher
+                // before editing the file; do the same and hold the poller's
+                // lock so an in-flight re-apply cannot rewrite the block after
+                // this removal.
+                let watch_lock = {
+                    let mut g = self.inner.lock().unwrap();
+                    if let Some(flag) = g.hosts_watch_stop.take() {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    g.hosts_watch_lock.clone()
+                };
+                let _guard = watch_lock.lock().unwrap();
                 if hosts::contains_by_tag() {
                     if let Err(e) = hosts::remove_by_tag() {
                         log::warn!(
