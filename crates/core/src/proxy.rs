@@ -1180,6 +1180,14 @@ impl ProxyManager {
         settings: &ProxySettings,
         groups: &[AccelerateProjectGroup],
     ) {
+        // Check before touching the root: `cert.root()` can generate a new
+        // certificate, and a run that has already ended must not trigger that.
+        {
+            let g = self.inner.lock().unwrap();
+            if !g.running || g.start_generation != generation {
+                return;
+            }
+        }
         let Ok(root) = self.cert.root() else {
             return;
         };
