@@ -748,6 +748,11 @@ struct PooledUpstream {
     sni: String,
     /// Established without SNI (`TlsSniPattern.None`).
     no_sni: bool,
+    /// The request that dialled it tolerated a certificate name mismatch
+    /// (`TlsIgnoreNameMismatch`). The original caches one handler per
+    /// (domain, `DomainConfig`), so a relaxed entry never shares its upstream
+    /// connections with a strict one; the pool must keep them apart too.
+    cert_relaxed: bool,
     /// When the previous response completed. An upstream idle longer than
     /// `POOL_IDLE_TIMEOUT` is not reused: a dead socket must not turn into a
     /// failed POST (which cannot be replayed safely). The original's
@@ -821,6 +826,27 @@ fn still_reusable(
         Some(gen) => now < gen.deadline && p.created_at >= gen.started,
         None => false,
     }
+}
+
+/// Whether an idle connection's dial identity can serve a request: same TLS
+/// name mode and candidate, and the same certificate tolerance. The original
+/// keys its handler cache by (domain, `DomainConfig`), so a
+/// `TlsIgnoreNameMismatch` entry never pools together with a strict entry.
+fn pool_identity_matches(
+    previous_no_sni: bool,
+    previous_sni: &str,
+    previous_cert_relaxed: bool,
+    no_sni_allowed: bool,
+    sni_list: &[String],
+    cert_relaxed: bool,
+) -> bool {
+    if previous_cert_relaxed != cert_relaxed {
+        return false;
+    }
+    if previous_no_sni {
+        return no_sni_allowed;
+    }
+    sni_list.iter().any(|sni| sni.as_str() == previous_sni)
 }
 
 /// `LifetimeHttpHandlerCleaner` disposes an expired handler at its deadline and
@@ -1643,13 +1669,14 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // (only for a retry-safe request; a POST that may already have been received
     // upstream is not replayed).
     let reusable = |previous: &PooledUpstream| {
-        let reusable_identity = if previous.no_sni {
-            no_sni_allowed
-        } else {
-            sni_list
-                .iter()
-                .any(|sni| sni.as_str() == previous.sni.as_str())
-        };
+        let reusable_identity = pool_identity_matches(
+            previous.no_sni,
+            &previous.sni,
+            previous.cert_relaxed,
+            no_sni_allowed,
+            &sni_list,
+            cert_relaxed,
+        );
         let fresh_enough = previous.returned_at.elapsed() < POOL_IDLE_TIMEOUT
             && (retry_response
                 || previous.returned_at.elapsed() < std::time::Duration::from_secs(2));
@@ -1707,6 +1734,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     http10,
                     client_close,
                     bodyless,
+                    cert_relaxed,
                 )
                 .await;
             }
@@ -1966,6 +1994,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         http10,
         client_close,
         body_drained,
+        cert_relaxed,
     )
     .await
 }
@@ -1993,6 +2022,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     client_close: bool,
     bodyless: bool,
+    cert_relaxed: bool,
 ) -> bool {
     let (mut stream, mut head, _, sni, no_sni, created_at, body_sent) = match outcome {
         Ok(answer) => answer,
@@ -2145,6 +2175,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                         port,
                         sni,
                         no_sni,
+                        cert_relaxed,
                         returned_at: std::time::Instant::now(),
                         created_at,
                         stream,
@@ -2760,6 +2791,60 @@ mod tests {
             .collect();
         assert_eq!(without.len(), 4);
         assert!(without.iter().all(|label| label.starts_with("sni=")));
+    }
+
+    /// A pooled connection keeps the certificate tolerance it was dialled
+    /// under: the original's handler cache is keyed by `DomainConfig`, so a
+    /// `TlsIgnoreNameMismatch` entry and a strict entry never share a pool even
+    /// when host, port and SNI agree.
+    #[test]
+    fn a_relaxed_upstream_connection_is_not_reused_by_a_strict_request() {
+        let sni = vec!["github.com".to_string()];
+        // Same SNI, different certificate tolerance: no reuse in either direction.
+        assert!(!pool_identity_matches(
+            false,
+            "github.com",
+            true,
+            false,
+            &sni,
+            false
+        ));
+        assert!(!pool_identity_matches(
+            false,
+            "github.com",
+            false,
+            false,
+            &sni,
+            true
+        ));
+        assert!(pool_identity_matches(
+            false,
+            "github.com",
+            true,
+            false,
+            &sni,
+            true
+        ));
+        assert!(pool_identity_matches(
+            false,
+            "github.com",
+            false,
+            false,
+            &sni,
+            false
+        ));
+        // The no-SNI leg is gated by its own permission flag.
+        assert!(pool_identity_matches(true, "", false, true, &sni, false));
+        assert!(!pool_identity_matches(true, "", false, false, &sni, false));
+        // A different SNI candidate is a different dial identity.
+        assert!(!pool_identity_matches(
+            false,
+            "api.github.com",
+            false,
+            false,
+            &sni,
+            false
+        ));
     }
 
     /// `@ipaddress` is expanded per endpoint (`WithIPAddress`), inside longer
