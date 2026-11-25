@@ -5873,11 +5873,7 @@ where
     // so the head keeps the full window; a bodyless request has spent its dial
     // time against the same 100 s.
     let body_had_bytes = prebuffered.is_some() || http1::framing_has_body(framing);
-    let head_budget = if body_had_bytes {
-        http1::RESPONSE_HEAD_TIMEOUT
-    } else {
-        http1::RESPONSE_HEAD_TIMEOUT.saturating_sub(started.elapsed())
-    };
+    let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
     let mut early_head: Option<http1::ResponseHead> = None;
     let mut early_error: Option<http1::HeadError> = None;
     if http1::expects_continue(&outbound) && http1::framing_has_body(framing) {

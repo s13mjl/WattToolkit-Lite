@@ -2775,6 +2775,20 @@ pub fn invalid_content_length(head: &ResponseHead) -> Option<String> {
 /// own default of 100 s bounds it; an earlier 15 s value here abandoned a
 /// slow-but-healthy edge long before the original would have.
 pub(crate) const RESPONSE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
+
+/// YARP's `ActivityTimeout` window for the response head. `StreamCopier` resets
+/// the 100 s timer on every request-body read/write, so a copied body leaves a
+/// full window; a bodyless request has spent its dial/head time against it.
+pub(crate) fn head_budget(
+    elapsed: std::time::Duration,
+    body_had_bytes: bool,
+) -> std::time::Duration {
+    if body_had_bytes {
+        RESPONSE_HEAD_TIMEOUT
+    } else {
+        RESPONSE_HEAD_TIMEOUT.saturating_sub(elapsed)
+    }
+}
 /// Build the ordered upstream endpoint sequence.
 ///
 /// Mirrors the original `GetIPEndPointsAsync`: the manifest-configured addresses
@@ -3059,6 +3073,22 @@ mod tests {
             text.ends_with(&format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
             "{text}"
         );
+    }
+
+    /// The head window follows YARP's `ActivityTimeout`: full after a copied
+    /// body (`StreamCopier` reset it), otherwise the remainder of the 100 s.
+    #[test]
+    fn the_head_budget_counts_elapsed_time_only_without_a_body() {
+        use std::time::Duration;
+        assert_eq!(
+            head_budget(Duration::from_secs(10), true),
+            RESPONSE_HEAD_TIMEOUT
+        );
+        assert_eq!(
+            head_budget(Duration::from_secs(10), false),
+            RESPONSE_HEAD_TIMEOUT - Duration::from_secs(10)
+        );
+        assert_eq!(head_budget(Duration::from_secs(200), false), Duration::ZERO);
     }
 
     /// `HttpLocalRequestMiddleware` sets the PNA header before YARP runs, so the

@@ -1329,11 +1329,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     if stream.flush().await.is_err() {
         return Err(AttemptFailure::Write);
     }
-    let head_budget = if body_had_bytes {
-        http1::RESPONSE_HEAD_TIMEOUT
-    } else {
-        http1::RESPONSE_HEAD_TIMEOUT.saturating_sub(started.elapsed())
-    };
+    let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
     match http1::read_response_head_checked(stream, head_budget).await {
         Ok(head) => Ok((head, true)),
         Err(http1::HeadError::TooLarge) => Err(AttemptFailure::TooLarge),
