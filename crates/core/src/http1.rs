@@ -1995,8 +1995,14 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         }
     }
     // Kestrel requires `Content-Length: 0` on 205; a zero value was removed
-    // above (or by the origin not sending one), so it is re-added here.
-    if head.status == 205 && keep_content_length.is_none() && zero_or_no_length {
+    // above (or by the origin not sending one), so it is re-added here. The
+    // auto-set is skipped for HEAD (`CanAutoSet...` requires a non-HEAD
+    // method).
+    if head.status == 205
+        && keep_content_length.is_none()
+        && zero_or_no_length
+        && !request_method.eq_ignore_ascii_case("HEAD")
+    {
         keep_content_length = Some("0");
     }
     if let Some(value) = keep_content_length {
@@ -3721,6 +3727,21 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 205 "), "{text}");
         assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
         assert!(!text.contains("ignored"), "{text}");
+    }
+
+    /// Kestrel's auto-set of that zero is skipped for HEAD, so a HEAD 205
+    /// answer carries no `Content-Length` at all.
+    #[tokio::test]
+    async fn a_205_head_response_does_not_gain_a_zero_length() {
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let head = response_head(205, &[("Content-Length", "0")]);
+        stream_response_body(&mut reader, &mut writer, &head, "HEAD")
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 205 "), "{text}");
+        assert!(!text.to_lowercase().contains("content-length"), "{text}");
     }
 
     /// A bodyless status never carries chunk framing, even if the origin sent a

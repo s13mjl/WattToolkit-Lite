@@ -513,6 +513,10 @@ async fn handle_h2_request(
     // before the body is read; the original sends it lazily on the first body
     // read, which this task cannot reach once the response path owns the
     // stream. (The h1 legs keep the lazy timing.)
+    // A declared zero length is not a shortcut here: Kestrel's
+    // `CanHaveBody` is `!body.IsEmpty`, i.e. "the client has not ended the
+    // stream yet", not a length test, so a `Content-Length: 0` request that
+    // still waits for its END_STREAM has a body to read (and YARP reads it).
     if body_mode.is_some() && http1::expects_continue(&req) {
         let informational = http::Response::builder()
             .status(100)
@@ -673,7 +677,7 @@ async fn send_h2_error(
 }
 
 /// Send the h2 response head. Returns `Some(send_stream)` when a body follows,
-/// `None` for HEAD/1xx/204/304 (end-of-stream already set).
+/// `None` for HEAD/1xx/204/205/304 (end-of-stream already set).
 async fn send_h2_response_head(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
     head: &http1::ResponseHead,
@@ -702,13 +706,23 @@ async fn send_h2_response_head(
             http::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|e| e.to_string())?;
         builder = builder.header(name.as_str(), value);
     }
+    let mut has_content_length = false;
     if let Some(cl) = content_length {
         // `HttpTransformer`: copy the origin's `Content-Length`, dropping only a
         // zero length on 1xx/204/205. A 304 keeps its resource length, and a
         // HEAD response keeps the length it advertises.
         if !(http1::drops_zero_content_length(head.status) && cl.trim() == "0") {
             builder = builder.header("content-length", cl);
+            has_content_length = true;
         }
+    }
+    // Kestrel's `ProduceStart` auto-sets a zero length for a 205 response that
+    // completed without a body and without a length (the transform above just
+    // dropped the origin's zero), except for HEAD (`CanAutoSet...` requires a
+    // non-HEAD method). The rule lives in the shared `HttpProtocol`, so it
+    // applies to HTTP/2 exactly as it does to HTTP/1.1.
+    if head.status == 205 && !has_content_length && !method.eq_ignore_ascii_case("HEAD") {
+        builder = builder.header("content-length", "0");
     }
     if !head
         .headers
@@ -3742,6 +3756,34 @@ mod tests {
         (addr, task)
     }
 
+    /// An upstream that reads one request head and answers with exactly
+    /// `response`, for statuses the body-carrying fixture cannot produce.
+    async fn test_tls_upstream_raw(
+        response: &'static [u8],
+    ) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+        let cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            tls.write_all(response).await.unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        (addr, task)
+    }
+
     /// A loopback second-level agent: answers the CONNECT and relays to `target`,
     /// or closes straight away when there is nothing to relay to.
     async fn test_agent(target: Option<SocketAddr>) -> SocketAddr {
@@ -5059,5 +5101,59 @@ mod tests {
             "{head}"
         );
         assert_eq!(&body, b"hello");
+    }
+
+    /// Kestrel's `ProduceStart` re-adds `Content-Length: 0` to a 205 response
+    /// that carries none (the transform drops the origin's zero), and the rule
+    /// lives in the shared `HttpProtocol`, so the h2 client sees it too.
+    #[tokio::test]
+    async fn an_h2_205_response_carries_a_zero_content_length() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) =
+            test_tls_upstream_raw(b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\n").await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/status")
+            .body(())
+            .unwrap();
+        let (response_fut, _body_send) = send.send_request(request, true).unwrap();
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 205);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-length")
+                .map(|value| value.as_bytes()),
+            Some(b"0".as_ref())
+        );
+        let mut body = response.into_body();
+        assert!(body.data().await.is_none());
+        let head = seen.await.unwrap();
+        assert!(head.to_ascii_lowercase().contains("get /status"), "{head}");
     }
 }
