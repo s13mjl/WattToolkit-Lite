@@ -5046,7 +5046,12 @@ async fn handle_http_body(
     // and a client that keeps using absolute form over the plain proxy would loop
     // there; no real client sends that shape (browsers CONNECT for https).
     if cfg.enable_http_proxy_to_https && is_plain_http(uri) && accelerated {
-        let location = format!("https://{req_host}{}", req2.path);
+        // `Redirect("https://" + Request.Host.Host + RawUrl())`: the Location
+        // carries the decoded path and the raw query span, not the raw target.
+        let location = format!(
+            "https://{req_host}{}",
+            crate::http1::redirect_raw_path(&req.path)
+        );
         let pna = if allow_private_network(&req2) {
             "Access-Control-Allow-Private-Network: true\r\n"
         } else {
