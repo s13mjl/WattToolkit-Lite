@@ -507,6 +507,22 @@ async fn handle_h2_request(
         .unwrap_or_else(|| host.clone())
     };
     rt.send_log(format!("[MITM:h2] {} {host} -> {connect_host}", req.method));
+    // Kestrel answers `Expect: 100-continue` for every non-HTTP/1.0 version,
+    // h2 included (`ProduceContinueAsync` + `Http2OutputProducer`): the client
+    // may wait for the informational HEADERS before sending DATA. Send it here,
+    // before the body is read; the original sends it lazily on the first body
+    // read, which this task cannot reach once the response path owns the
+    // stream. (The h1 legs keep the lazy timing.)
+    if body_mode.is_some() && http1::expects_continue(&req) {
+        let informational = http::Response::builder()
+            .status(100)
+            .body(())
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = respond.send_informational(informational) {
+            rt.send_log(format!("[MITM:h2] 100-continue failed for {host}: {e}"));
+            return Ok(());
+        }
+    }
     // YARP forwards `TE: trailers` from an HTTP/2+ request to the h1 origin.
     let te_trailers = req.headers.iter().any(|(key, value)| {
         key.eq_ignore_ascii_case("TE")
@@ -4967,5 +4983,76 @@ mod tests {
             Some(b"yes".as_ref())
         );
         upstream.await.unwrap();
+    }
+
+    /// Kestrel answers `Expect: 100-continue` on h2 too; the proxy must not
+    /// leave a client waiting for the informational HEADERS before its DATA.
+    #[tokio::test]
+    async fn an_h2_expect_client_gets_100_before_its_body() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream(5).await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("https://upstream.test/upload")
+            .header("expect", "100-continue")
+            .header("content-length", "5")
+            .body(())
+            .unwrap();
+        let (mut response_fut, mut body_send) = send.send_request(request, false).unwrap();
+        let informational = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| response_fut.poll_informational(cx)),
+        )
+        .await
+        .expect("no 100 Continue from the proxy");
+        let informational = informational
+            .expect("the stream ended before an informational response")
+            .expect("informational response failed");
+        assert_eq!(informational.status(), 100);
+        body_send.reserve_capacity(5);
+        body_send
+            .send_data(bytes::Bytes::from_static(b"hello"), true)
+            .unwrap();
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert_eq!(&data, b"ok");
+        let (head, body) = seen.await.unwrap();
+        assert!(
+            head.to_ascii_lowercase().contains("expect: 100-continue"),
+            "{head}"
+        );
+        assert_eq!(&body, b"hello");
     }
 }
