@@ -1245,52 +1245,58 @@ impl H2BodyReader {
 
 impl AsyncRead for H2BodyReader {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // One `DerefMut` for the whole poll: every field access below goes
+        // through this single borrow instead of a fresh one per field.
+        let this = self.get_mut();
         loop {
-            if self.pending.is_some() {
+            if this.pending.is_some() {
                 // Kestrel checks each DATA buffer against `InputRemaining`
                 // before the app sees it (`MoreDataThanLength`): a buffer
                 // larger than the declared remainder resets the stream.
-                let overrun = match (self.remaining, self.pending.as_ref()) {
+                let overrun = match (this.remaining, this.pending.as_ref()) {
                     (Some(left), Some(pending)) => pending.len() as u64 > left,
                     _ => false,
                 };
                 if overrun {
                     return Poll::Ready(
-                        self.report_violation("DATA past the declared Content-Length"),
+                        this.report_violation("DATA past the declared Content-Length"),
                     );
                 }
-                let pending = self.pending.as_mut().unwrap();
-                if let Some(left) = self.remaining.as_mut() {
-                    *left -= pending.len() as u64;
+                let (consumed, take) = {
+                    let pending = this.pending.as_ref().unwrap();
+                    (pending.len(), pending.len().min(buf.remaining()))
+                };
+                if let Some(left) = this.remaining.as_mut() {
+                    *left -= consumed as u64;
                 }
-                let n = pending.len().min(buf.remaining());
-                buf.put_slice(&pending[..n]);
-                pending.advance(n);
+                let pending = this.pending.as_mut().unwrap();
+                buf.put_slice(&pending[..take]);
+                pending.advance(take);
                 if pending.is_empty() {
-                    self.pending = None;
+                    this.pending = None;
                 }
                 return Poll::Ready(Ok(()));
             }
-            match self.recv.poll_data(cx) {
+            match this.recv.poll_data(cx) {
                 Poll::Ready(Some(Ok(chunk))) => {
                     let len = chunk.len();
-                    let _ = self.recv.flow_control().release_capacity(len);
+                    let _ = this.recv.flow_control().release_capacity(len);
                     if len == 0 {
                         continue;
                     }
-                    self.pending = Some(chunk);
+                    this.pending = Some(chunk);
                 }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(std::io::Error::other(e.to_string())));
                 }
                 Poll::Ready(None) => {
-                    if self.remaining.is_some_and(|left| left > 0) {
+                    if this.remaining.is_some_and(|left| left > 0) {
                         return Poll::Ready(
-                            self.report_violation("END_STREAM before the declared Content-Length"),
+                            this.report_violation("END_STREAM before the declared Content-Length"),
                         );
                     }
                     return Poll::Ready(Ok(()));
