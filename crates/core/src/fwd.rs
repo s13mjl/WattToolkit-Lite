@@ -881,16 +881,11 @@ pub(crate) fn request_log_line(
     status: u16,
     elapsed: std::time::Duration,
 ) -> String {
-    // An absolute-form target - the forward proxy's plain leg - reports only its
-    // path, since the scheme and authority are the two fields above.
-    let without_authority = match target.split_once("://") {
-        Some((_, rest)) => match rest.find('/') {
-            Some(i) => &rest[i..],
-            None => "/",
-        },
-        None => target,
-    };
-    let path = without_authority.split('?').next().unwrap_or("/");
+    // `RequestLoggingMiddleware` logs `{Scheme}://{Host}{Path}`: Kestrel's
+    // decoded path without the query. `RawUrl` is exactly that path plus the
+    // raw query span, and it also drops an absolute target's authority.
+    let raw_url = crate::http1::redirect_raw_path(target);
+    let path = raw_url.split('?').next().unwrap_or("/");
     format!(
         "{method} {scheme}://{host}{path} responded {status} in {} ms",
         elapsed.as_secs_f64() * 1000.0
@@ -2196,6 +2191,34 @@ mod tests {
         assert!(
             answer.contains("\r\nLocation: https://store.steampowered.com/foo?x=1\r\n"),
             "unexpected answer: {answer}"
+        );
+    }
+
+    /// `RequestLoggingMiddleware` logs Kestrel's decoded `Path` without the
+    /// query, and an absolute target loses its authority on the way.
+    #[test]
+    fn the_request_log_uses_the_decoded_path() {
+        assert_eq!(
+            request_log_line(
+                "GET",
+                "https",
+                "github.com",
+                "/a%41?x=1",
+                200,
+                std::time::Duration::ZERO
+            ),
+            "GET https://github.com/aA responded 200 in 0 ms"
+        );
+        assert_eq!(
+            request_log_line(
+                "GET",
+                "http",
+                "h",
+                "http://h/b%2Fc?q",
+                302,
+                std::time::Duration::ZERO
+            ),
+            "GET http://h/b/c responded 302 in 0 ms"
         );
     }
 
