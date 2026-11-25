@@ -1808,7 +1808,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if decode_chunked || chunked_for_10 {
             relay_chunked_decoded(&mut reader, &mut writer, trailers.as_deref_mut()).await?;
         } else {
-            relay_chunked(&mut reader, &mut writer).await?;
+            relay_chunked_rechunked(&mut reader, &mut writer).await?;
         }
     } else if let Some(len) = content_length {
         if len > 0 {
@@ -1913,30 +1913,36 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
-/// Relay one chunked body verbatim, including chunk extensions and trailers.
-async fn relay_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+/// Relay one chunked body the way Kestrel does for an HTTP/1.1 client: YARP
+/// hands Kestrel the decoded upstream content and Kestrel re-chunks it, so the
+/// origin's chunk extensions and its trailer section never reach the client
+/// (Kestrel's HTTP/1.1 output has no response-trailer feature - only
+/// `Http2Stream` implements `IHttpResponseTrailersFeature`). One frame is
+/// emitted per origin chunk, which keeps the streaming shape.
+async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), ()> {
     loop {
         let size_line = read_line(reader, 4096).await?;
         let size = parse_chunk_size(&size_line)?;
-        write_body(writer, &size_line).await?;
         if size == 0 {
-            // Trailer section, terminated by an empty line (which is forwarded
-            // too, so the client sees a complete message).
+            // Trailer section, terminated by an empty line: consumed, never
+            // forwarded.
             loop {
                 let line = read_line(reader, 8192).await?;
-                write_body(writer, &line).await?;
                 if line == b"\r\n" {
-                    return Ok(());
+                    break;
                 }
             }
+            write_body(writer, b"0\r\n\r\n").await?;
+            return Ok(());
         }
+        write_body(writer, format!("{size:x}\r\n").as_bytes()).await?;
         stream_exact_n(reader, writer, size).await?;
         let mut crlf = [0u8; 2];
         read_full(reader, &mut crlf).await?;
-        write_body(writer, &crlf).await?;
+        write_body(writer, b"\r\n").await?;
     }
 }
 
@@ -2973,13 +2979,13 @@ mod tests {
         }
     }
 
-    /// A chunked upstream response must reach the client with the **same**
-    /// framing: the `Transfer-Encoding: chunked` header stays, so the body has
-    /// to keep its chunk sizes and trailers. Sending a de-chunked body under
-    /// that header (the previous behavior) made every chunked page - GitHub's
-    /// HTML among them - unparsable.
+    /// A chunked upstream body reaches an HTTP/1.1 client the way Kestrel
+    /// relays it: YARP passes the decoded content and Kestrel re-chunks it.
+    /// The body therefore keeps a valid chunked framing, while the origin's
+    /// chunk extensions and trailer section are not forwarded - Kestrel's
+    /// HTTP/1.1 output has no response-trailer feature.
     #[tokio::test]
-    async fn a_chunked_response_keeps_its_framing_and_trailers() {
+    async fn a_chunked_response_is_rechunked_without_origin_metadata() {
         let body: &[u8] = b"4\r\nWiki\r\n5;name=value\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n";
         let mut reader = body;
         let mut writer: Vec<u8> = Vec::new();
@@ -2996,7 +3002,12 @@ mod tests {
         let text = String::from_utf8_lossy(&writer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
         assert!(text.contains("Transfer-Encoding: chunked\r\n"), "{text}");
-        assert!(text.ends_with(std::str::from_utf8(body).unwrap()), "{text}");
+        assert!(
+            text.ends_with("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),
+            "{text}"
+        );
+        assert!(!text.contains("name=value"), "{text}");
+        assert!(!text.contains("X-Trailer"), "{text}");
     }
 
     /// The h2 path must receive entity bytes only: chunk framing (and trailers)
