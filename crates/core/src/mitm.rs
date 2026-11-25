@@ -2553,9 +2553,9 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Forward a 101 response head, keeping the `Upgrade` header and rewriting the
-/// hop-by-hop `Connection` value to `Upgrade` (the original YARP forwarder
-/// preserves the protocol switch).
+/// Forward a 101 response head, keeping the `Upgrade` header and re-adding the
+/// origin's own `Connection` upgrade token (the YARP forwarder preserves the
+/// protocol switch and the token's spelling).
 pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
     writer: &mut W,
     head: &http1::ResponseHead,
@@ -2572,7 +2572,18 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
         )
         .as_bytes(),
     );
-    out.extend_from_slice(b"Connection: Upgrade\r\n");
+    // `FixupUpgradeResponseHeaders` re-adds the origin's own Connection token
+    // (case preserved) when it names the upgrade; `Upgrade` is the fallback for
+    // an origin that did not name one.
+    let connection_token = head
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("Connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .find(|token| token.eq_ignore_ascii_case("upgrade"))
+        .unwrap_or("Upgrade");
+    out.extend_from_slice(format!("Connection: {connection_token}\r\n").as_bytes());
     http1::append_header_values(&mut out, head, "content-type", "Content-Type");
     if !http1::append_header_values(&mut out, head, "date", "Date") {
         out.extend_from_slice(format!("Date: {}\r\n", http1::http_date_now()).as_bytes());
@@ -3457,7 +3468,7 @@ mod tests {
             headers: vec![
                 ("Sec-WebSocket-Accept".to_string(), "abc".to_string()),
                 ("Set-Cookie".to_string(), "a=b".to_string()),
-                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Connection".to_string(), "keep-alive, upgrade".to_string()),
                 ("Upgrade".to_string(), "websocket".to_string()),
                 ("Cache-Control".to_string(), "no-cache".to_string()),
                 ("x-unknown".to_string(), "u1".to_string()),
@@ -3485,7 +3496,7 @@ mod tests {
             ],
             "{text}"
         );
-        assert!(text.contains("Connection: Upgrade\r\n"), "{text}");
+        assert!(text.contains("Connection: upgrade\r\n"), "{text}");
         assert!(text.contains("Upgrade: websocket\r\n"), "{text}");
         assert_eq!(text.matches("Connection:").count(), 1, "{text}");
         assert!(text.ends_with("\r\n\r\n"), "{text}");

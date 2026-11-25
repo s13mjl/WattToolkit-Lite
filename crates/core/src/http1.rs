@@ -1025,17 +1025,18 @@ pub fn write_request_head_version(
     // `Upgrade` header must reach the origin; without it the 101 handshake can
     // never happen. `Upgrade` alone is not enough - RFC 7230 requires the
     // `Connection` header to nominate it.
-    let connection_upgrade = req
-        .header("Connection")
-        .map(|value| {
-            value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-        })
-        .unwrap_or(false);
-    let upgrade = connection_upgrade
-        .then(|| req.header("Upgrade"))
-        .flatten()
+    // `Request.Headers.GetCommaSeparatedValues("Connection")` covers every
+    // Connection line; the winning token keeps the client's spelling when it is
+    // re-added (YARP copies `connectionUpgradeValue` verbatim).
+    let connection_upgrade_token = req
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("Connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .find(|token| token.eq_ignore_ascii_case("upgrade"));
+    let upgrade = connection_upgrade_token
+        .and_then(|_| req.header("Upgrade"))
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
@@ -1138,7 +1139,9 @@ pub fn write_request_head_version(
         }
     }
     if upgrade.is_some() {
-        out.extend_from_slice(b"Connection: Upgrade\r\n");
+        if let Some(token) = connection_upgrade_token {
+            out.extend_from_slice(format!("Connection: {token}\r\n").as_bytes());
+        }
     }
     out.extend_from_slice(b"\r\n");
     out
@@ -5447,12 +5450,14 @@ mod tests {
     fn an_upgrade_request_keeps_the_upgrade_handshake_headers() {
         // WebSocket negotiation is impossible if `Upgrade`/`Connection: Upgrade`
         // are stripped as ordinary hop-by-hop headers (P0-B in report section 7).
+        // The token may sit on any Connection line and is re-added as spelled.
         let req = HttpRequest {
             method: "GET".to_string(),
             path: "/socket".to_string(),
             headers: vec![
                 ("Host".to_string(), "example.com".to_string()),
-                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Connection".to_string(), "keep-alive".to_string()),
+                ("Connection".to_string(), "upgrade".to_string()),
                 ("Upgrade".to_string(), "websocket".to_string()),
                 (
                     "Sec-WebSocket-Key".to_string(),
@@ -5463,7 +5468,7 @@ mod tests {
         };
         let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
         assert!(wire.contains("Upgrade: websocket\r\n"), "{wire}");
-        assert!(wire.contains("Connection: Upgrade\r\n"), "{wire}");
+        assert!(wire.contains("Connection: upgrade\r\n"), "{wire}");
         assert_eq!(wire.matches("Connection:").count(), 1, "{wire}");
         assert!(!wire.contains("Connection: keep-alive"), "{wire}");
         assert!(
