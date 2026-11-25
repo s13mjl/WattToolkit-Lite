@@ -354,12 +354,21 @@ pub async fn run_steered_tunnel_on(listener: TcpListener, rt: FwdRuntime) -> Res
 /// request or delivers the head in several TCP segments, which makes browsers
 /// retry the PAC fetch forever.
 async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
+    // `HttpProxyMiddleware` only pre-parses the connection's **first** request;
+    // after the input rewind Kestrel owns the connection and parses every later
+    // keep-alive request itself, so their rejects are Kestrel's, not the bare
+    // middleware 400.
+    let mut first_request = true;
     loop {
         // Kestrel answers `Expect: 100-continue` when the application starts
         // reading the body; the forwarding leg does that in `transmit_http`.
-        // This is the proxy port's first request: its parse failures are the
-        // bare 400 of `HttpProxyMiddleware`, not Kestrel's.
-        let (req, framing, http10) = match http1::read_proxy_request_head(&mut tcp).await {
+        let parsed = if first_request {
+            http1::read_proxy_request_head(&mut tcp).await
+        } else {
+            http1::read_request_head_without_100(&mut tcp).await
+        };
+        first_request = false;
+        let (req, framing, http10) = match parsed {
             Some(parts) => parts,
             None => return Ok(()),
         };
