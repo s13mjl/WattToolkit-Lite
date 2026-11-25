@@ -305,14 +305,36 @@ async fn handle_h2_conn(
         .await
         .map_err(|e| format!("h2 server handshake failed: {e}"))?;
     rt.send_log(format!("[MITM] HTTP/2 connection on port {port}"));
-    while let Some(result) = conn.accept().await {
-        let (request, respond) = result.map_err(|e| e.to_string())?;
-        let rt = rt.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_h2_request(request, respond, rt).await {
-                log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
+    // Kestrel turns a header block it cannot parse into a *connection* error
+    // (GOAWAY with PROTOCOL_ERROR), not a stream reset. A request handler
+    // reports such a failure here; this loop owns the connection and can send
+    // the GOAWAY.
+    let (fail_tx, mut fail_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let mut header_block_failed = false;
+    loop {
+        tokio::select! {
+            _ = fail_rx.recv() => {
+                header_block_failed = true;
+                break;
             }
-        });
+            accepted = conn.accept() => {
+                let Some(result) = accepted else { break };
+                let (request, respond) = result.map_err(|e| e.to_string())?;
+                let rt = rt.clone();
+                let fail_tx = fail_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_h2_request(request, respond, rt, fail_tx).await {
+                        log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
+                    }
+                });
+            }
+        }
+    }
+    if header_block_failed {
+        conn.abrupt_shutdown(h2::Reason::PROTOCOL_ERROR);
+        // The connection must keep being polled for the GOAWAY to flush and
+        // the connection to close; outstanding streams do not hold it open.
+        while conn.accept().await.is_some() {}
     }
     Ok(())
 }
@@ -403,6 +425,7 @@ async fn handle_h2_request(
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
     rt: MitmRuntime,
+    fail_tx: tokio::sync::mpsc::Sender<()>,
 ) -> Result<(), String> {
     let (parts, body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
@@ -469,12 +492,14 @@ async fn handle_h2_request(
     // so a malformed or duplicated `Content-Length` aborts the header block
     // before any routing happens: the exception surfaces as a connection error
     // with PROTOCOL_ERROR. The grammar is `AppendContentLength`
-    // (`Utf8Parser`, no OWS trimming on the h2 path); this handler can only
-    // answer with a stream reset.
+    // (`Utf8Parser`, no OWS trimming on the h2 path); the connection loop
+    // turns the reported failure into GOAWAY(PROTOCOL_ERROR).
     let content_length = match h2_content_length(&headers) {
         Ok(value) => value,
         Err(()) => {
-            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            // Kestrel's header-block parse failure is a *connection* error;
+            // the accept loop sends GOAWAY(PROTOCOL_ERROR) for it.
+            let _ = fail_tx.try_send(());
             return Ok(());
         }
     };
