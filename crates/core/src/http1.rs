@@ -5062,6 +5062,7 @@ mod tests {
                 ("Content-Type".to_string(), "text/plain".to_string()),
                 ("User-Agent".to_string(), "ua".to_string()),
                 ("Content-Length".to_string(), "2".to_string()),
+                ("Content-Language".to_string(), "en".to_string()),
             ],
             body: b"hi".to_vec(),
         };
@@ -5076,6 +5077,7 @@ mod tests {
                 "X-Unknown",
                 "Content-Type",
                 "Content-Length",
+                "Content-Language",
             ],
             "{wire}"
         );
@@ -5343,8 +5345,9 @@ mod tests {
         assert!(h2_path_rejected("CONNECT", "/a"));
     }
 
-    /// .NET writes content headers after every request header; insertion order
-    /// inside each group is kept.
+    /// Content headers follow the request group (Kestrel's known order then the
+    /// unknown ones); inside the group `Content-Type` is first, a client-declared
+    /// length follows it, and an empty content object's computed zero closes it.
     #[test]
     fn request_content_headers_are_written_last() {
         let req = HttpRequest {
