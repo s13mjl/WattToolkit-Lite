@@ -692,7 +692,7 @@ async fn send_h2_response_head(
             content_length = Some(value.clone());
             continue;
         }
-        if http1::is_excluded_header(&lower) || lower == "trailer" {
+        if http1::is_excluded_header(&lower) {
             continue;
         }
         // Kestrel writes response header values with UTF-8; the `http` crate's
@@ -4929,7 +4929,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let _ = tls.read(&mut buf).await;
             tls.write_all(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: yes\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x-trailer\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: yes\r\n\r\n",
             )
             .await
             .unwrap();
@@ -4969,6 +4969,11 @@ mod tests {
             .unwrap();
         let (response, _) = send.send_request(request, true).unwrap();
         let response = response.await.unwrap();
+        assert_eq!(
+            response.headers().get("trailer").map(|v| v.as_bytes()),
+            Some(b"x-trailer".as_ref()),
+            "the origin's Trailer header must be forwarded on h2"
+        );
         let mut body = response.into_body();
         let mut data = Vec::new();
         while let Some(chunk) = body.data().await {
