@@ -1143,7 +1143,14 @@ pub fn write_request_head_version(
         let scheme = if port == 443 { "https" } else { "http" };
         out.extend_from_slice(format!("{scheme}://{host}{}", req.path).as_bytes());
     } else {
-        out.extend_from_slice(req.path.as_bytes());
+        // Kestrel keeps an asterisk-form target out of `Request.Path` (it stays
+        // in `RawTarget`), and YARP rebuilds the request URI from the empty
+        // path, so the origin receives `OPTIONS / HTTP/1.1`, not `OPTIONS *`.
+        if req.path == "*" {
+            out.push(b'/');
+        } else {
+            out.extend_from_slice(req.path.as_bytes());
+        }
     }
     out.extend_from_slice(if http10 {
         b" HTTP/1.0\r\n" as &[u8]
@@ -3786,6 +3793,21 @@ mod tests {
         assert!(wire.starts_with("GET /x HTTP/1.0\r\n"), "{wire}");
         let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
+    }
+
+    /// Kestrel keeps an asterisk-form target out of `Request.Path` (only
+    /// `RawTarget` carries it), so YARP rebuilds the URI from the empty path
+    /// and the origin receives `/`.
+    #[test]
+    fn an_asterisk_target_reaches_the_origin_as_a_slash() {
+        let req = HttpRequest {
+            method: "OPTIONS".to_string(),
+            path: "*".to_string(),
+            headers: vec![("Host".to_string(), "example.com".to_string())],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert!(wire.starts_with("OPTIONS / HTTP/1.1\r\n"), "{wire}");
     }
 
     /// `RequestUtilities.GetHttpMethod` forwards known methods under .NET's
