@@ -613,10 +613,7 @@ async fn handle_h2_request(
     // still waits for its END_STREAM has a body to read (and YARP reads it).
     // The END_STREAM form (a Length(0) mode kept only to forward CL: 0) has
     // nothing to read and gets no interim reply.
-    if body_mode.is_some()
-        && !body_stream.is_end_stream()
-        && http1::expects_continue(&req)
-    {
+    if body_mode.is_some() && !body_stream.is_end_stream() && http1::expects_continue(&req) {
         let informational = http::Response::builder()
             .status(100)
             .body(())
