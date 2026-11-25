@@ -2837,6 +2837,70 @@ mod tests {
         assert!(head.starts_with("GET /x HTTP/1.1\r\n"), "{head}");
     }
 
+    /// A client body that ends early is YARP's `RequestBodyClient` failure:
+    /// the proxy answers 400, not a generic 502 or a silent close.
+    #[tokio::test]
+    async fn a_short_client_body_is_a_400_request_body_client() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut rest = [0u8; 8];
+            let forwarded = sock.read(&mut rest).await.unwrap_or(0);
+            (String::from_utf8_lossy(&head).to_string(), forwarded)
+        });
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{up_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // End the request body early: the client half-closes its write side.
+        client.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut answer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{text}");
+        assert!(text.contains("RequestBodyClient:"), "{text}");
+        let _ = task.await;
+        let (head, forwarded) = fake.await.unwrap();
+        assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
+        assert_eq!(forwarded, 2, "the proxy forwarded the bytes it had");
+    }
+
     /// The plain leg forwards `Expect: 100-continue` to the origin (YARP copies
     /// the header) and starts the body once the origin answers 100.
     #[tokio::test]
