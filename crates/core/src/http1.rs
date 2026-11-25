@@ -778,7 +778,9 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                 let size_line = pump_read_chunk_line(reader, idle).await?;
                 let size =
                     parse_chunk_size_strict(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
-                pump_write(writer, &size_line, idle).await?;
+                // YARP re-chunks the decoded body: the forwarded size is
+                // canonical hex, extensions and padding are dropped.
+                pump_write(writer, format!("{size:x}").as_bytes(), idle).await?;
                 pump_write(writer, b"\r\n", idle).await?;
                 if size == 0 {
                     // Trailer section: consumed and dropped (YARP never
@@ -2416,10 +2418,11 @@ pub fn request_wire_len(req: &HttpRequest) -> u64 {
     len + "\r\n".len() as u64 + req.body.len() as u64
 }
 
-/// Relay one chunked request body with its size lines and chunk extensions,
-/// except the trailer section, which is consumed and dropped: YARP never
-/// forwards request trailers. Size and terminator lines are re-framed with
-/// CRLF (`Kestrel` accepts a bare LF, the origin expects the canonical form).
+/// Relay one chunked request body with the client's chunk boundaries, except
+/// the trailer section, which is consumed and dropped: YARP never forwards
+/// request trailers. Size lines are re-framed as canonical hex (YARP
+/// re-chunks the decoded body, so extensions and padding never reach the
+/// origin) and lines use CRLF (`Kestrel` accepts a bare LF).
 async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
@@ -2427,7 +2430,8 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     loop {
         let size_line = read_chunk_line(reader).await?;
         let size = parse_chunk_size_strict(&size_line)?;
-        write_body(writer, &size_line).await?;
+        // YARP re-chunks the decoded body: canonical hex, no extension/padding.
+        write_body(writer, format!("{size:x}").as_bytes()).await?;
         write_body(writer, b"\r\n").await?;
         if size == 0 {
             loop {
@@ -2696,17 +2700,30 @@ async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<
     }
 }
 
-/// The chunk size before an optional `;extension`: `Utf8Parser` with the `X`
-/// format accepts hex digits only (no surrounding OWS, no empty size).
+/// The chunk size line: `Utf8Parser` with the `X` format consumes the leading
+/// hex digits, then `ValidateChunkExtension` allows only SP/HTAB up to the
+/// optional `;` (anything goes after it).
 fn parse_chunk_size_strict(line: &[u8]) -> Result<usize, ()> {
-    let size_part = match line.iter().position(|&byte| byte == b';') {
-        Some(index) => &line[..index],
-        None => line,
-    };
-    if size_part.is_empty() || !size_part.iter().all(u8::is_ascii_hexdigit) {
+    let digits_end = line
+        .iter()
+        .position(|byte| !byte.is_ascii_hexdigit())
+        .unwrap_or(line.len());
+    if digits_end == 0 {
         return Err(());
     }
-    usize::from_str_radix(std::str::from_utf8(size_part).map_err(|_| ())?, 16).map_err(|_| ())
+    for &byte in &line[digits_end..] {
+        if byte == b';' {
+            break;
+        }
+        if byte != b' ' && byte != b'\t' {
+            return Err(());
+        }
+    }
+    usize::from_str_radix(
+        std::str::from_utf8(&line[..digits_end]).map_err(|_| ())?,
+        16,
+    )
+    .map_err(|_| ())
 }
 
 fn parse_chunk_size(line: &[u8]) -> Result<usize, ()> {
@@ -4625,6 +4642,14 @@ mod tests {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(&rest, b"NEXT");
+
+        // A size line with padding and an extension is canonicalised.
+        let mut reader = &b"5 ;a=b\nhello\n0\n\n"[..];
+        let mut out: Vec<u8> = Vec::new();
+        pump_request_body(&mut reader, &mut out, BodyFraming::Chunked)
+            .await
+            .unwrap();
+        assert_eq!(&out, b"5\r\nhello\r\n0\r\n\r\n");
     }
 
     /// The checked pump reports YARP's activity timeout instead of a generic
