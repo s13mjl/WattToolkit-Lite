@@ -474,8 +474,10 @@ async fn write_reject_allow<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &s
 /// The framing the client declared for its body.
 ///
 /// `Err` is the shape Kestrel rejects with 400: a `Content-Length` that is not
-/// a number, duplicate lengths (Kestrel rejects those even when they agree), or
-/// a `Transfer-Encoding` whose codings are anything but `chunked` (a Kestrel
+/// a non-negative `long` in plain digits (no sign, and nothing above
+/// `long.MaxValue` - `HeaderUtilities.TryParseNonNegativeInt64`), duplicate
+/// lengths (Kestrel rejects those even when they agree), or a
+/// `Transfer-Encoding` whose codings are anything but `chunked` (a Kestrel
 /// probe rejects `gzip`, `identity` and `chunked, gzip`). `chunked` together
 /// with a length is accepted - the transfer coding wins and the length is
 /// dropped (YARP removes the stale `Content-Length` before forwarding).
@@ -503,10 +505,17 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
     }
     match lengths.len() {
         0 => Ok(BodyFraming::None),
-        1 => lengths[0]
-            .parse::<u64>()
-            .map(BodyFraming::Length)
-            .map_err(|_| ()),
+        1 => {
+            let value = lengths[0];
+            let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+            if !digits {
+                return Err(());
+            }
+            value
+                .parse::<i64>()
+                .map(|n| BodyFraming::Length(n as u64))
+                .map_err(|_| ())
+        }
         _ => Err(()),
     }
 }
@@ -4816,6 +4825,11 @@ mod tests {
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n").await;
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n").await;
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0x4\r\n\r\n").await;
+        // `TryParseNonNegativeInt64` takes digits only, bounded by long.MaxValue.
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +4\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -4\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9223372036854775808\r\n\r\n")
+            .await;
         // The request line must be `method SP target SP version`; Kestrel rejects
         // HTTP/0.9, a malformed version token, doubled spaces and a trailing space.
         expect_400("GET / \r\nHost: example.com\r\n\r\n").await;
@@ -4830,6 +4844,42 @@ mod tests {
         expect_400("GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x01\r\n\r\n").await;
+    }
+
+    /// The accepted `Content-Length` grammar is exactly
+    /// `HeaderUtilities.TryParseNonNegativeInt64`: plain digits, no sign, and
+    /// no value above `long.MaxValue`.
+    #[test]
+    fn the_content_length_grammar_is_kestrels() {
+        let framing =
+            |value: &str| body_framing(&[("Content-Length".to_string(), value.to_string())]);
+        assert_eq!(framing("5"), Ok(BodyFraming::Length(5)));
+        assert_eq!(framing(" 5 "), Ok(BodyFraming::Length(5)));
+        assert_eq!(framing("0"), Ok(BodyFraming::Length(0)));
+        assert_eq!(framing("007"), Ok(BodyFraming::Length(7)));
+        assert_eq!(
+            framing("9223372036854775807"),
+            Ok(BodyFraming::Length(i64::MAX as u64))
+        );
+        for rejected in [
+            "",
+            "+5",
+            "-5",
+            "5 5",
+            "5.0",
+            "0x5",
+            "9223372036854775808",
+            "18446744073709551615",
+            "99999999999999999999",
+        ] {
+            assert!(framing(rejected).is_err(), "{rejected:?} was accepted");
+        }
+        // Equal duplicates are still a 400 in Kestrel.
+        assert!(body_framing(&[
+            ("Content-Length".to_string(), "5".to_string()),
+            ("Content-Length".to_string(), "5".to_string()),
+        ])
+        .is_err());
     }
 
     /// Kestrel skips any run of spaces between the target and the version, so
