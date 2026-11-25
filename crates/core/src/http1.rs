@@ -5689,7 +5689,11 @@ mod tests {
         let host = "example.com";
         let exact = 8 * 1024 - ("GET".len() + 5 + host.len());
         assert!(!h2_request_line_too_long("GET", host, &"/".repeat(exact)));
-        assert!(h2_request_line_too_long("GET", host, &"/".repeat(exact + 1)));
+        assert!(h2_request_line_too_long(
+            "GET",
+            host,
+            &"/".repeat(exact + 1)
+        ));
     }
 
     /// Content headers follow the request group (Kestrel's known order then the
