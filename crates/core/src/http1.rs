@@ -131,7 +131,7 @@ pub enum BodyFraming {
 pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
-    read_request_head_inner(stream, true).await
+    read_request_head_inner(stream, true, HeadReject::Kestrel).await
 }
 
 /// Like [`read_request_head`], but never answers `Expect: 100-continue`. The
@@ -141,12 +141,47 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 pub async fn read_request_head_without_100<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
-    read_request_head_inner(stream, false).await
+    read_request_head_inner(stream, false, HeadReject::Kestrel).await
+}
+
+/// How a head this reader cannot parse is answered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadReject {
+    /// The request reached Kestrel's HTTP pipeline: the status-bearing answer
+    /// Kestrel writes (414/431/408/505/400, `Date` and connection headers
+    /// included).
+    Kestrel,
+    /// The proxy port's first request: `HttpProxyMiddleware` parses it with
+    /// `HttpParser` and answers **any** parse exception with a bare
+    /// `HTTP/1.1 400 Bad Request\r\n\r\n` before Kestrel ever sees the bytes,
+    /// then lets the connection close. Semantic checks that Kestrel would make
+    /// after the rewind (Host rules, framing, absolute-form authority) keep
+    /// their Kestrel answer.
+    ProxyBare,
+}
+
+/// The proxy port's first request (the original `HttpProxyMiddleware`).
+pub async fn read_proxy_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+) -> Option<(HttpRequest, BodyFraming, bool)> {
+    read_request_head_inner(stream, false, HeadReject::ProxyBare).await
+}
+
+/// Answer a request-line or header *syntax* failure (`HttpParser` rejecting the
+/// bytes) in the style of the listener that owns the connection.
+async fn reject_parse<S: AsyncWriteExt + Unpin>(stream: &mut S, reject: HeadReject, status: &str) {
+    if reject == HeadReject::ProxyBare {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        let _ = stream.flush().await;
+    } else {
+        write_reject(stream, status).await;
+    }
 }
 
 async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     send_100: bool,
+    reject: HeadReject,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
     // `MaxRequestLineSize`: the request line, CRLF included, must fit here.
     const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
@@ -224,13 +259,13 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         .unwrap_or(buf.len());
     let line = &buf[..line_end];
     let Some(space) = line.iter().position(|&b| b == b' ') else {
-        write_reject(stream, "400 Bad Request").await;
+        reject_parse(stream, reject, "400 Bad Request").await;
         return None;
     };
     let method_bytes = &line[..space];
     let rest = &line[space + 1..];
     let Some(&first) = rest.first() else {
-        write_reject(stream, "400 Bad Request").await;
+        reject_parse(stream, reject, "400 Bad Request").await;
         return None;
     };
     // Kestrel rejects an empty target and one whose first byte is a space, '?'
@@ -241,7 +276,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         || first == b'?'
         || first == b'%'
     {
-        write_reject(stream, "400 Bad Request").await;
+        reject_parse(stream, reject, "400 Bad Request").await;
         return None;
     }
     let target_end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
@@ -282,13 +317,15 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         version_start += 1;
     }
     if version_start == target_end || version_start == rest.len() {
-        write_reject(stream, "400 Bad Request").await;
+        reject_parse(stream, reject, "400 Bad Request").await;
         return None;
     }
     let version = std::str::from_utf8(&rest[version_start..]).unwrap_or("");
     if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
         // A syntactically valid but unsupported version is Kestrel's 505; a
         // malformed version token stays a 400 (both confirmed with a probe).
+        // `HttpParser` rejects either while parsing, so the proxy port's bare
+        // 400 replaces both there.
         let well_formed = version.strip_prefix("HTTP/").is_some_and(|rest| {
             let mut parts = rest.split('.');
             matches!(
@@ -300,8 +337,9 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                         && minor.bytes().all(|b| b.is_ascii_digit())
             )
         });
-        write_reject(
+        reject_parse(
             stream,
+            reject,
             if well_formed {
                 "505 HTTP Version Not Supported"
             } else {
@@ -336,11 +374,11 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         // Obs-fold (a header line starting with SP/HTAB) is rejected outright by
         // Kestrel; treating it as a new header would smuggle one past endpoints.
         if line.starts_with(' ') || line.starts_with('\t') {
-            write_reject(stream, "400 Bad Request").await;
+            reject_parse(stream, reject, "400 Bad Request").await;
             return None;
         }
         let Some((name, value)) = line.split_once(':') else {
-            write_reject(stream, "400 Bad Request").await;
+            reject_parse(stream, reject, "400 Bad Request").await;
             return None;
         };
         // No whitespace before the colon, no empty or non-token header names, no
@@ -349,7 +387,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             || !name.bytes().all(is_token_byte)
             || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
         {
-            write_reject(stream, "400 Bad Request").await;
+            reject_parse(stream, reject, "400 Bad Request").await;
             return None;
         }
         if name.eq_ignore_ascii_case("Host") {
@@ -4932,6 +4970,41 @@ mod tests {
             .unwrap();
         let (req, _, _) = task.await.unwrap().unwrap();
         assert_eq!(req.method, "CONNECT");
+    }
+
+    /// The proxy port's first request: `HttpProxyMiddleware` answers a parse
+    /// exception with a header-less 400, while a semantic failure Kestrel would
+    /// make after the input rewind keeps Kestrel's answer.
+    #[tokio::test]
+    async fn a_proxy_head_parse_failure_is_a_bare_400() {
+        for head in [
+            "GARBAGE\r\n\r\n",
+            "GET / HTTP/9.9\r\nHost: x\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: x\r\nBad Name: y\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&answer),
+                "HTTP/1.1 400 Bad Request\r\n\r\n",
+                "{head}"
+            );
+            assert!(task.await.unwrap().is_none());
+        }
+        // Missing Host reaches Kestrel's pipeline (the middleware only peeks),
+        // so its answer carries Kestrel's headers.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("Content-Length: 0"), "{text}");
+        assert!(task.await.unwrap().is_none());
     }
 
     /// The accepted request `Content-Length` grammar is exactly Kestrel's

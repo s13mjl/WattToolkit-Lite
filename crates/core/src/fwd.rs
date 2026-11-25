@@ -357,7 +357,9 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
     loop {
         // Kestrel answers `Expect: 100-continue` when the application starts
         // reading the body; the forwarding leg does that in `transmit_http`.
-        let (req, framing, http10) = match http1::read_request_head_without_100(&mut tcp).await {
+        // This is the proxy port's first request: its parse failures are the
+        // bare 400 of `HttpProxyMiddleware`, not Kestrel's.
+        let (req, framing, http10) = match http1::read_proxy_request_head(&mut tcp).await {
             Some(parts) => parts,
             None => return Ok(()),
         };
