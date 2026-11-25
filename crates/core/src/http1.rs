@@ -1777,13 +1777,21 @@ pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
         || head.status == 204
         || head.status == 205
         || head.status == 304;
+    let transfer_encoding = head
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
     let chunked = head.headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
     });
-    let content_length = head
-        .headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Length"));
+    // `HttpTransformer.TransformResponseAsync` removes the copied
+    // `Content-Length` whenever the origin sent any `Transfer-Encoding`, so a
+    // non-chunked coding leaves the body close-delimited.
+    let content_length = !transfer_encoding
+        && head
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Length"));
     bodyless || chunked || content_length
 }
 
@@ -1944,11 +1952,20 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         || head.status == 205
         || head.status == 304;
     let bodyless = request_method.eq_ignore_ascii_case("HEAD") || status_bodyless;
-    let content_length: Option<usize> = head
+    let transfer_encoding = head
         .headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .and_then(|(_, v)| v.trim().parse().ok());
+        .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
+    // With any transfer coding the copied `Content-Length` is dropped and the
+    // body is close-delimited; on `chunked` the framing comes from the chunks.
+    let content_length: Option<usize> = if transfer_encoding {
+        None
+    } else {
+        head.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+            .and_then(|(_, v)| v.trim().parse().ok())
+    };
     let chunked = head.headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
     });
@@ -1987,22 +2004,19 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
         .map(|(_, v)| v.as_str());
-    let zero_or_no_length = first_content_length.is_none_or(|v| v.trim() == "0");
     let mut keep_content_length: Option<&str> = None;
-    if !chunked {
+    if !transfer_encoding {
         if let Some(value) = first_content_length {
             if !(drops_zero_content_length(head.status) && value.trim() == "0") {
                 keep_content_length = Some(value);
             }
         }
     }
-    // Kestrel requires `Content-Length: 0` on 205; a zero value was removed
-    // above (or by the origin not sending one), so it is re-added here. The
-    // auto-set is skipped for HEAD (`CanAutoSet...` requires a non-HEAD
-    // method).
+    // Kestrel requires `Content-Length: 0` on 205; the value was dropped above
+    // (zero, transfer coding, or absent), so it is re-added here. The auto-set
+    // is skipped for HEAD (`CanAutoSet...` requires a non-HEAD method).
     if head.status == 205
         && keep_content_length.is_none()
-        && zero_or_no_length
         && !request_method.eq_ignore_ascii_case("HEAD")
     {
         keep_content_length = Some("0");
@@ -3783,6 +3797,62 @@ mod tests {
         let text = String::from_utf8_lossy(&writer);
         assert!(text.starts_with("HTTP/1.1 205 "), "{text}");
         assert!(!text.to_lowercase().contains("content-length"), "{text}");
+    }
+
+    /// Any origin `Transfer-Encoding` makes YARP drop the copied
+    /// `Content-Length`; the app then has no length and Kestrel re-chunks the
+    /// close-delimited body for an HTTP/1.1 client (and closes for 1.0).
+    #[tokio::test]
+    async fn a_non_chunked_transfer_coding_drops_the_length_and_close_delimits() {
+        let head = response_head(
+            200,
+            &[("Transfer-Encoding", "gzip"), ("Content-Length", "100")],
+        );
+        let mut reader: &[u8] = b"hello";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(!text.to_lowercase().contains("content-length"), "{text}");
+        assert!(
+            !text.to_lowercase().contains("transfer-encoding: gzip"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("5\r\nhello\r\n0\r\n\r\n"), "{text}");
+
+        let mut reader: &[u8] = b"hello";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", true, false)
+                .await
+                .unwrap();
+        assert!(!keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+        assert!(!text.to_lowercase().contains("content-length"), "{text}");
+        assert!(text.ends_with("\r\n\r\nhello"), "{text}");
+
+        // The 205 auto-length applies even when the origin's length was dropped
+        // because of the transfer coding.
+        let head205 = response_head(
+            205,
+            &[("Transfer-Encoding", "gzip"), ("Content-Length", "5")],
+        );
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        stream_response_body(&mut reader, &mut writer, &head205, "GET")
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
     }
 
     /// A bodyless status never carries chunk framing, even if the origin sent a
