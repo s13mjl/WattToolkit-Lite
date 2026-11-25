@@ -465,14 +465,23 @@ async fn handle_h2_request(
             headers.push(("Host".to_string(), authority.clone()));
         }
     }
+    // Every decoded header goes through Kestrel's `HttpRequestHeaders.Append`,
+    // so a malformed or duplicated `Content-Length` aborts the header block
+    // before any routing happens: the exception surfaces as a connection error
+    // with PROTOCOL_ERROR. The grammar is `AppendContentLength`
+    // (`Utf8Parser`, no OWS trimming on the h2 path); this handler can only
+    // answer with a stream reset.
+    let content_length = match h2_content_length(&headers) {
+        Ok(value) => value,
+        Err(()) => {
+            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(());
+        }
+    };
     // The body is no longer assembled here: its DATA frames are pumped to the
     // upstream by `pump_stream_body`. A declared length is forwarded as is,
     // otherwise the body is re-chunked, which is what YARP sends when it
     // forwards an HTTP/2 request to an HTTP/1.1 origin.
-    let content_length = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok());
     let body_mode = if body_stream.is_end_stream() {
         None
     } else {
@@ -736,6 +745,24 @@ async fn send_h2_response_head(
         .send_response(response, bodyless)
         .map_err(|e| e.to_string())?;
     Ok(if bodyless { None } else { Some(send) })
+}
+
+/// The `Content-Length` an HTTP/2 request declared, validated the way Kestrel's
+/// header block decoder does: each field value is handed to
+/// `AppendContentLength` verbatim (the h2 path does not trim OWS), the grammar
+/// is [`http1::inbound_content_length`], and a second field is
+/// `MultipleContentLengths`. `Err` is a header-block failure.
+fn h2_content_length(headers: &[(String, String)]) -> Result<Option<u64>, ()> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    match values.as_slice() {
+        [] => Ok(None),
+        [value] => http1::inbound_content_length(value).map(Some).ok_or(()),
+        _ => Err(()),
+    }
 }
 
 /// YARP copies trailing headers with the same `_headersToExclude` set as the
@@ -3286,6 +3313,28 @@ mod tests {
         assert!(!h2_trailer_allowed("alt-svc"));
         assert!(h2_trailer_allowed("grpc-status"));
         assert!(h2_trailer_allowed("X-Trailer"));
+    }
+
+    /// The h2 `Content-Length` check mirrors Kestrel's `AppendContentLength`
+    /// over the raw field value: no OWS trimming, signs allowed but never a
+    /// negative length, one field only.
+    #[test]
+    fn an_h2_content_length_follows_kestrels_append() {
+        let head = |value: &str| vec![("Content-Length".to_string(), value.to_string())];
+        assert_eq!(h2_content_length(&[]), Ok(None));
+        assert_eq!(h2_content_length(&head("5")), Ok(Some(5)));
+        assert_eq!(h2_content_length(&head("+5")), Ok(Some(5)));
+        assert_eq!(h2_content_length(&head("-0")), Ok(Some(0)));
+        for rejected in ["", "abc", "-5", " 5", "5 ", "5,5", "9223372036854775808"] {
+            assert_eq!(h2_content_length(&head(rejected)), Err(()), "{rejected:?}");
+        }
+        assert_eq!(
+            h2_content_length(&[
+                ("Content-Length".to_string(), "5".to_string()),
+                ("Content-Length".to_string(), "5".to_string()),
+            ]),
+            Err(())
+        );
     }
 
     /// `@ipaddress` is expanded per endpoint (`WithIPAddress`), inside longer

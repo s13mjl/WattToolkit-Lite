@@ -349,7 +349,14 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         if name.eq_ignore_ascii_case("Host") {
             hosts += 1;
         }
-        headers.push((name.to_string(), value.trim().to_string()));
+        // Kestrel's parser trims only SP/HTAB from a value; other Unicode
+        // whitespace stays part of it (and would make a Content-Length invalid).
+        headers.push((
+            name.to_string(),
+            value
+                .trim_matches(|c: char| c == ' ' || c == '\t')
+                .to_string(),
+        ));
     }
     // Kestrel keeps a single `Host` value; duplicate Host headers are a 400.
     if hosts > 1 {
@@ -471,27 +478,49 @@ async fn write_reject_allow<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &s
     let _ = stream.flush().await;
 }
 
+/// The grammar Kestrel's request parser accepts for `Content-Length`: its
+/// `AppendContentLength` calls `Utf8Parser.TryParse` with the default format
+/// (an optional `+`/`-` sign, one or more ASCII digits, the whole value
+/// consumed, within `long`) and then rejects a negative result. `-0` parses to
+/// zero and is accepted. The caller hands the value over with HTTP/1 OWS
+/// already trimmed, exactly the span Kestrel's parser passes in.
+pub(crate) fn inbound_content_length(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    let digits = match bytes.first() {
+        Some(b'+') | Some(b'-') => &bytes[1..],
+        _ => bytes,
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let parsed: i64 = value.parse().ok()?;
+    if parsed < 0 {
+        return None;
+    }
+    Some(parsed as u64)
+}
+
 /// The framing the client declared for its body.
 ///
-/// `Err` is the shape Kestrel rejects with 400: a `Content-Length` that is not
-/// a non-negative `long` in plain digits (no sign, and nothing above
-/// `long.MaxValue` - `HeaderUtilities.TryParseNonNegativeInt64`), duplicate
-/// lengths (Kestrel rejects those even when they agree), or a
-/// `Transfer-Encoding` whose codings are anything but `chunked` (a Kestrel
-/// probe rejects `gzip`, `identity` and `chunked, gzip`). `chunked` together
-/// with a length is accepted - the transfer coding wins and the length is
-/// dropped (YARP removes the stale `Content-Length` before forwarding).
+/// `Err` is the shape Kestrel rejects with 400: a `Content-Length` that
+/// `Utf8Parser`/`AppendContentLength` rejects (see [`inbound_content_length`]),
+/// duplicate lengths (Kestrel throws `MultipleContentLengths` even when they
+/// agree), or a `Transfer-Encoding` whose codings are anything but `chunked`
+/// (a Kestrel probe rejects `gzip`, `identity` and `chunked, gzip`). `chunked`
+/// together with a length is accepted - the transfer coding wins and the
+/// length is dropped (YARP removes the stale `Content-Length` before
+/// forwarding).
 fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
     let codings: Vec<&str> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
         .flat_map(|(_, v)| v.split(','))
-        .map(str::trim)
+        .map(|v| v.trim_matches(|c: char| c == ' ' || c == '\t'))
         .collect();
     let lengths: Vec<&str> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .map(|(_, v)| v.trim())
+        .map(|(_, v)| v.trim_matches(|c: char| c == ' ' || c == '\t'))
         .collect();
     if !codings.is_empty() {
         return if codings
@@ -505,17 +534,9 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
     }
     match lengths.len() {
         0 => Ok(BodyFraming::None),
-        1 => {
-            let value = lengths[0];
-            let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-            if !digits {
-                return Err(());
-            }
-            value
-                .parse::<i64>()
-                .map(|n| BodyFraming::Length(n as u64))
-                .map_err(|_| ())
-        }
+        1 => inbound_content_length(lengths[0])
+            .map(BodyFraming::Length)
+            .ok_or(()),
         _ => Err(()),
     }
 }
@@ -1441,7 +1462,13 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
         {
             return None;
         }
-        headers.push((name.to_string(), value.trim().to_string()));
+        // SocketsHttpHandler's parser trims only SP/HTAB, like Kestrel's.
+        headers.push((
+            name.to_string(),
+            value
+                .trim_matches(|c: char| c == ' ' || c == '\t')
+                .to_string(),
+        ));
     }
     Some(ResponseHead {
         status,
@@ -4825,9 +4852,10 @@ mod tests {
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n").await;
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n").await;
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0x4\r\n\r\n").await;
-        // `TryParseNonNegativeInt64` takes digits only, bounded by long.MaxValue.
-        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +4\r\n\r\n").await;
+        // `AppendContentLength` takes one `Utf8Parser` long (a sign is allowed,
+        // a negative result is not) and rejects a second length header.
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -4\r\n\r\n").await;
+        expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\n").await;
         expect_400("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9223372036854775808\r\n\r\n")
             .await;
         // The request line must be `method SP target SP version`; Kestrel rejects
@@ -4846,9 +4874,10 @@ mod tests {
         expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x01\r\n\r\n").await;
     }
 
-    /// The accepted `Content-Length` grammar is exactly
-    /// `HeaderUtilities.TryParseNonNegativeInt64`: plain digits, no sign, and
-    /// no value above `long.MaxValue`.
+    /// The accepted request `Content-Length` grammar is exactly Kestrel's
+    /// `AppendContentLength`: `Utf8Parser` with the default format (an optional
+    /// sign, ASCII digits, whole value consumed, within `long`) and then a
+    /// non-negative check.
     #[test]
     fn the_content_length_grammar_is_kestrels() {
         let framing =
@@ -4857,24 +4886,31 @@ mod tests {
         assert_eq!(framing(" 5 "), Ok(BodyFraming::Length(5)));
         assert_eq!(framing("0"), Ok(BodyFraming::Length(0)));
         assert_eq!(framing("007"), Ok(BodyFraming::Length(7)));
+        assert_eq!(framing("+5"), Ok(BodyFraming::Length(5)));
+        assert_eq!(framing("+0"), Ok(BodyFraming::Length(0)));
+        // `Utf8Parser` parses `-0` to zero and the `< 0` check lets it through.
+        assert_eq!(framing("-0"), Ok(BodyFraming::Length(0)));
         assert_eq!(
             framing("9223372036854775807"),
             Ok(BodyFraming::Length(i64::MAX as u64))
         );
         for rejected in [
             "",
-            "+5",
+            "+",
+            "-",
             "-5",
+            "++5",
             "5 5",
             "5.0",
             "0x5",
+            "5,5",
             "9223372036854775808",
             "18446744073709551615",
             "99999999999999999999",
         ] {
             assert!(framing(rejected).is_err(), "{rejected:?} was accepted");
         }
-        // Equal duplicates are still a 400 in Kestrel.
+        // A second header is `MultipleContentLengths`, even with equal values.
         assert!(body_framing(&[
             ("Content-Length".to_string(), "5".to_string()),
             ("Content-Length".to_string(), "5".to_string()),
