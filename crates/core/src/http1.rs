@@ -1504,14 +1504,15 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
         let line = &buf[..line_end];
         line.strip_suffix(b"\r").unwrap_or(line)
     };
-    // .NET's response parser only accepts an HTTP/1.0 or HTTP/1.1 status line
-    // with a three-digit status code; anything else is a response failure, not a
-    // response to relay.
+    // `ParseStatusLineCore` expects a response version of the form `HTTP/1.X`
+    // with X a single digit (1.2…1.9 included); any other version token is an
+    // invalid response.
     let space = status_line.iter().position(|&b| b == b' ')?;
     let (version, rest) = (&status_line[..space], &status_line[space + 1..]);
-    if version != b"HTTP/1.1" && version != b"HTTP/1.0" {
+    if version.len() != 8 || &version[..7] != b"HTTP/1." || !version[7].is_ascii_digit() {
         return None;
     }
+    let http10 = version[7] == b'0';
     let (code, reason) = match rest.iter().position(|&b| b == b' ') {
         Some(index) => (&rest[..index], latin1(&rest[index + 1..])),
         None => (rest, String::new()),
@@ -1566,7 +1567,7 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
         status,
         reason,
         headers,
-        http10: version == b"HTTP/1.0",
+        http10,
     })
 }
 
@@ -4934,6 +4935,31 @@ mod tests {
                 "{wire:?}"
             );
         }
+    }
+
+    /// `ParseStatusLineCore` accepts a response version of the form
+    /// `HTTP/1.X` for any single-digit X.
+    #[tokio::test]
+    async fn a_response_version_accepts_any_1x_minor() {
+        let mut reader = &b"HTTP/1.5 200 OK\r\nContent-Length: 0\r\n\r\n"[..];
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(head.status, 200);
+        assert!(!head.http10);
+
+        let mut reader = &b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"[..];
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(head.http10);
+
+        let mut reader = &b"HTTP/1.x 200 OK\r\n\r\n"[..];
+        assert!(
+            read_response_head(&mut reader, std::time::Duration::from_secs(5))
+                .await
+                .is_none()
+        );
     }
 
     /// `ParseHeadersCore` unfolds obsolete folding by replacing the CRLF with
