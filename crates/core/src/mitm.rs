@@ -5339,5 +5339,19 @@ mod tests {
             text.contains("\r\nTransfer-Encoding: chunked\r\n"),
             "{text}"
         );
+        // `HttpMethods.IsConnect` is case-insensitive, so a custom-spelled
+        // method throws too (the message keeps the client's spelling); an
+        // origin-form target keeps the request line legal for Kestrel, and the
+        // connection stays usable after the refused request.
+        tls.write_all(b"connect /x HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, Some(b"0\r\n\r\n")).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(
+            text.contains("RequestCreation:Unsupported request method 'connect'."),
+            "{text}"
+        );
     }
 }
