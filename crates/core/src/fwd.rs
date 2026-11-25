@@ -2797,6 +2797,46 @@ mod tests {
         assert!(head.starts_with("GET /pac HTTP/1.1\r\n"), "{head}");
     }
 
+    /// A chunked origin response reaches the client re-chunked, without the
+    /// origin's chunk extensions or trailer fields (Kestrel's h1 output has no
+    /// response-trailer feature, so YARP hands it the decoded body).
+    #[tokio::test]
+    async fn a_chunked_upstream_response_is_rechunked_for_the_client() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nWiki\r\n5;x=y\r\npedia\r\n0\r\nX-T: 1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+
+        let answer = proxy_answer(&format!("GET http://127.0.0.1:{up_port}/x HTTP/1.1")).await;
+        assert!(
+            answer.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{answer}"
+        );
+        assert!(
+            answer.ends_with("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),
+            "{answer}"
+        );
+        assert!(!answer.contains("x=y"), "{answer}");
+        assert!(!answer.contains("X-T"), "{answer}");
+        let head = fake.await.unwrap();
+        assert!(head.starts_with("GET /x HTTP/1.1\r\n"), "{head}");
+    }
+
     /// The plain leg forwards `Expect: 100-continue` to the origin (YARP copies
     /// the header) and starts the body once the origin answers 100.
     #[tokio::test]
