@@ -730,6 +730,11 @@ enum UpstreamFailure {
     /// The activity window elapsed while the request body was copied; the
     /// client body is still unread, so the connection cannot be reused.
     BodyTimedOut,
+    /// Reading the client body failed (400, `RequestBodyClient`).
+    BodyClientFailed,
+    /// Writing the request body to the origin failed (502,
+    /// `RequestBodyDestination`).
+    BodyUpstreamFailed,
 }
 
 /// Why the exchange on an established connection failed. Both variants end the
@@ -746,6 +751,11 @@ enum AttemptFailure {
     /// The same activity window elapsed while the request body was being
     /// copied; the body is still on the client stream.
     BodyTimedOut,
+    /// Reading the client's request body failed (YARP `RequestBodyClient`).
+    BodyClientFailed,
+    /// Writing the request body to the origin failed (YARP
+    /// `RequestBodyDestination`).
+    BodyUpstreamFailed,
 }
 
 /// Whether the request is safe to put on a *reused* pooled connection.
@@ -1258,7 +1268,8 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
             {
                 Ok(()) => Ok(()),
                 Err(http1::PumpFailure::TimedOut) => Err(AttemptFailure::BodyTimedOut),
-                Err(http1::PumpFailure::Failed) => Err(AttemptFailure::Write),
+                Err(http1::PumpFailure::ClientFailed) => Err(AttemptFailure::BodyClientFailed),
+                Err(http1::PumpFailure::UpstreamFailed) => Err(AttemptFailure::BodyUpstreamFailed),
             },
             BodySource::H2 { mode, reader } => {
                 match http1::pump_stream_body_checked(
@@ -1271,7 +1282,10 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 {
                     Ok(()) => Ok(()),
                     Err(http1::PumpFailure::TimedOut) => Err(AttemptFailure::BodyTimedOut),
-                    Err(http1::PumpFailure::Failed) => Err(AttemptFailure::Write),
+                    Err(http1::PumpFailure::ClientFailed) => Err(AttemptFailure::BodyClientFailed),
+                    Err(http1::PumpFailure::UpstreamFailed) => {
+                        Err(AttemptFailure::BodyUpstreamFailed)
+                    }
                 }
             }
         },
@@ -1459,6 +1473,8 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
                     AttemptFailure::TooLarge => UpstreamFailure::TooLarge,
                     AttemptFailure::TimedOut => UpstreamFailure::TimedOut,
                     AttemptFailure::BodyTimedOut => UpstreamFailure::BodyTimedOut,
+                    AttemptFailure::BodyClientFailed => UpstreamFailure::BodyClientFailed,
+                    AttemptFailure::BodyUpstreamFailed => UpstreamFailure::BodyUpstreamFailed,
                     _ => UpstreamFailure::NoResponse,
                 });
             }
@@ -1832,6 +1848,50 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     ));
                     return keep;
                 }
+                // A body copy that failed (not the activity window) is YARP's
+                // `RequestBodyClient` (400) or `RequestBodyDestination` (502);
+                // the body state is unknown, so the client connection closes.
+                if matches!(
+                    failure,
+                    AttemptFailure::BodyClientFailed | AttemptFailure::BodyUpstreamFailed
+                ) {
+                    let (status, reason, error) =
+                        if matches!(failure, AttemptFailure::BodyClientFailed) {
+                            (400, "Bad Request", http1::ForwarderError::RequestBodyClient)
+                        } else {
+                            (
+                                502,
+                                "Bad Gateway",
+                                http1::ForwarderError::RequestBodyDestination,
+                            )
+                        };
+                    let keep = write_forwarder_error_status(
+                        write_half,
+                        status,
+                        reason,
+                        error,
+                        http1::REQUEST_BODY_FAILED_MESSAGE,
+                        crate::fwd::allow_private_network(req),
+                        http10,
+                        true,
+                        false,
+                        req.method.eq_ignore_ascii_case("HEAD"),
+                    )
+                    .await;
+                    rt.send_log(format!(
+                        "{}\n{}",
+                        crate::fwd::request_log_line(
+                            &req.method,
+                            "https",
+                            client_host(req, host),
+                            &req.path,
+                            status,
+                            started.elapsed(),
+                        ),
+                        http1::REQUEST_BODY_FAILED_MESSAGE,
+                    ));
+                    return keep;
+                }
                 rt.send_log(format!(
                     "[MITM] reused upstream for {host} failed: {failure:?}; dialling again"
                 ));
@@ -2071,7 +2131,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         | Err(UpstreamFailure::TooLarge)
         | Err(UpstreamFailure::TimedOut) => true,
         // The copy stopped mid-body: the rest is still on the client stream.
-        Err(UpstreamFailure::BodyTimedOut) => false,
+        Err(UpstreamFailure::BodyTimedOut)
+        | Err(UpstreamFailure::BodyClientFailed)
+        | Err(UpstreamFailure::BodyUpstreamFailed) => false,
         Err(UpstreamFailure::Connect) => match &body {
             BodySource::Streamed(framing) => http1::drain_request_body(write_half, Some(*framing))
                 .await
@@ -2145,6 +2207,16 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     http1::ForwarderError::RequestTimedOut,
                     http1::REQUEST_TIMED_OUT_MESSAGE.to_string(),
                 ),
+                UpstreamFailure::BodyClientFailed => (
+                    400,
+                    http1::ForwarderError::RequestBodyClient,
+                    http1::REQUEST_BODY_FAILED_MESSAGE.to_string(),
+                ),
+                UpstreamFailure::BodyUpstreamFailed => (
+                    502,
+                    http1::ForwarderError::RequestBodyDestination,
+                    http1::REQUEST_BODY_FAILED_MESSAGE.to_string(),
+                ),
                 _ => (
                     502,
                     http1::ForwarderError::Request,
@@ -2156,10 +2228,10 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             let keep = write_forwarder_error_status(
                 write_half,
                 status,
-                if status == 504 {
-                    "Gateway Timeout"
-                } else {
-                    "Bad Gateway"
+                match status {
+                    504 => "Gateway Timeout",
+                    400 => "Bad Request",
+                    _ => "Bad Gateway",
                 },
                 error,
                 &message,

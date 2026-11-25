@@ -5228,6 +5228,73 @@ async fn send_forwarder_error_status(
     http1::forwarder_error_keeps_alive(http10, client_close, bodyless)
 }
 
+/// Answer a request whose body copy failed: the status YARP reports for that
+/// failure, `HandleErrorAsync`'s body, and the client connection closed because
+/// its body was not consumed.
+#[allow(clippy::too_many_arguments)]
+async fn answer_pump_failure(
+    tcp: &mut TcpStream,
+    rt: &FwdRuntime,
+    req2: &http1::HttpRequest,
+    host: &str,
+    method: &str,
+    scheme: &str,
+    started: std::time::Instant,
+    http10: bool,
+    failure: http1::PumpFailure,
+) -> TransmitOutcome {
+    let (status, reason, error, message) = match failure {
+        http1::PumpFailure::TimedOut => (
+            504,
+            "Gateway Timeout",
+            http1::ForwarderError::RequestTimedOut,
+            http1::REQUEST_TIMED_OUT_MESSAGE,
+        ),
+        http1::PumpFailure::ClientFailed => (
+            400,
+            "Bad Request",
+            http1::ForwarderError::RequestBodyClient,
+            http1::REQUEST_BODY_FAILED_MESSAGE,
+        ),
+        http1::PumpFailure::UpstreamFailed => (
+            502,
+            "Bad Gateway",
+            http1::ForwarderError::RequestBodyDestination,
+            http1::REQUEST_BODY_FAILED_MESSAGE,
+        ),
+    };
+    let keep = send_forwarder_error_status(
+        tcp,
+        status,
+        reason,
+        error,
+        message,
+        allow_private_network(req2),
+        http10,
+        true,
+        false,
+        method.eq_ignore_ascii_case("HEAD"),
+    )
+    .await;
+    let _ = tcp.flush().await;
+    rt.send_log(format!(
+        "{}\n{}",
+        request_log_line(
+            method,
+            scheme,
+            req2.header("Host").unwrap_or(host),
+            &req2.path,
+            status,
+            started.elapsed(),
+        ),
+        message,
+    ));
+    TransmitOutcome::Done {
+        keep,
+        reusable: false,
+    }
+}
+
 /// Dial one plain upstream for `host:port`, including the unmatched-host
 /// fallbacks, so a retry after a stale pooled connection follows the same
 /// rules as the first attempt.
@@ -5662,46 +5729,20 @@ where
             }
         } else if let Some(framing) = streamed {
             // Each read/write may stall for YARP's 100 s `ActivityTimeout`; the
-            // copy itself has no overall bound.
+            // copy itself has no overall bound. Any pump failure ends this
+            // request: a timeout is `RequestTimedOut` (504), a client read
+            // failure `RequestBodyClient` (400), an origin write failure
+            // `RequestBodyDestination` (502).
             match http1::pump_request_body_checked(tcp, upstream, framing, http1::BODY_IDLE_TIMEOUT)
                 .await
             {
                 Ok(()) => {}
-                Err(http1::PumpFailure::TimedOut) => {
-                    // The activity window is `RequestTimedOut` (504); the
-                    // unread client body closes the connection.
-                    let keep = send_forwarder_error_status(
-                        tcp,
-                        504,
-                        "Gateway Timeout",
-                        http1::ForwarderError::RequestTimedOut,
-                        http1::REQUEST_TIMED_OUT_MESSAGE,
-                        allow_private_network(req2),
-                        http10,
-                        true,
-                        false,
-                        method.eq_ignore_ascii_case("HEAD"),
+                Err(failure) => {
+                    return Ok(answer_pump_failure(
+                        tcp, rt, req2, host, method, scheme, started, http10, failure,
                     )
-                    .await;
-                    let _ = tcp.flush().await;
-                    rt.send_log(format!(
-                        "{}\n{}",
-                        request_log_line(
-                            method,
-                            scheme,
-                            req2.header("Host").unwrap_or(host),
-                            &req2.path,
-                            504,
-                            started.elapsed(),
-                        ),
-                        http1::REQUEST_TIMED_OUT_MESSAGE,
-                    ));
-                    return Ok(TransmitOutcome::Done {
-                        keep,
-                        reusable: false,
-                    });
+                    .await)
                 }
-                Err(http1::PumpFailure::Failed) => return Ok(TransmitOutcome::ClientBroken),
             }
             if upstream.flush().await.is_err() {
                 return Ok(TransmitOutcome::ClientBroken);

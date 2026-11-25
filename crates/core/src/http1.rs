@@ -574,12 +574,14 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
 }
 
 /// Why the request-body pump stopped. A copy that moves no bytes for the
-/// activity timeout is YARP's `RequestTimedOut` (504); every other transport
-/// failure stays a generic send/body failure.
+/// activity timeout is YARP's `RequestTimedOut` (504); a failure reading the
+/// client body is `RequestBodyClient` (400) and a failure writing the origin
+/// is `RequestBodyDestination` (502).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PumpFailure {
     TimedOut,
-    Failed,
+    ClientFailed,
+    UpstreamFailed,
 }
 
 async fn pump_read<R: AsyncReadExt + Unpin>(
@@ -589,7 +591,7 @@ async fn pump_read<R: AsyncReadExt + Unpin>(
 ) -> Result<usize, PumpFailure> {
     match tokio::time::timeout(idle, reader.read(buf)).await {
         Err(_) => Err(PumpFailure::TimedOut),
-        Ok(Err(_)) => Err(PumpFailure::Failed),
+        Ok(Err(_)) => Err(PumpFailure::ClientFailed),
         Ok(Ok(n)) => Ok(n),
     }
 }
@@ -603,8 +605,8 @@ async fn pump_write<W: AsyncWriteExt + Unpin>(
     while !rest.is_empty() {
         match tokio::time::timeout(idle, writer.write(rest)).await {
             Err(_) => return Err(PumpFailure::TimedOut),
-            Ok(Err(_)) => return Err(PumpFailure::Failed),
-            Ok(Ok(0)) => return Err(PumpFailure::Failed),
+            Ok(Err(_)) => return Err(PumpFailure::UpstreamFailed),
+            Ok(Ok(0)) => return Err(PumpFailure::UpstreamFailed),
             Ok(Ok(n)) => rest = &rest[n..],
         }
     }
@@ -620,7 +622,7 @@ async fn pump_read_full<R: AsyncReadExt + Unpin>(
     while offset < buf.len() {
         let n = pump_read(reader, &mut buf[offset..], idle).await?;
         if n == 0 {
-            return Err(PumpFailure::Failed);
+            return Err(PumpFailure::ClientFailed);
         }
         offset += n;
     }
@@ -636,14 +638,14 @@ async fn pump_read_line<R: AsyncReadExt + Unpin>(
     let mut byte = [0u8; 1];
     loop {
         if pump_read(reader, &mut byte, idle).await? == 0 {
-            return Err(PumpFailure::Failed);
+            return Err(PumpFailure::ClientFailed);
         }
         buf.push(byte[0]);
         if buf.ends_with(b"\r\n") {
             return Ok(buf);
         }
         if buf.len() > max {
-            return Err(PumpFailure::Failed);
+            return Err(PumpFailure::ClientFailed);
         }
     }
 }
@@ -662,13 +664,13 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
     match framing {
         BodyFraming::None => Ok(()),
         BodyFraming::Length(n) => {
-            let mut left = usize::try_from(n).map_err(|_| PumpFailure::Failed)?;
+            let mut left = usize::try_from(n).map_err(|_| PumpFailure::ClientFailed)?;
             let mut buf = vec![0u8; 64 * 1024];
             while left > 0 {
                 let to_read = left.min(buf.len());
                 let n = pump_read(reader, &mut buf[..to_read], idle).await?;
                 if n == 0 {
-                    return Err(PumpFailure::Failed);
+                    return Err(PumpFailure::ClientFailed);
                 }
                 pump_write(writer, &buf[..n], idle).await?;
                 left -= n;
@@ -679,7 +681,7 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let size_line = pump_read_line(reader, 4096, idle).await?;
-                let size = parse_chunk_size(&size_line).map_err(|_| PumpFailure::Failed)?;
+                let size = parse_chunk_size(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
                 pump_write(writer, &size_line, idle).await?;
                 if size == 0 {
                     // Trailer section: consumed and dropped (YARP never
@@ -698,7 +700,7 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                     let to_read = left.min(buf.len());
                     let n = pump_read(reader, &mut buf[..to_read], idle).await?;
                     if n == 0 {
-                        return Err(PumpFailure::Failed);
+                        return Err(PumpFailure::ClientFailed);
                     }
                     pump_write(writer, &buf[..n], idle).await?;
                     left -= n;
@@ -811,13 +813,13 @@ pub(crate) async fn pump_stream_body_checked<R: AsyncReadExt + Unpin, W: AsyncWr
 ) -> Result<(), PumpFailure> {
     match mode {
         PumpMode::Length(n) => {
-            let mut left = usize::try_from(n).map_err(|_| PumpFailure::Failed)?;
+            let mut left = usize::try_from(n).map_err(|_| PumpFailure::ClientFailed)?;
             let mut buf = vec![0u8; 64 * 1024];
             while left > 0 {
                 let to_read = left.min(buf.len());
                 let n = pump_read(reader, &mut buf[..to_read], idle).await?;
                 if n == 0 {
-                    return Err(PumpFailure::Failed);
+                    return Err(PumpFailure::ClientFailed);
                 }
                 pump_write(writer, &buf[..n], idle).await?;
                 left -= n;
@@ -2400,6 +2402,8 @@ pub enum ForwarderError {
     Request,
     ResponseHeaders,
     RequestTimedOut,
+    RequestBodyClient,
+    RequestBodyDestination,
 }
 
 impl std::fmt::Display for ForwarderError {
@@ -2408,6 +2412,8 @@ impl std::fmt::Display for ForwarderError {
             ForwarderError::Request => "Request",
             ForwarderError::ResponseHeaders => "ResponseHeaders",
             ForwarderError::RequestTimedOut => "RequestTimedOut",
+            ForwarderError::RequestBodyClient => "RequestBodyClient",
+            ForwarderError::RequestBodyDestination => "RequestBodyDestination",
         })
     }
 }
@@ -2416,6 +2422,13 @@ impl std::fmt::Display for ForwarderError {
 /// canceled `SocketsHttpHandler.SendAsync` carries. YARP maps a send canceled by
 /// its 100 s `ActivityTimeout` to `ForwarderError.RequestTimedOut` (504).
 pub const REQUEST_TIMED_OUT_MESSAGE: &str = "The operation was canceled.";
+
+/// The text YARP carries for a request-body copy that failed without being
+/// canceled: `HandleRequestBodyFailure` reports a fresh
+/// `AggregateException(requestBodyException, additionalException)`, whose
+/// Message starts like this (the inner exception texts are OS/locale specific
+/// and are not reproduced here).
+pub const REQUEST_BODY_FAILED_MESSAGE: &str = "One or more errors occurred.";
 
 /// The answer the original gives when forwarding fails: YARP has already put 502
 /// on the response, and `HttpReverseProxyMiddleware.HandleErrorAsync` (L252-L255)
@@ -3925,6 +3938,49 @@ mod tests {
             sink, b"5;x\r\nhello\r\n0\r\n\r\n",
             "extensions stay, trailers are dropped"
         );
+    }
+
+    /// A client body that ends early or carries malformed chunk framing is
+    /// `RequestBodyClient`; a write the origin cannot take is
+    /// `RequestBodyDestination`.
+    #[tokio::test]
+    async fn the_checked_pump_separates_client_and_upstream_failures() {
+        let mut raw: &[u8] = b"he";
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_request_body_checked(
+            &mut raw,
+            &mut sink,
+            BodyFraming::Length(5),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::ClientFailed);
+
+        let mut raw: &[u8] = b"zz\r\n";
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_request_body_checked(
+            &mut raw,
+            &mut sink,
+            BodyFraming::Chunked,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::ClientFailed);
+
+        let (mut writer, reader) = tokio::io::duplex(8);
+        drop(reader);
+        let mut raw: &[u8] = b"hello";
+        let error = pump_request_body_checked(
+            &mut raw,
+            &mut writer,
+            BodyFraming::Length(5),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::UpstreamFailed);
     }
 
     /// An unframed body (HTTP/2 DATA frames) is either copied with its declared
