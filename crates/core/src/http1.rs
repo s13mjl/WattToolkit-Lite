@@ -2859,6 +2859,11 @@ pub fn outbound_path_absolute(raw: &str) -> String {
 /// raw span from the first `?` to the end of the target - `#` included and not
 /// re-encoded, exactly what the middleware appends to the `Location`.
 pub fn redirect_raw_path(target: &str) -> String {
+    // Asterisk-form: Kestrel keeps `*` in `RawTarget` and leaves `Path` and
+    // `QueryString` empty, so `RawUrl` is empty too.
+    if target == "*" {
+        return String::new();
+    }
     let query_at = target.find('?');
     let path_part = &target[..query_at.unwrap_or(target.len())];
     let query = query_at.map(|index| &target[index..]);
@@ -5396,6 +5401,7 @@ mod tests {
             ("http://h", "/"),
             ("http://h?x=1", "/?x=1"),
             ("https://h/a%2Fb", "/a/b"),
+            ("*", ""),
         ] {
             assert_eq!(redirect_raw_path(raw), expected, "raw: {raw:?}");
         }
