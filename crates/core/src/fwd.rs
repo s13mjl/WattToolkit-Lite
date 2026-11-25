@@ -5475,11 +5475,17 @@ async fn answer_pump_failure(
     failure: http1::PumpFailure,
 ) -> TransmitOutcome {
     let (status, reason, error, message) = match failure {
-        http1::PumpFailure::TimedOut => (
+        http1::PumpFailure::ClientTimedOut => (
+            408,
+            "Request Timeout",
+            http1::ForwarderError::RequestBodyClient,
+            http1::REQUEST_BODY_FAILED_MESSAGE,
+        ),
+        http1::PumpFailure::UpstreamTimedOut => (
             504,
             "Gateway Timeout",
-            http1::ForwarderError::RequestTimedOut,
-            http1::REQUEST_TIMED_OUT_MESSAGE,
+            http1::ForwarderError::RequestBodyDestination,
+            http1::REQUEST_BODY_FAILED_MESSAGE,
         ),
         http1::PumpFailure::ClientFailed => (
             400,
@@ -5985,9 +5991,10 @@ where
         } else if let Some(framing) = streamed {
             // Each read/write may stall for YARP's 100 s `ActivityTimeout`; the
             // copy itself has no overall bound. Any pump failure ends this
-            // request: a timeout is `RequestTimedOut` (504), a client read
-            // failure `RequestBodyClient` (400), an origin write failure
-            // `RequestBodyDestination` (502).
+            // request: a client read stall is `RequestBodyClient` (408), an
+            // origin write stall `RequestBodyDestination` (504), other read
+            // failures 400 `RequestBodyClient`, other write failures 502
+            // `RequestBodyDestination`.
             match http1::pump_request_body_checked(tcp, upstream, framing, http1::BODY_IDLE_TIMEOUT)
                 .await
             {

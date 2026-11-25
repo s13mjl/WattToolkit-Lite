@@ -578,13 +578,19 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
-/// Why the request-body pump stopped. A copy that moves no bytes for the
-/// activity timeout is YARP's `RequestTimedOut` (504); a failure reading the
-/// client body is `RequestBodyClient` (400) and a failure writing the origin
-/// is `RequestBodyDestination` (502).
+/// Why the request-body pump stopped. A stall is blamed like YARP's
+/// `StreamCopier`: a client read stall is `RequestBodyClient` (408) and an
+/// origin write stall `RequestBodyDestination` (504); other read failures are
+/// `RequestBodyClient` (400) and other write failures `RequestBodyDestination`
+/// (502).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PumpFailure {
-    TimedOut,
+    /// The client body read stalled: `StreamCopier` blames the input, so the
+    /// original reports `RequestBodyClient` with 408 (activity token canceled).
+    ClientTimedOut,
+    /// The write to the origin stalled: `OutputError` + canceled activity token
+    /// is `RequestBodyDestination` with 504.
+    UpstreamTimedOut,
     ClientFailed,
     UpstreamFailed,
 }
@@ -595,7 +601,7 @@ async fn pump_read<R: AsyncReadExt + Unpin>(
     idle: std::time::Duration,
 ) -> Result<usize, PumpFailure> {
     match tokio::time::timeout(idle, reader.read(buf)).await {
-        Err(_) => Err(PumpFailure::TimedOut),
+        Err(_) => Err(PumpFailure::ClientTimedOut),
         Ok(Err(_)) => Err(PumpFailure::ClientFailed),
         Ok(Ok(n)) => Ok(n),
     }
@@ -609,7 +615,7 @@ async fn pump_write<W: AsyncWriteExt + Unpin>(
     let mut rest = buf;
     while !rest.is_empty() {
         match tokio::time::timeout(idle, writer.write(rest)).await {
-            Err(_) => return Err(PumpFailure::TimedOut),
+            Err(_) => return Err(PumpFailure::UpstreamTimedOut),
             Ok(Err(_)) => return Err(PumpFailure::UpstreamFailed),
             Ok(Ok(0)) => return Err(PumpFailure::UpstreamFailed),
             Ok(Ok(n)) => rest = &rest[n..],
@@ -4193,7 +4199,19 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, PumpFailure::TimedOut);
+        assert_eq!(error, PumpFailure::ClientTimedOut);
+        drop(client);
+    }
+
+    /// A stalled write to the origin is blamed on the destination, matching
+    /// `StreamCopier`'s `OutputError` after the activity token cancels.
+    #[tokio::test]
+    async fn a_stalled_upload_write_is_an_upstream_timeout() {
+        let (client, mut server) = tokio::io::duplex(1);
+        let error = pump_write(&mut server, b"hello", std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(error, PumpFailure::UpstreamTimedOut);
         drop(client);
     }
 
@@ -4212,7 +4230,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, PumpFailure::TimedOut);
+        assert_eq!(error, PumpFailure::ClientTimedOut);
         drop(client);
     }
 
@@ -4312,7 +4330,7 @@ mod tests {
         let error = read_chunked_body_checked(&mut server, std::time::Duration::from_millis(50))
             .await
             .unwrap_err();
-        assert_eq!(error, PumpFailure::TimedOut);
+        assert_eq!(error, PumpFailure::ClientTimedOut);
         drop(client);
     }
 
@@ -4384,7 +4402,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, PumpFailure::TimedOut);
+        assert_eq!(error, PumpFailure::ClientTimedOut);
         drop(client);
     }
 
