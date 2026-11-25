@@ -1528,15 +1528,21 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
         if line.is_empty() {
             continue;
         }
-        // Obs-fold, a colonless line, a non-token header name and a control
-        // byte in the value are invalid responses for SocketsHttpHandler. A
-        // malformed or duplicated Content-Length is *accepted* here because
-        // HttpClient accepts it too; YARP's copy into Kestrel rejects it later
-        // with the `ResponseHeaders` 502 (`invalid_content_length`).
+        // `ParseHeadersCore` unfolds obsolete line folding by replacing the
+        // CRLF with two spaces; the continuation keeps its own leading OWS.
+        // A fold with no header to attach to is an invalid line.
         if line.starts_with(' ') || line.starts_with('\t') {
-            return None;
+            let Some((_, value)) = headers.last_mut() else {
+                return None;
+            };
+            value.push_str("  ");
+            value.push_str(line);
+            continue;
         }
         let (name, value) = line.split_once(':')?;
+        // `AddResponseHeader` trims trailing spaces from the name before the
+        // colon (tabs are left in place and fail the token check below).
+        let name = name.trim_end_matches(' ');
         if name.is_empty()
             || !name.bytes().all(is_token_byte)
             || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
@@ -1550,6 +1556,11 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
                 .trim_matches(|c: char| c == ' ' || c == '\t')
                 .to_string(),
         ));
+    }
+    // The fold's trailing OWS is trimmed after unfolding, not per line.
+    for (_, value) in headers.iter_mut() {
+        let trimmed = value.trim_end_matches([' ', '\t']);
+        value.truncate(trimmed.len());
     }
     Some(ResponseHead {
         status,
@@ -4923,6 +4934,38 @@ mod tests {
                 "{wire:?}"
             );
         }
+    }
+
+    /// `ParseHeadersCore` unfolds obsolete folding by replacing the CRLF with
+    /// two spaces (the continuation keeps its leading OWS), and
+    /// `AddResponseHeader` trims trailing spaces from a header name.
+    #[tokio::test]
+    async fn an_obs_folded_response_header_is_unfolded() {
+        let mut reader = &b"HTTP/1.1 200 OK\r\nX-A: one\r\n two\r\nX-B : v\r\n\r\n"[..];
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            head.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-A"))
+                .map(|(_, v)| v.as_str()),
+            Some("one   two")
+        );
+        assert_eq!(
+            head.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-B"))
+                .map(|(_, v)| v.as_str()),
+            Some("v")
+        );
+        // A fold with no header to attach to is an invalid response.
+        let mut reader = &b"HTTP/1.1 200 OK\r\n bad\r\n\r\n"[..];
+        assert!(
+            read_response_head(&mut reader, std::time::Duration::from_secs(5))
+                .await
+                .is_none()
+        );
     }
 
     /// SocketsHttpHandler decodes the origin reason phrase as Latin-1 and does
