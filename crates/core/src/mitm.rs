@@ -507,6 +507,13 @@ async fn handle_h2_request(
     // upstream by `pump_stream_body`. A declared length is forwarded as is,
     // otherwise the body is re-chunked, which is what YARP sends when it
     // forwards an HTTP/2 request to an HTTP/1.1 origin.
+    //
+    // END_STREAM with bytes still owed under the declared length is Kestrel's
+    // `Http2Stream.LessDataThanLength`: a stream error, not an empty body.
+    if body_stream.is_end_stream() && content_length.is_some_and(|n| n > 0) {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
     let body_mode = if body_stream.is_end_stream() {
         None
     } else {
@@ -570,6 +577,10 @@ async fn handle_h2_request(
     });
 
     let (mut response_reader, response_writer) = tokio::io::duplex(64 * 1024);
+    // A Content-Length violation inside the h2 DATA stream is a stream error in
+    // Kestrel (`Http2StreamErrorException` + PROTOCOL_ERROR): the request is
+    // reset instead of answered.
+    let (violation_tx, mut violation_rx) = tokio::sync::mpsc::channel::<()>(1);
     let task_req = req.clone();
     let task_rt = rt.clone();
     let task_host = host.clone();
@@ -580,6 +591,11 @@ async fn handle_h2_request(
         let mut h2_body = H2BodyReader {
             recv: body_stream,
             pending: None,
+            remaining: match body_mode {
+                Some(http1::PumpMode::Length(n)) => Some(n),
+                _ => None,
+            },
+            violation: Some(violation_tx),
         };
         let body = match body_mode {
             Some(mode) => BodySource::H2 {
@@ -604,12 +620,19 @@ async fn handle_h2_request(
         .await
     });
 
-    let head = match http1::read_response_head(&mut response_reader, H2_HEAD_WAIT).await {
-        Some(head) => head,
-        None => {
+    let head = tokio::select! {
+        _ = violation_rx.recv() => {
             task.abort();
-            return send_h2_error(respond, 502).await;
+            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(());
         }
+        head = http1::read_response_head(&mut response_reader, H2_HEAD_WAIT) => match head {
+            Some(head) => head,
+            None => {
+                task.abort();
+                return send_h2_error(respond, 502).await;
+            }
+        },
     };
     let interesting: Vec<String> = head
         .headers
@@ -1151,6 +1174,26 @@ type UpstreamAnswer = (
 struct H2BodyReader {
     recv: h2::RecvStream,
     pending: Option<bytes::Bytes>,
+    /// Bytes still owed under a declared `Content-Length`; `None` for a
+    /// chunked (length-less) h2 body. Kestrel resets the stream with
+    /// `PROTOCOL_ERROR` when END_STREAM arrives early
+    /// (`Http2Stream.LessDataThanLength`).
+    remaining: Option<u64>,
+    /// Fired once when the client violates the declared length; the request
+    /// path answers with RST_STREAM instead of forwarding an error response.
+    violation: Option<tokio::sync::mpsc::Sender<()>>,
+}
+
+impl H2BodyReader {
+    fn report_violation(&mut self, message: &'static str) -> std::io::Result<()> {
+        if let Some(tx) = self.violation.take() {
+            let _ = tx.try_send(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        ))
+    }
 }
 
 impl AsyncRead for H2BodyReader {
@@ -1161,7 +1204,16 @@ impl AsyncRead for H2BodyReader {
     ) -> Poll<std::io::Result<()>> {
         loop {
             if let Some(pending) = self.pending.as_mut() {
-                let n = pending.len().min(buf.remaining());
+                let mut n = pending.len().min(buf.remaining());
+                if let Some(left) = self.remaining.as_mut() {
+                    if *left == 0 {
+                        return Poll::Ready(
+                            self.report_violation("DATA past the declared Content-Length"),
+                        );
+                    }
+                    n = n.min(usize::try_from(*left).unwrap_or(usize::MAX));
+                    *left -= n as u64;
+                }
                 buf.put_slice(&pending[..n]);
                 pending.advance(n);
                 if pending.is_empty() {
@@ -1181,7 +1233,14 @@ impl AsyncRead for H2BodyReader {
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(std::io::Error::other(e.to_string())));
                 }
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(None) => {
+                    if self.remaining.is_some_and(|left| left > 0) {
+                        return Poll::Ready(
+                            self.report_violation("END_STREAM before the declared Content-Length"),
+                        );
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
