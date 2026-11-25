@@ -699,11 +699,12 @@ async fn send_h2_response_head(
 /// exists so a task that never answers cannot hold the h2 connection forever.
 const H2_HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(130);
 /// Why the upstream phase gave up. The specific cause is logged where it is
-/// detected; the caller answers 502 for every variant.
+/// detected; the caller answers 502, except for the activity timeout (504).
 enum UpstreamFailure {
     Connect,
     NoResponse,
     TooLarge,
+    TimedOut,
 }
 
 /// Why the exchange on an established connection failed. Both variants end the
@@ -715,6 +716,8 @@ enum AttemptFailure {
     Write,
     NoResponse,
     TooLarge,
+    /// The 100 s `ActivityTimeout` elapsed while the response head was owed.
+    TimedOut,
 }
 
 /// Whether the request is safe to put on a *reused* pooled connection.
@@ -1189,6 +1192,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 // The wait elapsed: send the body like SocketsHttpHandler does.
                 Err(_) => break,
                 Ok(Err(http1::HeadError::TooLarge)) => return Err(AttemptFailure::TooLarge),
+                Ok(Err(http1::HeadError::TimedOut)) => return Err(AttemptFailure::TimedOut),
                 Ok(Err(http1::HeadError::Malformed)) => return Err(AttemptFailure::NoResponse),
                 Ok(Ok(head)) => {
                     // The origin is ready for the content.
@@ -1228,6 +1232,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     match http1::read_response_head_checked(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
         Ok(head) => Ok((head, true)),
         Err(http1::HeadError::TooLarge) => Err(AttemptFailure::TooLarge),
+        Err(http1::HeadError::TimedOut) => Err(AttemptFailure::TimedOut),
         Err(http1::HeadError::Malformed) => Err(AttemptFailure::NoResponse),
     }
 }
@@ -1401,6 +1406,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
                 ));
                 return Err(match failure {
                     AttemptFailure::TooLarge => UpstreamFailure::TooLarge,
+                    AttemptFailure::TimedOut => UpstreamFailure::TimedOut,
                     _ => UpstreamFailure::NoResponse,
                 });
             }
@@ -1739,6 +1745,36 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 .await;
             }
             Err(failure) => {
+                // The 100 s activity window is not a dead reused connection:
+                // YARP reports RequestTimedOut (504) and never re-sends.
+                if matches!(failure, AttemptFailure::TimedOut) {
+                    let keep = write_forwarder_error_status(
+                        write_half,
+                        504,
+                        "Gateway Timeout",
+                        http1::ForwarderError::RequestTimedOut,
+                        http1::REQUEST_TIMED_OUT_MESSAGE,
+                        crate::fwd::allow_private_network(req),
+                        http10,
+                        client_close,
+                        true,
+                        req.method.eq_ignore_ascii_case("HEAD"),
+                    )
+                    .await;
+                    rt.send_log(format!(
+                        "{}\n{}",
+                        crate::fwd::request_log_line(
+                            &req.method,
+                            "https",
+                            client_host(req, host),
+                            &req.path,
+                            504,
+                            started.elapsed(),
+                        ),
+                        http1::REQUEST_TIMED_OUT_MESSAGE,
+                    ));
+                    return keep;
+                }
                 rt.send_log(format!(
                     "[MITM] reused upstream for {host} failed: {failure:?}; dialling again"
                 ));
@@ -1973,7 +2009,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // drain it so the 502 can keep the connection. A NoResponse body was
     // pumped already and must not be read again.
     let body_drained = match &outcome {
-        Ok(_) | Err(UpstreamFailure::NoResponse) | Err(UpstreamFailure::TooLarge) => true,
+        Ok(_)
+        | Err(UpstreamFailure::NoResponse)
+        | Err(UpstreamFailure::TooLarge)
+        | Err(UpstreamFailure::TimedOut) => true,
         Err(UpstreamFailure::Connect) => match &body {
             BodySource::Streamed(framing) => http1::drain_request_body(write_half, Some(*framing))
                 .await
@@ -2031,19 +2070,39 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             // for the client is an explicit 502 instead of a hung connection.
             // A dial exhaustion surfaces the ConnectCallback's aggregate with the
             // destination authority appended; an oversized response head is
-            // HttpClient's own limit message.
-            let message = match failure {
-                UpstreamFailure::TooLarge => format!(
-                    "The HTTP response headers length exceeded the set limit of {} bytes.",
-                    http1::MAX_RESPONSE_HEADERS_LENGTH
+            // HttpClient's own limit message; the 100 s activity window is
+            // YARP's `RequestTimedOut` (504).
+            let (status, error, message) = match failure {
+                UpstreamFailure::TooLarge => (
+                    502,
+                    http1::ForwarderError::Request,
+                    format!(
+                        "The HTTP response headers length exceeded the set limit of {} bytes.",
+                        http1::MAX_RESPONSE_HEADERS_LENGTH
+                    ),
                 ),
-                _ => format!(
-                    "Could not find any IP that can be successfully connected. ({host}:{port})"
+                UpstreamFailure::TimedOut => (
+                    504,
+                    http1::ForwarderError::RequestTimedOut,
+                    http1::REQUEST_TIMED_OUT_MESSAGE.to_string(),
+                ),
+                _ => (
+                    502,
+                    http1::ForwarderError::Request,
+                    format!(
+                        "Could not find any IP that can be successfully connected. ({host}:{port})"
+                    ),
                 ),
             };
-            let keep = write_forwarder_error(
+            let keep = write_forwarder_error_status(
                 write_half,
-                http1::ForwarderError::Request,
+                status,
+                if status == 504 {
+                    "Gateway Timeout"
+                } else {
+                    "Bad Gateway"
+                },
+                error,
                 &message,
                 crate::fwd::allow_private_network(req),
                 http10,
@@ -2061,7 +2120,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     "https",
                     client_host(req, host),
                     &req.path,
-                    502,
+                    status,
                     started.elapsed(),
                 ),
             ));
@@ -2720,8 +2779,40 @@ async fn write_forwarder_error<W: tokio::io::AsyncWrite + Unpin>(
     bodyless: bool,
     head_request: bool,
 ) -> bool {
+    write_forwarder_error_status(
+        w,
+        502,
+        "Bad Gateway",
+        error,
+        message,
+        pna,
+        http10,
+        client_close,
+        bodyless,
+        head_request,
+    )
+    .await
+}
+
+/// [`write_forwarder_error`] with the status YARP already put on the response
+/// (502 for forwarder failures, 504 for `RequestTimedOut`).
+#[allow(clippy::too_many_arguments)]
+async fn write_forwarder_error_status<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    status: u16,
+    reason: &str,
+    error: http1::ForwarderError,
+    message: &str,
+    pna: bool,
+    http10: bool,
+    client_close: bool,
+    bodyless: bool,
+    head_request: bool,
+) -> bool {
     let _ = w
-        .write_all(&http1::forwarder_error(
+        .write_all(&http1::forwarder_error_with_status(
+            status,
+            reason,
             error,
             message,
             pna,

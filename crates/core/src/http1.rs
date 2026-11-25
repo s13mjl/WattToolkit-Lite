@@ -910,7 +910,8 @@ pub async fn read_response_head<R: AsyncReadExt + Unpin>(
 }
 
 /// Like [`read_response_head`], but distinguishes the header-length limit so
-/// the caller can answer with HttpClient's exact failure message.
+/// the caller can answer with HttpClient's exact failure message, and the
+/// timeout so it can answer YARP's `RequestTimedOut` 504.
 pub async fn read_response_head_checked<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     timeout: std::time::Duration,
@@ -919,16 +920,21 @@ pub async fn read_response_head_checked<R: AsyncReadExt + Unpin>(
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut too_large = false;
-        let head = tokio::time::timeout(left, read_one_response_head(reader, &mut too_large))
+        let head = match tokio::time::timeout(left, read_one_response_head(reader, &mut too_large))
             .await
-            .ok()
-            .flatten();
-        let Some(head) = head else {
-            return Err(if too_large {
-                HeadError::TooLarge
-            } else {
-                HeadError::Malformed
-            });
+        {
+            Ok(Some(head)) => head,
+            Ok(None) => {
+                return Err(if too_large {
+                    HeadError::TooLarge
+                } else {
+                    HeadError::Malformed
+                });
+            }
+            // `HttpForwarder.ActivityTimeout` (100 s): the original cancels the
+            // send and answers 504, it does not treat the silence as a
+            // malformed header.
+            Err(_) => return Err(HeadError::TimedOut),
         };
         // Every informational response except 101 is interim (HttpClient skips
         // 100, 102, 103 and any other 1xx alike, probe-confirmed with 104/199);
@@ -994,11 +1000,13 @@ pub async fn read_single_response_head<R: AsyncReadExt + Unpin>(
 pub const MAX_RESPONSE_HEADERS_LENGTH: usize = 65536;
 
 /// Why no response head could be read: malformed input (generic request 502,
-/// like any other send failure) or the header length limit.
+/// like any other send failure), the header length limit, or the 100 s
+/// `ActivityTimeout` (answered 504 as `RequestTimedOut`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadError {
     Malformed,
     TooLarge,
+    TimedOut,
 }
 
 async fn read_one_response_head<R: AsyncReadExt + Unpin>(
@@ -2185,12 +2193,14 @@ pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// The error name the original writes into a failed forward, from YARP's own
 /// `ForwarderError` enum. A failure before any response started is
 /// `ForwarderError.Request` (502); a failure while copying the response head is
-/// `ForwarderError.ResponseHeaders` (502 as well). The middleware writes
-/// `{error}:{exception.Message}` onto the status YARP already set.
+/// `ForwarderError.ResponseHeaders` (502 as well); a send canceled by the 100 s
+/// `ActivityTimeout` is `ForwarderError.RequestTimedOut` (504). The middleware
+/// writes `{error}:{exception.Message}` onto the status YARP already set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwarderError {
     Request,
     ResponseHeaders,
+    RequestTimedOut,
 }
 
 impl std::fmt::Display for ForwarderError {
@@ -2198,9 +2208,15 @@ impl std::fmt::Display for ForwarderError {
         f.write_str(match self {
             ForwarderError::Request => "Request",
             ForwarderError::ResponseHeaders => "ResponseHeaders",
+            ForwarderError::RequestTimedOut => "RequestTimedOut",
         })
     }
 }
+
+/// `CancellationHelper`'s `new OperationCanceledException().Message`: the text a
+/// canceled `SocketsHttpHandler.SendAsync` carries. YARP maps a send canceled by
+/// its 100 s `ActivityTimeout` to `ForwarderError.RequestTimedOut` (504).
+pub const REQUEST_TIMED_OUT_MESSAGE: &str = "The operation was canceled.";
 
 /// The answer the original gives when forwarding fails: YARP has already put 502
 /// on the response, and `HttpReverseProxyMiddleware.HandleErrorAsync` (L252-L255)
@@ -2220,6 +2236,31 @@ pub fn forwarder_error(
     client_close: bool,
     head_request: bool,
 ) -> Vec<u8> {
+    forwarder_error_with_status(
+        502,
+        "Bad Gateway",
+        error,
+        message,
+        pna,
+        http10,
+        client_close,
+        head_request,
+    )
+}
+
+/// [`forwarder_error`] with the status YARP already put on the response: every
+/// forwarder failure is 502 except the activity timeout, which is 504.
+#[allow(clippy::too_many_arguments)]
+pub fn forwarder_error_with_status(
+    status: u16,
+    reason: &str,
+    error: ForwarderError,
+    message: &str,
+    pna: bool,
+    http10: bool,
+    client_close: bool,
+    head_request: bool,
+) -> Vec<u8> {
     let pna = if pna {
         "Access-Control-Allow-Private-Network: true\r\n"
     } else {
@@ -2231,9 +2272,9 @@ pub fn forwarder_error(
     // coding nor the body; the connection follows the keep-alive rules.
     if head_request {
         return if !http10 && !client_close {
-            format!("HTTP/1.1 502 Bad Gateway\r\nDate: {date}\r\n{pna}\r\n").into_bytes()
+            format!("HTTP/1.1 {status} {reason}\r\nDate: {date}\r\n{pna}\r\n").into_bytes()
         } else {
-            format!("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nDate: {date}\r\n{pna}\r\n")
+            format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nDate: {date}\r\n{pna}\r\n")
                 .into_bytes()
         };
     }
@@ -2243,18 +2284,18 @@ pub fn forwarder_error(
     // HTTP/1.0, which cannot chunk. Custom headers follow the framing headers.
     if http10 {
         let mut out =
-            format!("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nDate: {date}\r\n{pna}\r\n");
+            format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nDate: {date}\r\n{pna}\r\n");
         out.push_str(&body);
         out.into_bytes()
     } else if client_close {
         format!(
-            "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nDate: {date}\r\nTransfer-Encoding: chunked\r\n{pna}\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nDate: {date}\r\nTransfer-Encoding: chunked\r\n{pna}\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
         )
         .into_bytes()
     } else {
         format!(
-            "HTTP/1.1 502 Bad Gateway\r\nDate: {date}\r\nTransfer-Encoding: chunked\r\n{pna}\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            "HTTP/1.1 {status} {reason}\r\nDate: {date}\r\nTransfer-Encoding: chunked\r\n{pna}\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
         )
         .into_bytes()
@@ -2738,6 +2779,37 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("\r\n\r\n"), "{text}");
+    }
+
+    /// The activity timeout is YARP's `RequestTimedOut`: 504 with the canceled
+    /// send's `CancellationHelper` message, framed exactly like every other
+    /// forwarder failure.
+    #[test]
+    fn a_timed_out_forward_is_a_504_request_timed_out() {
+        let text = String::from_utf8(forwarder_error_with_status(
+            504,
+            "Gateway Timeout",
+            ForwarderError::RequestTimedOut,
+            REQUEST_TIMED_OUT_MESSAGE,
+            false,
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            "{text}"
+        );
+        let body = format!("RequestTimedOut:{REQUEST_TIMED_OUT_MESSAGE}");
+        assert!(
+            text.ends_with(&format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
+            "{text}"
+        );
     }
 
     /// `HttpLocalRequestMiddleware` sets the PNA header before YARP runs, so the
@@ -4587,6 +4659,24 @@ mod tests {
             "the head read waited {:?}, the timeout did not fire",
             started.elapsed()
         );
+    }
+
+    /// A silent upstream inside the activity window is `RequestTimedOut`, not a
+    /// malformed head: the two map to different statuses and bodies.
+    #[tokio::test]
+    async fn a_silent_response_head_is_reported_as_timed_out() {
+        let (client, mut server) = tokio::io::duplex(64);
+        // Keep the write half open so the reader sees silence, not EOF.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            drop(client);
+        });
+        let started = std::time::Instant::now();
+        let error = read_response_head_checked(&mut server, std::time::Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert_eq!(error, HeadError::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

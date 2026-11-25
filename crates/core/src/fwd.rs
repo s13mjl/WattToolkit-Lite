@@ -5183,8 +5183,40 @@ async fn send_forwarder_error(
     bodyless: bool,
     head_request: bool,
 ) -> bool {
+    send_forwarder_error_status(
+        tcp,
+        502,
+        "Bad Gateway",
+        error,
+        message,
+        pna,
+        http10,
+        client_close,
+        bodyless,
+        head_request,
+    )
+    .await
+}
+
+/// [`send_forwarder_error`] with the status YARP already put on the response
+/// (502 for forwarder failures, 504 for `RequestTimedOut`).
+#[allow(clippy::too_many_arguments)]
+async fn send_forwarder_error_status(
+    tcp: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    error: http1::ForwarderError,
+    message: &str,
+    pna: bool,
+    http10: bool,
+    client_close: bool,
+    bodyless: bool,
+    head_request: bool,
+) -> bool {
     let _ = tcp
-        .write_all(&http1::forwarder_error(
+        .write_all(&http1::forwarder_error_with_status(
+            status,
+            reason,
             error,
             message,
             pna,
@@ -5675,6 +5707,40 @@ where
                 &req2.path,
                 502,
                 started.elapsed(),
+            ));
+            return Ok(TransmitOutcome::Done {
+                keep,
+                reusable: false,
+            });
+        }
+        Err(http1::HeadError::TimedOut) => {
+            // `HttpForwarder.ActivityTimeout` (100 s) elapsed before the
+            // response head: YARP answers 504 with `RequestTimedOut`.
+            let keep = send_forwarder_error_status(
+                tcp,
+                504,
+                "Gateway Timeout",
+                http1::ForwarderError::RequestTimedOut,
+                http1::REQUEST_TIMED_OUT_MESSAGE,
+                allow_private_network(req2),
+                http10,
+                client_close || !body_sent,
+                body_sent,
+                method.eq_ignore_ascii_case("HEAD"),
+            )
+            .await;
+            let _ = tcp.flush().await;
+            rt.send_log(format!(
+                "{}\n{}",
+                request_log_line(
+                    method,
+                    scheme,
+                    req2.header("Host").unwrap_or(host),
+                    &req2.path,
+                    504,
+                    started.elapsed(),
+                ),
+                http1::REQUEST_TIMED_OUT_MESSAGE,
             ));
             return Ok(TransmitOutcome::Done {
                 keep,
