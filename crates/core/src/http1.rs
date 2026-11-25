@@ -3661,6 +3661,37 @@ mod tests {
         assert!(expects_continue(&first_line));
     }
 
+    /// Repeated `Expect` lines reach the origin as one line with the parser's
+    /// default separator (`", "`), like SocketsHttpHandler writes them.
+    #[test]
+    fn multiple_expect_lines_merge_with_a_comma_space() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/upload".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Expect".to_string(), "100-continue".to_string()),
+                ("Expect".to_string(), "something".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            Some(BodyFraming::Length(5)),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            wire.contains("\r\nExpect: 100-continue, something\r\n"),
+            "{wire}"
+        );
+        assert_eq!(wire.matches("Expect:").count(), 1, "{wire}");
+    }
+
     /// `Trailer` is not in YARP's request exclusion set: the declaration is
     /// copied to the origin like any other header. The fields themselves still
     /// never travel (`StreamCopyHttpContent` has no trailer support), which the
