@@ -1169,6 +1169,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     te_trailers: bool,
     client_continue: bool,
+    started: std::time::Instant,
 ) -> Result<(http1::ResponseHead, bool), AttemptFailure> {
     // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
     // target the client sent.
@@ -1192,6 +1193,10 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
         prebuffered = Some(bytes);
     }
+    // Whether a body is copied: `StreamCopier` resets YARP's activity timer on
+    // every body read/write, so a copied body gives the head a fresh window,
+    // while a bodyless request has spent its connect time against the same 100 s.
+    let body_had_bytes = prebuffered.is_some() || http1::framing_has_body(framing);
     let head_wire = match framing {
         None => http1::write_request_version(&outbound, host, port, false, http10, te_trailers),
         Some(framing) => http1::write_request_head_version(
@@ -1324,7 +1329,12 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     if stream.flush().await.is_err() {
         return Err(AttemptFailure::Write);
     }
-    match http1::read_response_head_checked(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
+    let head_budget = if body_had_bytes {
+        http1::RESPONSE_HEAD_TIMEOUT
+    } else {
+        http1::RESPONSE_HEAD_TIMEOUT.saturating_sub(started.elapsed())
+    };
+    match http1::read_response_head_checked(stream, head_budget).await {
         Ok(head) => Ok((head, true)),
         Err(http1::HeadError::TooLarge) => Err(AttemptFailure::TooLarge),
         Err(http1::HeadError::TimedOut) => Err(AttemptFailure::TimedOut),
@@ -1452,6 +1462,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     te_trailers: bool,
     client_continue: bool,
+    started: std::time::Instant,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
         let via = if agent_on {
@@ -1482,6 +1493,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             http10,
             te_trailers,
             client_continue,
+            started,
         )
         .await
         {
@@ -1825,6 +1837,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             http10,
             te_trailers,
             client_continue,
+            started,
         )
         .await
         {
@@ -2068,6 +2081,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         http10,
         te_trailers,
         client_continue,
+        started,
     )
     .await;
     if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on {
@@ -2155,6 +2169,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 http10,
                 te_trailers,
                 client_continue,
+                started,
             )
             .await;
             if !matches!(outcome, Err(UpstreamFailure::Connect)) {

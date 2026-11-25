@@ -5765,6 +5765,15 @@ where
     // the origin's interim reply before it starts the body. A final response
     // that arrives first means the origin rejected the request without reading
     // it: the body stays unsent and both connections are closed.
+    // YARP's `ActivityTimeout` runs from `SendAsync`: a copied body resets it,
+    // so the head keeps the full window; a bodyless request has spent its dial
+    // time against the same 100 s.
+    let body_had_bytes = prebuffered.is_some() || http1::framing_has_body(framing);
+    let head_budget = if body_had_bytes {
+        http1::RESPONSE_HEAD_TIMEOUT
+    } else {
+        http1::RESPONSE_HEAD_TIMEOUT.saturating_sub(started.elapsed())
+    };
     let mut early_head: Option<http1::ResponseHead> = None;
     let mut early_error: Option<http1::HeadError> = None;
     if http1::expects_continue(&outbound) && http1::framing_has_body(framing) {
@@ -5776,7 +5785,7 @@ where
             }
             match tokio::time::timeout(
                 left,
-                http1::read_single_response_head(upstream, http1::RESPONSE_HEAD_TIMEOUT),
+                http1::read_single_response_head(upstream, head_budget),
             )
             .await
             {
@@ -5849,7 +5858,7 @@ where
         Some(head) => Ok(head),
         None => match early_error {
             Some(error) => Err(error),
-            None => http1::read_response_head_checked(upstream, http1::RESPONSE_HEAD_TIMEOUT).await,
+            None => http1::read_response_head_checked(upstream, head_budget).await,
         },
     };
     let mut head = match head_result {
