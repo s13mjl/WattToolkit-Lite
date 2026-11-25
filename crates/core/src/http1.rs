@@ -2004,6 +2004,20 @@ pub fn append_server_product(head: &mut ResponseHead) {
 /// chunked, or no body at all - so a relay can know where it ends without the
 /// connection closing. Only such a response may keep the client connection, and
 /// only such an upstream connection may be pooled.
+/// Whether the response is chunk-framed: `HttpHeaders.TransferEncodingChunked`
+/// is true only when the **last** transfer coding is `chunked` (`gzip, chunked`
+/// yes; `chunked, gzip` no - the body then runs to the connection close).
+fn transfer_coding_ends_with_chunked(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|token| token.trim_matches(|c: char| c == ' ' || c == '\t'))
+        .filter(|token| !token.is_empty())
+        .last()
+        .is_some_and(|token| token.eq_ignore_ascii_case("chunked"))
+}
+
 pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
     let bodyless = request_method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&head.status)
@@ -2014,9 +2028,7 @@ pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
         .headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
-    let chunked = head.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
-    });
+    let chunked = transfer_coding_ends_with_chunked(&head.headers);
     // `HttpTransformer.TransformResponseAsync` removes the copied
     // `Content-Length` whenever the origin sent any `Transfer-Encoding`, so a
     // non-chunked coding leaves the body close-delimited.
@@ -2226,9 +2238,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
             .and_then(|(_, v)| v.trim().parse().ok())
     };
-    let chunked = head.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_lowercase().contains("chunked")
-    });
+    let chunked = transfer_coding_ends_with_chunked(&head.headers);
     // YARP strips the upstream `Connection` header before the response reaches
     // the client; Kestrel then writes the connection headers from the *client's*
     // state. A close-delimited body cannot mark its end without closing, so an
@@ -4232,6 +4242,11 @@ mod tests {
         assert!(response_is_framed(&length, "GET"));
         let bodyless = response_head(204, &[("Transfer-Encoding", "gzip")]);
         assert!(response_is_framed(&bodyless, "GET"));
+        // `TransferEncodingChunked` requires chunked to be the last coding.
+        let gzip_last = response_head(200, &[("Transfer-Encoding", "chunked, gzip")]);
+        assert!(!response_is_framed(&gzip_last, "GET"));
+        let chunked_last = response_head(200, &[("Transfer-Encoding", "gzip, chunked")]);
+        assert!(response_is_framed(&chunked_last, "GET"));
     }
 
     /// An origin `Connection: close` keeps its connection out of the pool even
