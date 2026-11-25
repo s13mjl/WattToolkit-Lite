@@ -486,6 +486,18 @@ async fn handle_h2_request(
         let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
         headers.push((name.as_str().to_string(), value));
     }
+    // Kestrel counts every decoded header, pseudo-headers included
+    // (`HttpProtocol.OnHeader`/`IncrementRequestHeadersCount`), and more than
+    // `MaxRequestHeaderCount` (100) aborts the connection with
+    // `TooManyHeaders`.
+    let pseudo_headers = 1
+        + usize::from(parts.uri.scheme_str().is_some())
+        + usize::from(authority.is_some())
+        + usize::from(parts.uri.path_and_query().is_some());
+    if pseudo_headers + headers.len() > 100 {
+        let _ = fail_tx.try_send(());
+        return Ok(());
+    }
     // Every decoded header goes through Kestrel's `HttpRequestHeaders.Append`,
     // so a malformed or duplicated `Content-Length` aborts the header block
     // before any routing happens: the exception surfaces as a connection error
