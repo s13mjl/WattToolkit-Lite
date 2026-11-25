@@ -681,6 +681,27 @@ async fn handle_h2_request(
             }
         },
     };
+    // YARP treats any 101 from the destination as an upgrade. An h2 client has
+    // no `IHttpUpgradeFeature`: `FixupUpgradeResponseHeaders` then compares the
+    // (absent) `Sec-WebSocket-Accept` with the value derived from the request's
+    // key, fails, clears the response and leaves a 502 with the forwarder text.
+    if head.status == 101 {
+        task.abort();
+        let response = http::Response::builder()
+            .status(502)
+            .header("date", http1::http_date_now())
+            .body(())
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut send) = respond.send_response(response, false) {
+            let _ = send.send_data(
+                bytes::Bytes::from_static(
+                    b"ResponseHeaders:The Sec-WebSocket-Accept header does not match the expected value.",
+                ),
+                true,
+            );
+        }
+        return Ok(());
+    }
     let interesting: Vec<String> = head
         .headers
         .iter()
@@ -4673,6 +4694,44 @@ mod tests {
         let response = response.await.unwrap();
         assert_eq!(response.status(), 502);
     }
+
+    /// An unsolicited 101 from the destination cannot be an h2 upgrade:
+    /// YARP's `Sec-WebSocket-Accept` check fails and the client receives the
+    /// `ResponseHeaders` 502 text.
+    #[tokio::test]
+    async fn an_h2_client_gets_yarp_502_for_an_unsolicited_upgrade() {
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/hello")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 502);
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            data.as_slice(),
+            b"ResponseHeaders:The Sec-WebSocket-Accept header does not match the expected value."
+                as &[u8]
+        );
+    }
+
+    /// `Expect: 100-continue` is answered before the body is waited for, the
     /// expectation is forwarded (YARP copies it), and the body that follows
     /// still reaches the upstream after the origin's 1 s interim window.
     #[tokio::test]
