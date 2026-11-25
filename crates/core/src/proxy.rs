@@ -1323,8 +1323,19 @@ impl ProxyManager {
         g.mode = None;
         g.started_at = None;
         // Drop the manager-owned runtime so its listeners are released too.
+        // `WebHost.UseShutdownTimeout(TimeSpan.FromSeconds(1))` gives in-flight
+        // requests up to one second before the host is disposed; outside a
+        // runtime that same wait applies here. Blocking shutdown is forbidden
+        // on a runtime thread (a failed start calls this from inside
+        // `block_on`), where the immediate background shutdown stays.
         if let Some(rt) = g.runtime.take() {
-            Arc::try_unwrap(rt).map(|rt| rt.shutdown_background()).ok();
+            if let Ok(rt) = Arc::try_unwrap(rt) {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    rt.shutdown_background();
+                } else {
+                    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                }
+            }
         }
     }
 }
