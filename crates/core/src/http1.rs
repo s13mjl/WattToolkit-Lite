@@ -2019,10 +2019,12 @@ fn transfer_coding_ends_with_chunked(headers: &[(String, String)]) -> bool {
 }
 
 pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
+    // `SocketsHttpHandler` keeps only HEAD, 204 and 304 out of the length
+    // rules; a 205 still selects a transfer coding or a length (and a 205
+    // without either runs to the connection close, so it is not reusable).
     let bodyless = request_method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&head.status)
         || head.status == 204
-        || head.status == 205
         || head.status == 304;
     let transfer_encoding = head
         .headers
@@ -2340,6 +2342,30 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     }
     out.extend_from_slice(b"\r\n");
     write_body(&mut writer, &out).await?;
+
+    // `SocketsHttpHandler` does not treat a 205 as bodyless: it reads the
+    // declared length, the chunked content or everything up to the close.
+    // Kestrel's 205 carries no body for the client, so an origin body is
+    // consumed and discarded here and the connection is not reused. A
+    // compliant 205 (`Content-Length: 0`, no coding) falls through unchanged.
+    if head.status == 205 {
+        let has_origin_body = chunked
+            || content_length.is_some_and(|len| len > 0)
+            || (!transfer_encoding && content_length.is_none());
+        if has_origin_body {
+            let mut sink = tokio::io::sink();
+            if chunked {
+                let _ = relay_chunked_decoded(&mut reader, &mut sink, None).await;
+            } else if let Some(len) = content_length {
+                let _ = stream_exact_n(&mut reader, &mut sink, len).await;
+            } else {
+                let mut buf = vec![0u8; 64 * 1024];
+                while matches!(read_body(&mut reader, &mut buf).await, Ok(n) if n > 0) {}
+            }
+            writer.flush().await.map_err(|_| ())?;
+            return Ok((false, writer.moved));
+        }
+    }
 
     if bodyless {
         writer.flush().await.map_err(|_| ())?;
@@ -3847,11 +3873,12 @@ mod tests {
         assert!(text.ends_with("close-delimited"), "{text}");
     }
 
-    /// `HEAD` and bodyless statuses may advertise a `Content-Length` but never
-    /// carry a body; reading one would block on a live upstream forever.
+    /// `HEAD`, 204 and 304 may advertise a `Content-Length` but never carry a
+    /// body; a 205 still follows .NET's own length rules, so an origin body is
+    /// consumed and discarded and its connection is not reused.
     #[tokio::test]
     async fn bodyless_responses_are_not_read_past_the_head() {
-        for (method, status) in [("HEAD", 200u16), ("GET", 204), ("GET", 205), ("GET", 304)] {
+        for (method, status) in [("HEAD", 200u16), ("GET", 204), ("GET", 304)] {
             let mut reader: &[u8] = b"";
             let mut writer: Vec<u8> = Vec::new();
             let head = response_head(status, &[("Content-Length", "1234")]);
@@ -3861,6 +3888,27 @@ mod tests {
             assert!(keep.0, "{method} {status}");
             assert!(writer.ends_with(b"\r\n\r\n"), "{method} {status}");
         }
+
+        // A compliant 205 (zero length) stays open.
+        let mut reader: &[u8] = b"";
+        let mut writer: Vec<u8> = Vec::new();
+        let head = response_head(205, &[("Content-Length", "0")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(keep.0);
+        assert!(writer.ends_with(b"\r\n\r\n"));
+
+        // A 205 with an origin body consumes and discards it, then closes.
+        let mut reader: &[u8] = b"hello";
+        let mut writer: Vec<u8> = Vec::new();
+        let head = response_head(205, &[("Content-Length", "5")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(!keep.0);
+        assert_eq!(reader, b"", "the origin body is consumed");
+        assert!(writer.ends_with(b"\r\n\r\n"));
     }
 
     /// Local responses follow the same connection-intent rule as Kestrel.
