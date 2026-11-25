@@ -2027,7 +2027,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         reason,
                         error,
                         http1::REQUEST_BODY_FAILED_MESSAGE,
-                        crate::fwd::allow_private_network(req),
+                        // `HandleRequestBodyFailure` clears the response, which
+                        // also drops the PNA header the local middleware set.
+                        false,
                         http10,
                         true,
                         false,
@@ -2354,6 +2356,17 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             // destination authority appended; an oversized response head is
             // HttpClient's own limit message; the 100 s activity window is
             // YARP's `RequestTimedOut` (504).
+            // A request-body failure clears the response in YARP
+            // (`HandleRequestBodyFailure`), dropping the PNA header the local
+            // middleware had set; every other failure keeps it
+            // (`ReportErrorAsync` does not clear).
+            let pna = !matches!(
+                &failure,
+                UpstreamFailure::BodyClientTimedOut
+                    | UpstreamFailure::BodyUpstreamTimedOut
+                    | UpstreamFailure::BodyClientFailed
+                    | UpstreamFailure::BodyUpstreamFailed
+            ) && crate::fwd::allow_private_network(req);
             let (status, error, message) = match failure {
                 UpstreamFailure::TooLarge => (
                     502,
@@ -2407,7 +2420,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 },
                 error,
                 &message,
-                crate::fwd::allow_private_network(req),
+                pna,
                 http10,
                 // A body that stopped mid-copy leaves the rest on the client
                 // stream; Kestrel closes such a connection.
@@ -2441,7 +2454,9 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             write_half,
             http1::ForwarderError::ResponseHeaders,
             &message,
-            crate::fwd::allow_private_network(req),
+            // The `ResponseHeaders` catch clears the response, so the PNA header
+            // set before proxying does not survive.
+            false,
             http10,
             client_close || !body_sent,
             bodyless,

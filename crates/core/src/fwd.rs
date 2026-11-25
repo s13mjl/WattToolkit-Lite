@@ -5506,7 +5506,9 @@ async fn answer_pump_failure(
         reason,
         error,
         message,
-        allow_private_network(req2),
+        // `HandleRequestBodyFailure` clears the response, dropping the PNA
+        // header the local middleware had set.
+        false,
         http10,
         true,
         false,
@@ -6097,7 +6099,9 @@ where
             .write_all(&http1::forwarder_error(
                 http1::ForwarderError::ResponseHeaders,
                 &message,
-                allow_private_network(req2),
+                // The `ResponseHeaders` catch clears the response, so the PNA
+                // header set before proxying does not survive.
+                false,
                 http10,
                 client_close || !body_sent,
                 method.eq_ignore_ascii_case("HEAD"),
