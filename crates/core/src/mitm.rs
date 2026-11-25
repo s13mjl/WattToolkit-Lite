@@ -606,9 +606,14 @@ async fn handle_h2_request(
                     writer.finish();
                 } else {
                     // `HttpTransformer.TransformResponseTrailersAsync` copies the
-                    // response trailers; h2 carries them as a trailing HEADERS frame.
+                    // response trailers through `CopyResponseHeaders`, so the same
+                    // `_headersToExclude` set applies: a hop-by-hop trailer never
+                    // reaches the client (h2 rejects such field names too).
                     let mut map = http::HeaderMap::new();
                     for (name, value) in &trailers {
+                        if !h2_trailer_allowed(name) {
+                            continue;
+                        }
                         if let (Ok(name), Ok(value)) = (
                             http::header::HeaderName::from_bytes(name.as_bytes()),
                             http::header::HeaderValue::from_str(value),
@@ -698,6 +703,14 @@ async fn send_h2_response_head(
         .send_response(response, bodyless)
         .map_err(|e| e.to_string())?;
     Ok(if bodyless { None } else { Some(send) })
+}
+
+/// YARP copies trailing headers with the same `_headersToExclude` set as the
+/// response headers (`CopyResponseHeaders` backs
+/// `TransformResponseTrailersAsync`), so a hop-by-hop trailer is dropped before
+/// it reaches the h2 trailing HEADERS frame.
+fn h2_trailer_allowed(name: &str) -> bool {
+    !http1::is_excluded_header(name)
 }
 
 /// How long the HTTP/2 leg waits for the response head the forwarding task
@@ -2945,6 +2958,18 @@ mod tests {
             &sni,
             false
         ));
+    }
+
+    /// YARP filters trailing headers through its excluded-header set, so a
+    /// hop-by-hop name is never written as an h2 trailing field.
+    #[test]
+    fn response_trailers_drop_hop_by_hop_names() {
+        assert!(!h2_trailer_allowed("Connection"));
+        assert!(!h2_trailer_allowed("transfer-encoding"));
+        assert!(!h2_trailer_allowed("TE"));
+        assert!(!h2_trailer_allowed("alt-svc"));
+        assert!(h2_trailer_allowed("grpc-status"));
+        assert!(h2_trailer_allowed("X-Trailer"));
     }
 
     /// `@ipaddress` is expanded per endpoint (`WithIPAddress`), inside longer
