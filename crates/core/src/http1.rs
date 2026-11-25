@@ -967,6 +967,81 @@ fn push_header_value<'a>(
     }
 }
 
+/// Kestrel's `HttpRequestHeaders` enumerator order (pseudo headers omitted):
+/// YARP copies request headers in this order and `SocketsHttpHandler` writes its
+/// store in insertion order, so the origin sees this sequence, then unknown
+/// headers in the client's order, then the fixup-appended upgrades.
+const KNOWN_REQUEST_ORDER: &[&str] = &[
+    "accept",
+    "connection",
+    "host",
+    "user-agent",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "access-control-request-headers",
+    "access-control-request-method",
+    "alt-used",
+    "authorization",
+    "baggage",
+    "cache-control",
+    "content-type",
+    "cookie",
+    "correlation-context",
+    "date",
+    "expect",
+    "from",
+    "grpc-accept-encoding",
+    "grpc-encoding",
+    "grpc-timeout",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "keep-alive",
+    "max-forwards",
+    "origin",
+    "pragma",
+    "proxy-authorization",
+    "range",
+    "referer",
+    "request-id",
+    "te",
+    "traceparent",
+    "tracestate",
+    "transfer-encoding",
+    "translate",
+    "upgrade",
+    "upgrade-insecure-requests",
+    "via",
+    "warning",
+    "content-length",
+];
+
+fn join_request_values(lower: &str, values: &[&str]) -> String {
+    let separator = if lower == "cookie" {
+        "; "
+    } else if lower == "user-agent" {
+        " "
+    } else {
+        ", "
+    };
+    values.join(separator)
+}
+
+fn append_request_header(
+    out: &mut Vec<u8>,
+    merged: &[(String, String, Vec<&str>)],
+    lower: &str,
+) -> bool {
+    let Some((_, name, values)) = merged.iter().find(|(key, _, _)| key == lower) else {
+        return false;
+    };
+    out.extend_from_slice(format!("{name}: {}\r\n", join_request_values(lower, values)).as_bytes());
+    true
+}
+
 /// Version-aware form of `write_request_head`.
 pub fn write_request_head_version(
     req: &HttpRequest,
@@ -1018,8 +1093,6 @@ pub fn write_request_head_version(
     // make the upstream parse the body as chunk framing (GitHub answers every
     // page chunked, so every POST would break). The decoded body is re-framed
     // with a Content-Length instead.
-    // .NET writes `Host` before every other request header.
-    out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
     let mut body_was_framed = false;
     // WebSocket/other protocol upgrades are the one case where the hop-by-hop
     // `Upgrade` header must reach the origin; without it the 101 handshake can
@@ -1085,23 +1158,6 @@ pub fn write_request_head_version(
         let value: &str = if kl == "cookie" { v.trim() } else { v };
         push_header_value(&mut merged, &kl, name, value);
     }
-    // .NET serializes the request headers first and the content headers
-    // (Content-Type and friends) last, each group in insertion order.
-    for content_group in [false, true] {
-        for (lower, name, values) in &merged {
-            if is_content_header(lower) != content_group {
-                continue;
-            }
-            let separator = if lower == "cookie" {
-                "; "
-            } else if lower == "user-agent" {
-                " "
-            } else {
-                ", "
-            };
-            out.extend_from_slice(format!("{name}: {}\r\n", values.join(separator)).as_bytes());
-        }
-    }
     // .NET writes `Content-Length: 0` when a method that must carry a body has no
     // content (`HttpConnection`'s request writer, `HttpMethod.MustHaveRequestBody`),
     // and YARP always hands the forwarder a content object - a bodyless POST
@@ -1118,30 +1174,68 @@ pub fn write_request_head_version(
         .iter()
         .any(|(name, _)| !name.eq_ignore_ascii_case("content-length") && is_content_header(name));
     let zero_length = must_have_body || has_content_header;
-    match framing {
-        None => {
-            if body_was_framed {
-                out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
-            } else if zero_length {
-                out.extend_from_slice(b"Content-Length: 0\r\n");
-            }
+    // Kestrel's enumerator fixes the order of its known request headers; YARP
+    // copies them in that order and `SocketsHttpHandler` writes the store in
+    // insertion order. Unknown headers keep the client's order, the transform
+    // appends `TE: trailers`, the upgrade fixup appends `Connection`/`Upgrade`,
+    // and HttpClient appends its chunked framing before the content headers.
+    for lower in KNOWN_REQUEST_ORDER {
+        if is_excluded_header(lower) || is_content_header(lower) {
+            continue;
         }
-        Some(BodyFraming::Length(n)) => {
-            out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes());
+        if *lower == "host" {
+            out.extend_from_slice(format!("Host: {host_value}\r\n").as_bytes());
+            continue;
         }
-        Some(BodyFraming::Chunked) => {
-            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-        }
-        Some(BodyFraming::None) => {
-            if zero_length {
-                out.extend_from_slice(b"Content-Length: 0\r\n");
-            }
-        }
+        append_request_header(&mut out, &merged, lower);
     }
+    for (lower, name, values) in &merged {
+        if is_content_header(lower)
+            || matches!(lower.as_str(), "te" | "upgrade")
+            || KNOWN_REQUEST_ORDER.contains(&lower.as_str())
+        {
+            continue;
+        }
+        out.extend_from_slice(
+            format!("{name}: {}\r\n", join_request_values(lower, values)).as_bytes(),
+        );
+    }
+    // `TransformRequestAsync` re-adds `TE: trailers`; the upgrade fixup then
+    // restores `Connection` and every `Upgrade` value from the client.
+    append_request_header(&mut out, &merged, "te");
     if upgrade.is_some() {
         if let Some(token) = connection_upgrade_token {
             out.extend_from_slice(format!("Connection: {token}\r\n").as_bytes());
         }
+        append_request_header(&mut out, &merged, "upgrade");
+    }
+    // `HttpClient`'s framing decision appends the chunked coding after the
+    // fixups and before the content headers.
+    if matches!(framing, Some(BodyFraming::Chunked)) {
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    }
+    // Content group: Content-Type first, then a client-declared length, the
+    // remaining content headers in the client's order, and an empty content
+    // object's computed zero at the end.
+    append_request_header(&mut out, &merged, "content-type");
+    let explicit_length = match framing {
+        Some(BodyFraming::Length(n)) => Some(n.to_string()),
+        None if body_was_framed => Some(req.body.len().to_string()),
+        _ => None,
+    };
+    if let Some(length) = &explicit_length {
+        out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
+    }
+    for (lower, name, values) in &merged {
+        if !is_content_header(lower) || lower == "content-type" {
+            continue;
+        }
+        out.extend_from_slice(
+            format!("{name}: {}\r\n", join_request_values(lower, values)).as_bytes(),
+        );
+    }
+    if explicit_length.is_none() && !matches!(framing, Some(BodyFraming::Chunked)) && zero_length {
+        out.extend_from_slice(b"Content-Length: 0\r\n");
     }
     out.extend_from_slice(b"\r\n");
     out
@@ -4943,6 +5037,121 @@ mod tests {
         assert!(wire.contains("\r\nUser-Agent: u1 u2\r\n"), "{wire}");
         assert!(wire.contains("\r\nCookie: a=b; c=d\r\n"), "{wire}");
         assert_eq!(wire.matches("x-multi").count(), 1, "{wire}");
+    }
+
+    fn request_header_names(wire: &str) -> Vec<&str> {
+        wire.lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split(':').next().unwrap_or(""))
+            .collect()
+    }
+
+    /// Kestrel's known-header order, then unknown headers, then the content
+    /// group with Content-Type before the client-declared length.
+    #[test]
+    fn the_outbound_order_follows_kestrel_then_the_content_group() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/x".to_string(),
+            headers: vec![
+                ("X-Unknown".to_string(), "u".to_string()),
+                ("Referer".to_string(), "https://r/".to_string()),
+                ("Host".to_string(), "example.com".to_string()),
+                ("Accept".to_string(), "*/*".to_string()),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("User-Agent".to_string(), "ua".to_string()),
+                ("Content-Length".to_string(), "2".to_string()),
+            ],
+            body: b"hi".to_vec(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert_eq!(
+            request_header_names(&wire),
+            vec![
+                "Accept",
+                "Host",
+                "User-Agent",
+                "Referer",
+                "X-Unknown",
+                "Content-Type",
+                "Content-Length",
+            ],
+            "{wire}"
+        );
+    }
+
+    /// The upgrade fixup lands after the unknown headers and before the content
+    /// group; the empty content object's zero length closes the content group.
+    #[test]
+    fn the_upgrade_fixup_sits_between_the_request_and_content_headers() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/socket".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Connection".to_string(), "keep-alive, upgrade".to_string()),
+                ("Upgrade".to_string(), "websocket".to_string()),
+                ("X-Unknown".to_string(), "u".to_string()),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            None,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            request_header_names(&wire),
+            vec![
+                "Host",
+                "X-Unknown",
+                "Connection",
+                "Upgrade",
+                "Content-Type",
+                "Content-Length",
+            ],
+            "{wire}"
+        );
+        assert!(wire.contains("\r\nContent-Length: 0\r\n"), "{wire}");
+    }
+
+    /// `TE: trailers` is re-added by the transform, the chunked coding follows
+    /// the fixups, and both precede the content group.
+    #[test]
+    fn the_chunked_framing_follows_te_trailers_and_precedes_content() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/x".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("TE".to_string(), "trailers".to_string()),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            Some(BodyFraming::Chunked),
+            false,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(
+            request_header_names(&wire),
+            vec!["Host", "TE", "Transfer-Encoding", "Content-Type"],
+            "{wire}"
+        );
+        assert!(!wire.contains("Content-Length"), "{wire}");
     }
 
     /// An asterisk-form target has an empty Kestrel Path, so the rebuilt URI is
