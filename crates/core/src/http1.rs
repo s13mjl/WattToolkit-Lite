@@ -1710,7 +1710,7 @@ pub(crate) fn drops_zero_content_length(status: u16) -> bool {
 /// `[IPv6]` with at least three characters inside and an optional `:port`, or a
 /// run of `!$&'()-._~`/alphanumerics with an optional all-digit port. Empty is
 /// valid.
-fn is_valid_host_header(host: &str) -> bool {
+pub(crate) fn is_valid_host_header(host: &str) -> bool {
     const ALLOWED: &[u8] =
         b"!$&'()-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let bytes = host.as_bytes();

@@ -478,35 +478,13 @@ async fn handle_h2_request(
         return Ok(());
     }
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut has_host = false;
     for (name, value) in parts.headers.iter() {
-        if name.as_str().eq_ignore_ascii_case("host") {
-            has_host = true;
-        }
         // The original Kestrel's `RequestHeaderEncodingSelector` is UTF-8, with
         // the replacement fallback: bytes that are not valid UTF-8 reach the
         // application as U+FFFD; neither the stream nor the connection is
         // aborted (probe-confirmed).
         let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
         headers.push((name.as_str().to_string(), value));
-    }
-    // RFC 9113 requires `:authority` and a `Host` header to agree; a mismatch
-    // is a malformed request that Kestrel resets on the stream.
-    if let (Some(authority), Some((_, host))) = (
-        &authority,
-        headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("host")),
-    ) {
-        if !host.eq_ignore_ascii_case(authority) {
-            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-            return Ok(());
-        }
-    }
-    if !has_host {
-        if let Some(authority) = &authority {
-            headers.push(("Host".to_string(), authority.clone()));
-        }
     }
     // Every decoded header goes through Kestrel's `HttpRequestHeaders.Append`,
     // so a malformed or duplicated `Content-Length` aborts the header block
@@ -523,22 +501,42 @@ async fn handle_h2_request(
             return Ok(());
         }
     };
+    // Kestrel's `TryValidateAuthorityAndHost`: `:authority` wins and replaces
+    // the Host header (the comment in Kestrel: "we don't want mismatched
+    // :authority and Host headers, replace Host if :authority is defined"), and
+    // the surviving host must be a single valid value.
+    let host_text = match &authority {
+        Some(authority) => {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Host"));
+            headers.push(("Host".to_string(), authority.clone()));
+            authority.clone()
+        }
+        None => {
+            if headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Host"))
+                .count()
+                > 1
+            {
+                let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                return Ok(());
+            }
+            headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        }
+    };
+    if !http1::is_valid_host_header(&host_text) {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
     // Kestrel's request-line budget for h2: a plain CONNECT returns before
     // this check, every other method is measured with the connection scheme.
-    if !is_connect {
-        let host_text = authority
-            .as_deref()
-            .or_else(|| {
-                headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
-                    .map(|(_, value)| value.as_str())
-            })
-            .unwrap_or_default();
-        if http1::h2_request_line_too_long(&method, host_text, &path) {
-            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-            return Ok(());
-        }
+    if !is_connect && http1::h2_request_line_too_long(&method, &host_text, &path) {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
     }
     // The body is no longer assembled here: its DATA frames are pumped to the
     // upstream by `pump_stream_body`. A declared length is forwarded as is,
@@ -4558,14 +4556,16 @@ mod tests {
         );
     }
 
-    /// A `Host` header that disagrees with `:authority` is malformed (RFC 9113)
-    /// and resets the stream.
+    /// Kestrel's `TryValidateAuthorityAndHost` prefers `:authority` and
+    /// replaces the Host header with it ("we don't want mismatched :authority
+    /// and Host headers"), so the origin sees the authority as Host.
     #[tokio::test]
-    async fn an_h2_host_authority_mismatch_is_reset() {
+    async fn an_h2_authority_replaces_a_different_host_header() {
         let root = crate::cert::test_root();
-        let agent = test_agent(None).await;
+        let (up_addr, seen) = test_tls_upstream(0).await;
+        let agent = test_agent(Some(up_addr)).await;
         let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
-        let addr = test_mitm_listener(rt, 443).await;
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
         let (mut send, _driver) = test_h2_client(&root, addr).await;
         let request = http::Request::builder()
             .method("GET")
@@ -4574,10 +4574,11 @@ mod tests {
             .body(())
             .unwrap();
         let (response, _) = send.send_request(request, true).unwrap();
-        assert!(
-            response.await.is_err(),
-            "the stream must be reset with the protocol error"
-        );
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let (head, _body) = seen.await.unwrap();
+        assert!(head.contains("Host: upstream.test\r\n"), "{head}");
+        assert!(!head.to_lowercase().contains("host: other.test"), "{head}");
     }
 
     /// A body-bearing request that fails before the body is forwarded is
