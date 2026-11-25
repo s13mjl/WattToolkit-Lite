@@ -2181,6 +2181,24 @@ mod tests {
         );
     }
 
+    /// `Response.Redirect` appends `RawUrl()`: the decoded path of the target,
+    /// so `%66oo` appears as `foo` in the Location.
+    #[tokio::test]
+    async fn an_accelerated_redirect_uses_the_decoded_location() {
+        let answer = proxy_response(
+            true,
+            true,
+            false,
+            Vec::new(),
+            "http://store.steampowered.com/%66oo?x=1",
+        )
+        .await;
+        assert!(
+            answer.contains("\r\nLocation: https://store.steampowered.com/foo?x=1\r\n"),
+            "unexpected answer: {answer}"
+        );
+    }
+
     #[tokio::test]
     async fn an_unmatched_host_is_not_redirected() {
         // Only accelerated hosts are redirected (deviation from the original
