@@ -1431,6 +1431,14 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
         prebuffered = Some(bytes);
     }
+    // `HttpTransformer.TransformRequestAsync` removes the content
+    // `Content-Length` when the request also carries `Transfer-Encoding`, and
+    // removes it again from the HEADERS it copies; only an HTTP/2 client can
+    // legally reach that state (`TE: trailers` plus a length). The origin must
+    // therefore see the chunked coding, not a fixed length.
+    if te_trailers && matches!(framing, Some(http1::BodyFraming::Length(_))) {
+        framing = Some(http1::BodyFraming::Chunked);
+    }
     // Whether a body is copied: `StreamCopier` resets YARP's activity timer on
     // every body read/write, so a copied body gives the head a fresh window,
     // while a bodyless request has spent its connect time against the same 100 s.
@@ -1548,14 +1556,22 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 Err(http1::PumpFailure::UpstreamFailed) => Err(AttemptFailure::BodyUpstreamFailed),
             },
             BodySource::H2 { mode, reader } => {
-                match http1::pump_stream_body_checked(
-                    reader,
-                    stream,
-                    mode,
-                    http1::BODY_IDLE_TIMEOUT,
-                )
-                .await
-                {
+                let pumped = match mode {
+                    http1::PumpMode::Length(n) if te_trailers => {
+                        http1::pump_length_as_chunked(reader, stream, n, http1::BODY_IDLE_TIMEOUT)
+                            .await
+                    }
+                    _ => {
+                        http1::pump_stream_body_checked(
+                            reader,
+                            stream,
+                            mode,
+                            http1::BODY_IDLE_TIMEOUT,
+                        )
+                        .await
+                    }
+                };
+                match pumped {
                     Ok(()) => Ok(()),
                     Err(http1::PumpFailure::ClientTimedOut) => {
                         Err(AttemptFailure::BodyClientTimedOut)

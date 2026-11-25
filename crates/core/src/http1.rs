@@ -981,6 +981,33 @@ pub(crate) async fn pump_stream_body_checked<R: AsyncReadExt + Unpin, W: AsyncWr
     }
 }
 
+/// Copy exactly `n` bytes to the upstream, writing them as chunked data with a
+/// terminating empty chunk. `SocketsHttpHandler` chunk-encodes a request whose
+/// declared length was removed because the client also sent `Transfer-Encoding`
+/// (only an HTTP/2 `TE: trailers` can reach that state).
+pub(crate) async fn pump_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    n: u64,
+    idle: std::time::Duration,
+) -> Result<(), PumpFailure> {
+    let mut left = usize::try_from(n).map_err(|_| PumpFailure::ClientFailed)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let to_read = left.min(buf.len());
+        let read = pump_read(reader, &mut buf[..to_read], idle).await?;
+        if read == 0 {
+            return Err(PumpFailure::ClientFailed);
+        }
+        pump_write(writer, format!("{read:x}\r\n").as_bytes(), idle).await?;
+        pump_write(writer, &buf[..read], idle).await?;
+        pump_write(writer, b"\r\n", idle).await?;
+        left -= read;
+    }
+    pump_write(writer, b"0\r\n\r\n", idle).await?;
+    Ok(())
+}
+
 /// Read exactly `n` bytes into a new vector.
 async fn read_n<R: AsyncReadExt + Unpin>(reader: &mut R, n: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
@@ -4425,6 +4452,36 @@ mod tests {
         assert!(text.contains("Transfer-Encoding: chunked\r\n"), "{text}");
         assert!(text.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{text}");
         assert!(!text.to_lowercase().contains("connection:"), "{text}");
+    }
+
+    /// YARP removes the client's `Content-Length` from the forwarded content
+    /// when the request also carries `Transfer-Encoding`; only an h2
+    /// `TE: trailers` request can reach that state, and it must go upstream
+    /// chunked while the body still ends exactly at the declared length.
+    #[tokio::test]
+    async fn a_length_body_with_h2_trailers_is_chunked_upstream() {
+        let mut reader: &[u8] = b"hello world";
+        let mut writer = Vec::new();
+        pump_length_as_chunked(
+            &mut reader,
+            &mut writer,
+            11,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer, b"b\r\nhello world\r\n0\r\n\r\n");
+        let mut empty: &[u8] = b"";
+        let mut writer = Vec::new();
+        pump_length_as_chunked(
+            &mut empty,
+            &mut writer,
+            0,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer, b"0\r\n\r\n");
     }
 
     /// Kestrel echoes the client's connection intent: an HTTP/1.1 close request
