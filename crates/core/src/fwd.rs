@@ -987,15 +987,36 @@ extern "system" {
 /// Request.Headers.UserAgent, OrdinalIgnoreCase)` - the header value is
 /// replaced wholesale, and `${origin}` matches case-insensitively.
 pub(crate) fn apply_fake_user_agent(req: &mut http1::HttpRequest, template: &str) {
-    let origin = req.header("User-Agent").unwrap_or("").to_string();
-    let value = replace_ignore_case(template, "${origin}", &origin);
-    match req
+    // `Request.Headers.UserAgent` is a `StringValues`: its implicit string form
+    // (`StringValues.ToString`) joins the non-empty values with a comma, and
+    // the assignment replaces every line with that one rewritten value.
+    let origin = req
         .headers
-        .iter_mut()
-        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-    {
-        Some((_, v)) => *v = value,
-        None => req.headers.push(("User-Agent".to_string(), value)),
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    let value = replace_ignore_case(template, "${origin}", &origin);
+    let mut replaced = false;
+    let mut i = 0;
+    while i < req.headers.len() {
+        if !req.headers[i].0.eq_ignore_ascii_case("user-agent") {
+            i += 1;
+            continue;
+        }
+        if replaced {
+            req.headers.remove(i);
+            continue;
+        }
+        // The header keeps the first line's spelling and position.
+        req.headers[i].1 = value.clone();
+        replaced = true;
+        i += 1;
+    }
+    if !replaced {
+        req.headers.push(("User-Agent".to_string(), value));
     }
 }
 
@@ -1440,6 +1461,35 @@ mod tests {
         };
         apply_fake_user_agent(&mut bare, "Only ${origin}");
         assert_eq!(bare.header("User-Agent"), Some("Only "));
+    }
+
+    /// Multiple `User-Agent` lines are one `StringValues` to the original: the
+    /// template sees the non-empty values comma-joined (`StringValues.ToString`)
+    /// and the assignment collapses them into a single rewritten line.
+    #[test]
+    fn multiple_user_agent_lines_join_and_collapse() {
+        let mut req = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("User-Agent".to_string(), "first".to_string()),
+                ("X-Middle".to_string(), "1".to_string()),
+                ("User-Agent".to_string(), String::new()),
+                ("User-Agent".to_string(), "second".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        apply_fake_user_agent(&mut req, "W[${origin}]");
+        let agents: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(agents, vec!["W[first,second]"]);
+        let names: Vec<&str> = req.headers.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(names, vec!["Host", "User-Agent", "X-Middle"]);
     }
 
     #[test]
