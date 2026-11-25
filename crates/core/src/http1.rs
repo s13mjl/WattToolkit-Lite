@@ -1058,12 +1058,14 @@ pub fn write_request_head_version(
             }
             continue;
         }
-        // YARP's excluded set, plus `Trailer`, which was already consumed by
-        // the chunked reader. `Transfer-Encoding` falls through to the framing
+        // YARP's excluded set. `Transfer-Encoding` falls through to the framing
         // branch below (it decides `body_was_framed`). `Expect` is not
         // excluded: YARP copies it, and the origin may answer a
         // `100-continue` request before reading the body (`EXPECT_100_TIMEOUT`).
-        if (is_excluded_header(&kl) && kl != "transfer-encoding") || kl == "trailer" {
+        // `Trailer` is not in the excluded set either: the transformer copies
+        // the declaration like any other header, even though the copied body
+        // never carries the trailer fields themselves.
+        if is_excluded_header(&kl) && kl != "transfer-encoding" {
             continue;
         }
         if kl == "transfer-encoding" || kl == "content-length" {
@@ -3636,6 +3638,38 @@ mod tests {
             ..bare
         };
         assert!(expects_continue(&first_line));
+    }
+
+    /// `Trailer` is not in YARP's request exclusion set: the declaration is
+    /// copied to the origin like any other header. The fields themselves still
+    /// never travel (`StreamCopyHttpContent` has no trailer support), which the
+    /// chunked reader drops on its own.
+    #[test]
+    fn the_trailer_request_header_is_forwarded() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/upload".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Trailer".to_string(), "x-trailer".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            Some(BodyFraming::Chunked),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(wire.contains("\r\nTrailer: x-trailer\r\n"), "{wire}");
+        assert!(
+            wire.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{wire}"
+        );
     }
 
     /// A declared zero length carries no body to wait for; chunked and a
