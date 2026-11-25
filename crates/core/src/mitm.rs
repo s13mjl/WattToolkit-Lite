@@ -5380,4 +5380,36 @@ mod tests {
             "{text}"
         );
     }
+
+    /// A chunked CONNECT body that YARP never reads is drained after the 502,
+    /// so the connection can parse the next request (Kestrel drains unread
+    /// request bodies too).
+    #[tokio::test]
+    async fn a_decrypted_connect_body_is_drained_before_the_next_request() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 9).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let answer = read_until(&mut tls, Some(b"0\r\n\r\n")).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        tls.write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, Some(b"0\r\n\r\n")).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(
+            text.contains("RequestCreation:Unsupported request method 'CONNECT'."),
+            "{text}"
+        );
+    }
 }
