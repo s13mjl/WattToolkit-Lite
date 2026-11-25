@@ -1845,7 +1845,17 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     let replayable = body.replayable();
     // A 502 can keep the connection only when nothing of the next request is
     // still on the stream: streamed and HTTP/2 bodies are not drained here.
-    let bodyless = matches!(body, BodySource::Buffered) && req.body.is_empty();
+    // An h2 request that already ended with `Content-Length: 0` has no body
+    // either (YARP's `EmptyHttpContent`), so it counts as bodyless.
+    let bodyless = match &body {
+        BodySource::Buffered => req.body.is_empty(),
+        BodySource::Streamed(_) => false,
+        BodySource::H2 {
+            mode: http1::PumpMode::Length(0),
+            ..
+        } => true,
+        BodySource::H2 { .. } => false,
+    };
     // Whether the client waits on `Expect: 100-continue`: only an HTTP/1.1
     // streamed body needs the interim reply, and only once the forwarded
     // exchange is ready to read it.
