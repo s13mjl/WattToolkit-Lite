@@ -417,9 +417,13 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // hand by then, so a second exchange would only confuse the response read.
     // Kestrel sends no 100 when there is no body to read (no framing or a zero
     // length), probe-confirmed for GET, POST/CL:0 and an unframed POST.
-    let expects_continue = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Expect") && v.to_lowercase().contains("100-continue")
-    });
+    // `ProduceContinueAsync` compares only the first `Expect` value, exactly
+    // `100-continue` (OrdinalIgnoreCase); a list or other expectation gets no
+    // interim reply.
+    let expects_continue = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Expect"))
+        .is_some_and(|(_, v)| v.eq_ignore_ascii_case("100-continue"));
     let has_body = matches!(framing, BodyFraming::Length(n) if n > 0)
         || matches!(framing, BodyFraming::Chunked);
     // HTTP/1.0 does not define `Expect`: Kestrel ignores it there and never
@@ -1189,15 +1193,15 @@ pub async fn read_response_head_checked<R: AsyncReadExt + Unpin>(
 /// it starts sending the content.
 pub(crate) const EXPECT_100_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Whether the request declares `Expect: 100-continue`. The header is forwarded
-/// to the origin, whose reply decides whether the body is sent at all.
+/// Whether the request declares `Expect: 100-continue`. Kestrel's
+/// `ProduceContinueAsync` compares only the first `Expect` value, exactly
+/// `100-continue`; the header is still forwarded to the origin, whose reply
+/// decides whether the body is sent at all.
 pub(crate) fn expects_continue(req: &HttpRequest) -> bool {
-    req.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("Expect")
-            && value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("100-continue"))
-    })
+    req.headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Expect"))
+        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("100-continue"))
 }
 
 /// Whether a request body still has bytes to send. A declared zero length and
@@ -3599,6 +3603,33 @@ mod tests {
             body: Vec::new(),
         };
         assert!(!expects_continue(&bare));
+        // Kestrel compares only the first Expect value, exactly.
+        let listed = HttpRequest {
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Expect".to_string(), "100-continue, gzip".to_string()),
+            ],
+            ..bare.clone()
+        };
+        assert!(!expects_continue(&listed));
+        let second_line = HttpRequest {
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Expect".to_string(), "gzip".to_string()),
+                ("Expect".to_string(), "100-continue".to_string()),
+            ],
+            ..bare.clone()
+        };
+        assert!(!expects_continue(&second_line));
+        let first_line = HttpRequest {
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Expect".to_string(), "100-continue".to_string()),
+                ("Expect".to_string(), "gzip".to_string()),
+            ],
+            ..bare
+        };
+        assert!(expects_continue(&first_line));
     }
 
     /// A declared zero length carries no body to wait for; chunked and a
