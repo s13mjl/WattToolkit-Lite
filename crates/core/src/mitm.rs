@@ -211,7 +211,10 @@ async fn handle_conn(
         // One stream for both directions: `read_request_head` may have to answer
         // `Expect: 100-continue` while reading the head, and the body stays on
         // this stream until it is forwarded.
-        let (req, framing, http10) = match http1::read_request_head(&mut tls).await {
+        // Kestrel answers `Expect: 100-continue` when the application starts
+        // reading the body, not while parsing the head; `exchange` writes the
+        // interim reply right before it pumps.
+        let (req, framing, http10) = match http1::read_request_head_without_100(&mut tls).await {
             Some(parts) => parts,
             None => break,
         };
@@ -1165,6 +1168,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     body: BodySource<'_>,
     http10: bool,
     te_trailers: bool,
+    client_continue: bool,
 ) -> Result<(http1::ResponseHead, bool), AttemptFailure> {
     // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
     // target the client sent.
@@ -1249,6 +1253,28 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                     return Ok((head, false));
                 }
             }
+        }
+    }
+    // Kestrel sends the client's interim reply when the application starts
+    // reading the request body: YARP reads it only after the origin answered
+    // 100 or the 1 s window expired (an early final response returned above,
+    // and then no 100 is sent).
+    if client_continue {
+        let interim = async {
+            client
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .ok()?;
+            client.flush().await.ok()?;
+            Some(())
+        };
+        if tokio::time::timeout(http1::CONNECT_TIMEOUT, interim)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return Err(AttemptFailure::Write);
         }
     }
     // No overall deadline on the body - an upload may legitimately take minutes -
@@ -1425,6 +1451,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     body: &mut BodySource<'_>,
     http10: bool,
     te_trailers: bool,
+    client_continue: bool,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
         let via = if agent_on {
@@ -1454,6 +1481,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             body.reborrow(),
             http10,
             te_trailers,
+            client_continue,
         )
         .await
         {
@@ -1563,6 +1591,15 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // A 502 can keep the connection only when nothing of the next request is
     // still on the stream: streamed and HTTP/2 bodies are not drained here.
     let bodyless = matches!(body, BodySource::Buffered) && req.body.is_empty();
+    // Whether the client waits on `Expect: 100-continue`: only an HTTP/1.1
+    // streamed body needs the interim reply, and only once the forwarded
+    // exchange is ready to read it.
+    let client_continue = !http10
+        && http1::expects_continue(req)
+        && match &body {
+            BodySource::Streamed(framing) => http1::framing_has_body(Some(*framing)),
+            _ => false,
+        };
     let cfg = rt.config.read().unwrap().clone();
     // The manifest's own patterns are matched against the request URL -
     // `TryGetDomainConfig` receives `host[:port]/path?query`
@@ -1787,6 +1824,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             body.reborrow(),
             http10,
             te_trailers,
+            client_continue,
         )
         .await
         {
@@ -2029,6 +2067,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         &mut body,
         http10,
         te_trailers,
+        client_continue,
     )
     .await;
     if matches!(outcome, Err(UpstreamFailure::Connect)) && !agent_on {
@@ -2115,6 +2154,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 &mut body,
                 http10,
                 te_trailers,
+                client_continue,
             )
             .await;
             if !matches!(outcome, Err(UpstreamFailure::Connect)) {
@@ -4256,8 +4296,8 @@ mod tests {
         );
         let (head, body) = seen.await.unwrap();
         // The expectation is forwarded - the origin decides whether the body
-        // is wanted - while the interim answer to the client comes from the
-        // local head reader.
+        // is wanted - and the client's interim reply is written when the leg
+        // starts reading the body (after the origin's 100 or the 1 s window).
         assert!(
             head.to_lowercase().contains("expect: 100-continue"),
             "{head}"

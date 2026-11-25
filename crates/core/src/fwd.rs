@@ -355,7 +355,9 @@ pub async fn run_steered_tunnel_on(listener: TcpListener, rt: FwdRuntime) -> Res
 /// retry the PAC fetch forever.
 async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
     loop {
-        let (req, framing, http10) = match http1::read_request_head(&mut tcp).await {
+        // Kestrel answers `Expect: 100-continue` when the application starts
+        // reading the body; the forwarding leg does that in `transmit_http`.
+        let (req, framing, http10) = match http1::read_request_head_without_100(&mut tcp).await {
             Some(parts) => parts,
             None => return Ok(()),
         };
@@ -4668,6 +4670,11 @@ async fn handle_http_body(
     // once the request has been parsed; the manifest lookup, the dialling and
     // the body copy are all inside the time it reports.
     let started = std::time::Instant::now();
+    // Kestrel writes the interim 100 only once the application starts reading
+    // the request body; `transmit_http` does so after the origin's 100 or the
+    // 1 s window, and never for an early final response.
+    let client_continue =
+        !http10 && http1::expects_continue(&req) && http1::framing_has_body(framing);
     let uri = req.path.trim();
     // Scheme matching is case-insensitive (the original compares
     // `Request.Scheme`, which Kestrel normalizes to lower case).
@@ -5090,6 +5097,7 @@ async fn handle_http_body(
                     framing,
                     http10,
                     client_close,
+                    client_continue,
                 )
                 .await?
                 {
@@ -5151,6 +5159,7 @@ async fn handle_http_body(
                 framing,
                 http10,
                 client_close,
+                client_continue,
             )
             .await?;
             match outcome {
@@ -5694,6 +5703,7 @@ async fn transmit_http<S>(
     mut framing: Option<http1::BodyFraming>,
     http10: bool,
     client_close: bool,
+    client_continue: bool,
 ) -> Result<TransmitOutcome, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -5793,6 +5803,19 @@ where
         }
     }
     let body_sent = early_head.is_none() && early_error.is_none();
+    // Kestrel writes the interim reply when the application starts reading the
+    // body, i.e. after the origin's 100 or the 1 s window; an early final
+    // response (handled above) never gets one.
+    if client_continue && body_sent {
+        if tcp
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_err()
+            || tcp.flush().await.is_err()
+        {
+            return Ok(TransmitOutcome::ClientBroken);
+        }
+    }
     if body_sent {
         if let Some(bytes) = prebuffered {
             // The request body was read from the client before the head; it goes
