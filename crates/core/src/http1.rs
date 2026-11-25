@@ -181,8 +181,9 @@ async fn reject_parse<S: AsyncWriteExt + Unpin>(stream: &mut S, reject: HeadReje
 /// Whether the buffered head ends with two adjacent line terminators. The
 /// original Kestrel keeps `DisableHttp1LineFeedTerminators` at its default
 /// (off), so a bare `\n` terminates a line exactly like `\r\n`; the blank line
-/// may therefore be `\n\n`, `\r\n\n`, `\n\r\n` or `\r\n\r\n`.
-fn request_head_complete(buf: &[u8]) -> bool {
+/// may therefore be `\n\n`, `\r\n\n`, `\n\r\n` or `\r\n\r\n`. The same lenient
+/// line splitting applies to the response heads SocketsHttpHandler reads.
+fn head_is_complete(buf: &[u8]) -> bool {
     let Some(last) = buf.len().checked_sub(1) else {
         return false;
     };
@@ -252,7 +253,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                         write_reject(stream, "414 URI Too Long").await;
                         return None;
                     }
-                } else if request_head_complete(&buf) {
+                } else if head_is_complete(&buf) {
                     break;
                 } else if buf.ends_with(b"\n") {
                     headers_seen += 1;
@@ -1477,7 +1478,7 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
             Ok(0) => return None,
             Ok(_) => {
                 buf.push(byte[0]);
-                if buf.ends_with(b"\r\n\r\n") {
+                if head_is_complete(&buf) {
                     break;
                 }
                 if buf.len() > MAX_RESPONSE_HEADERS_LENGTH {
@@ -1496,7 +1497,11 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
     // Latin-1 characters) and keeps it verbatim, spaces included
     // (probe-confirmed: "200 OK  " carries both trailing spaces).
     let status_line = {
-        let line = buf[..buf.len() - 4].split(|&b| b == b'\n').next()?;
+        let line_end = buf
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(buf.len());
+        let line = &buf[..line_end];
         line.strip_suffix(b"\r").unwrap_or(line)
     };
     // .NET's response parser only accepts an HTTP/1.0 or HTTP/1.1 status line
@@ -4894,6 +4899,30 @@ mod tests {
             .unwrap();
         assert_eq!(head.status, 204);
         assert_eq!(head.reason, "");
+    }
+
+    /// SocketsHttpHandler's line splitting accepts a bare LF, like Kestrel's
+    /// request parser; the blank line may also mix the two forms.
+    #[tokio::test]
+    async fn an_lf_only_response_head_is_accepted() {
+        for wire in [
+            &b"HTTP/1.1 200 OK\nContent-Length: 2\n\nab"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\nab"[..],
+            &b"HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\nab"[..],
+        ] {
+            let mut reader = wire;
+            let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(head.status, 200, "{wire:?}");
+            assert_eq!(head.reason, "OK", "{wire:?}");
+            assert!(
+                head.headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("Content-Length") && v == "2"),
+                "{wire:?}"
+            );
+        }
     }
 
     /// SocketsHttpHandler decodes the origin reason phrase as Latin-1 and does
