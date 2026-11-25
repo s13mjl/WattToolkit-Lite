@@ -178,6 +178,24 @@ async fn reject_parse<S: AsyncWriteExt + Unpin>(stream: &mut S, reject: HeadReje
     }
 }
 
+/// Whether the buffered head ends with two adjacent line terminators. The
+/// original Kestrel keeps `DisableHttp1LineFeedTerminators` at its default
+/// (off), so a bare `\n` terminates a line exactly like `\r\n`; the blank line
+/// may therefore be `\n\n`, `\r\n\n`, `\n\r\n` or `\r\n\r\n`.
+fn request_head_complete(buf: &[u8]) -> bool {
+    let Some(last) = buf.len().checked_sub(1) else {
+        return false;
+    };
+    if buf[last] != b'\n' {
+        return false;
+    }
+    let mut end = last;
+    if end > 0 && buf[end - 1] == b'\r' {
+        end -= 1;
+    }
+    end > 0 && buf[end - 1] == b'\n'
+}
+
 async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     send_100: bool,
@@ -223,7 +241,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 }
                 buf.push(byte[0]);
                 if !line_complete {
-                    if buf.ends_with(b"\r\n") {
+                    if buf.ends_with(b"\n") {
                         line_complete = true;
                         line_len = buf.len();
                         if line_len > MAX_REQUEST_LINE_SIZE {
@@ -234,9 +252,9 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                         write_reject(stream, "414 URI Too Long").await;
                         return None;
                     }
-                } else if buf.ends_with(b"\r\n\r\n") {
+                } else if request_head_complete(&buf) {
                     break;
-                } else if buf.ends_with(b"\r\n") {
+                } else if buf.ends_with(b"\n") {
                     headers_seen += 1;
                     if headers_seen > MAX_REQUEST_HEADER_COUNT {
                         write_reject(stream, "431 Request Header Fields Too Large").await;
@@ -254,10 +272,13 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // in the target but accepts control bytes such as TAB, so a lossy string
     // view would both admit raw UTF-8 and mangle what gets forwarded.
     let line_end = buf
-        .windows(2)
-        .position(|w| w == b"\r\n")
+        .iter()
+        .position(|&byte| byte == b'\n')
         .unwrap_or(buf.len());
-    let line = &buf[..line_end];
+    let mut line = &buf[..line_end];
+    if let Some(stripped) = line.strip_suffix(b"\r") {
+        line = stripped;
+    }
     let Some(space) = line.iter().position(|&b| b == b' ') else {
         reject_parse(stream, reject, "400 Bad Request").await;
         return None;
@@ -364,7 +385,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // replacement fallback turns a byte sequence that is not valid UTF-8 into
     // U+FFFD and keeps the request (probe-confirmed: a raw 0xE9 reaches the
     // application as U+FFFD instead of a 400).
-    let header_text = String::from_utf8_lossy(&buf[line_end + 2..]);
+    let header_text = String::from_utf8_lossy(&buf[line_end + 1..]);
     let mut hosts = 0usize;
     let mut headers = Vec::new();
     for line in header_text.lines() {
@@ -5053,6 +5074,25 @@ mod tests {
             .unwrap();
         let (req, _, _) = task.await.unwrap().unwrap();
         assert_eq!(req.method, "CONNECT");
+    }
+
+    /// The original Kestrel keeps `DisableHttp1LineFeedTerminators` off, so a
+    /// bare LF terminates a line exactly like CRLF - mixed forms included.
+    #[tokio::test]
+    async fn a_request_with_bare_lf_terminators_is_accepted() {
+        for head in [
+            "GET /x HTTP/1.1\nHost: h\n\n",
+            "GET /x HTTP/1.1\r\nHost: h\r\n\n",
+            "GET /x HTTP/1.1\nHost: h\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client.write_all(head.as_bytes()).await.unwrap();
+            let (req, _, _) = task.await.unwrap().unwrap();
+            assert_eq!(req.method, "GET", "{head:?}");
+            assert_eq!(req.path, "/x", "{head:?}");
+            assert_eq!(req.header("Host"), Some("h"), "{head:?}");
+        }
     }
 
     /// The proxy port's first request: `HttpProxyMiddleware` answers a parse
