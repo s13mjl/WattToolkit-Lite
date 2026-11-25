@@ -5354,4 +5354,30 @@ mod tests {
             "{text}"
         );
     }
+
+    /// A CONNECT that asked to close gets the 502 with `Connection: close` and
+    /// the connection ends (the guard's close branch).
+    #[tokio::test]
+    async fn a_decrypted_connect_honours_the_client_close() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 9).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
+        assert!(
+            text.contains("RequestCreation:Unsupported request method 'CONNECT'."),
+            "{text}"
+        );
+    }
 }
