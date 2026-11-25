@@ -429,10 +429,21 @@ async fn handle_h2_request(
 ) -> Result<(), String> {
     let (parts, body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
-    // Kestrel keys `:scheme` to the connection's TLS state: this listener is
-    // TLS-only, so anything but `https` resets the stream (probe: `https` and
-    // `ftp` over h2c are RST).
-    if parts.uri.scheme_str() != Some("https") {
+    let is_connect = method == "CONNECT";
+    // Kestrel `TryValidatePseudoHeaders`: a CONNECT without `:protocol` must
+    // carry neither `:scheme` nor `:path`, and the authority-only form reaches
+    // the application, where YARP refuses the method with a 502
+    // (`Unsupported request method 'CONNECT'.`). Extended CONNECT
+    // (`:protocol`) is not advertised, so the h2 library rejects it earlier.
+    if is_connect {
+        if parts.uri.scheme_str().is_some() || parts.uri.path_and_query().is_some() {
+            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(());
+        }
+    } else if parts.uri.scheme_str() != Some("https") {
+        // Kestrel keys `:scheme` to the connection's TLS state: this listener
+        // is TLS-only, so anything but `https` resets the stream (probe:
+        // `https` and `ftp` over h2c are RST).
         let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
         return Ok(());
     }
@@ -443,11 +454,20 @@ async fn handle_h2_request(
         .uri
         .path_and_query()
         .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
+        .unwrap_or_else(|| {
+            if is_connect {
+                // Kestrel's `RawTarget` for a plain CONNECT is the authority,
+                // and `Path` stays empty.
+                String::new()
+            } else {
+                "/".to_string()
+            }
+        });
     let authority = parts.uri.authority().map(|a| a.as_str().to_string());
     // Kestrel's h2 `:path` rules (probe-confirmed): origin-form only, `*` just
-    // for OPTIONS, CONNECT unsupported - anything else resets the stream.
-    if http1::h2_path_rejected(&method, &path) {
+    // for OPTIONS - anything else resets the stream. The CONNECT shape was
+    // checked above.
+    if !is_connect && http1::h2_path_rejected(&method, &path) {
         let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
         return Ok(());
     }
@@ -4592,7 +4612,31 @@ mod tests {
         );
     }
 
-    /// `Expect: 100-continue` is answered before the body is waited for, the
+    /// Kestrel's `TryValidatePseudoHeaders` accepts an authority-only CONNECT
+    /// (no `:scheme`/`:path`); the request reaches YARP, whose
+    /// `RequestUtilities.GetHttpMethod` refuses CONNECT, so the client gets the
+    /// forwarder's 502 text instead of a stream reset.
+    #[tokio::test]
+    async fn a_plain_h2_connect_is_refused_with_yarp_502() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let uri = http::Uri::from_parts(http::uri::Parts {
+            authority: Some("upstream.test:443".parse().unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+        let request = http::Request::builder()
+            .method("CONNECT")
+            .uri(uri)
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 502);
+    }
     /// expectation is forwarded (YARP copies it), and the body that follows
     /// still reaches the upstream after the origin's 1 s interim window.
     #[tokio::test]

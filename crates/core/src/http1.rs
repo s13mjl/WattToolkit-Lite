@@ -2986,14 +2986,13 @@ pub fn forwarder_error_keeps_alive(http10: bool, client_close: bool, bodyless: b
     !http10 && !client_close && bodyless
 }
 
-/// Kestrel's HTTP/2 `:path` rules: origin-form only, except `*` for OPTIONS;
-/// CONNECT (extended CONNECT is off) and absolute/authority forms reset the
-/// stream with PROTOCOL_ERROR.
+/// Kestrel's HTTP/2 `:path` rules for a non-CONNECT request: origin-form only,
+/// except `*` for OPTIONS; absolute and authority forms reset the stream with
+/// PROTOCOL_ERROR. CONNECT has its own rule (`TryValidatePseudoHeaders`: no
+/// `:scheme`/`:path` at all, `:authority` only) and is checked by the caller.
 pub fn h2_path_rejected(method: &str, path: &str) -> bool {
     let asterisk = path == "*";
-    method == "CONNECT"
-        || (asterisk && method != "OPTIONS")
-        || (!asterisk && !path.starts_with('/'))
+    (asterisk && method != "OPTIONS") || (!asterisk && !path.starts_with('/'))
 }
 
 /// Kestrel's `Content-Length` setter (`ParseContentLength`) takes the joined
@@ -5663,8 +5662,8 @@ mod tests {
         );
     }
 
-    /// Kestrel's h2 `:path` rules (probe): origin-form only, `*` for OPTIONS,
-    /// CONNECT/absolute/authority reset the stream.
+    /// Kestrel's h2 `:path` rules for non-CONNECT requests (probe):
+    /// origin-form only, `*` for OPTIONS, absolute/authority reset the stream.
     #[test]
     fn h2_path_forms_follow_kestrel() {
         assert!(!h2_path_rejected("GET", "/a"));
@@ -5673,8 +5672,6 @@ mod tests {
         assert!(!h2_path_rejected("OPTIONS", "/a"));
         assert!(h2_path_rejected("GET", "http://example.com/x"));
         assert!(h2_path_rejected("GET", "foo"));
-        assert!(h2_path_rejected("CONNECT", "foo:443"));
-        assert!(h2_path_rejected("CONNECT", "/a"));
     }
 
     /// Content headers follow the request group (Kestrel's known order then the
