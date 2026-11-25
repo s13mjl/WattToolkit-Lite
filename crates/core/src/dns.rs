@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -903,13 +903,23 @@ async fn plain_system_servers(host: &str, v6: bool, use_cache: bool) -> (Vec<IpA
 /// A-only - exactly like the original.
 static IPV6_RESOLUTION: AtomicBool = AtomicBool::new(false);
 
-/// Result of the last IPv6-support probe. A proxy start builds a fresh service
-/// host (and a fresh `DomainResolver`), so this cache is cleared whenever a run
-/// begins; only the current run reuses the answer.
-static IPV6_PROBE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+/// Result of this run's IPv6-support probe. A proxy start builds a fresh
+/// service host (and a fresh `DomainResolver`), so the state is reset whenever a
+/// run begins; only the current run reuses the answer.
+#[derive(Clone, Copy)]
+enum Ipv6Probe {
+    NotStarted,
+    Running,
+    Done(bool),
+}
 
-fn ipv6_probe() -> &'static Mutex<Option<bool>> {
-    IPV6_PROBE.get_or_init(|| Mutex::new(None))
+static IPV6_PROBE: OnceLock<Mutex<Ipv6Probe>> = OnceLock::new();
+/// Bumped on every start so a late probe from the previous run cannot fill the
+/// new run's flag.
+static IPV6_PROBE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn ipv6_probe() -> &'static Mutex<Ipv6Probe> {
+    IPV6_PROBE.get_or_init(|| Mutex::new(Ipv6Probe::NotStarted))
 }
 
 /// The listener-setup side of `CheckIpv6SupportAsync`: only the modes that bind
@@ -919,11 +929,43 @@ pub fn set_ipv6_resolution(enabled: bool) {
     // `StartProxyCore` builds a new host for every start, and its
     // `ListenHttpsReverseProxy` probes `isIpv6` again; the previous run's
     // answer is never inherited.
-    *ipv6_probe().lock().unwrap() = None;
+    IPV6_PROBE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    *ipv6_probe().lock().unwrap() = Ipv6Probe::NotStarted;
 }
 
 fn ipv6_resolution_enabled() -> bool {
     IPV6_RESOLUTION.load(Ordering::Relaxed)
+}
+
+/// `DomainResolver.isIpv6`: false until `CheckIpv6SupportAsync` completes. That
+/// call is `async void` (fire-and-forget) in the original listener setup, so
+/// resolutions made while the probe is in flight are A-only and nobody waits
+/// for it. This function has the same shape: the first call starts the probe in
+/// the background and reports the current flag.
+pub async fn is_support_ipv6() -> bool {
+    let generation = IPV6_PROBE_GENERATION.load(Ordering::Relaxed);
+    {
+        let mut probe = ipv6_probe().lock().unwrap();
+        match *probe {
+            Ipv6Probe::Done(ok) => return ok,
+            Ipv6Probe::Running => return false,
+            Ipv6Probe::NotStarted => *probe = Ipv6Probe::Running,
+        }
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        // No executor to run the probe on; the next caller retries.
+        *ipv6_probe().lock().unwrap() = Ipv6Probe::NotStarted;
+        return false;
+    };
+    handle.spawn(async move {
+        let ok = tokio::task::spawn_blocking(probe_ipv6_support)
+            .await
+            .unwrap_or(false);
+        if IPV6_PROBE_GENERATION.load(Ordering::Relaxed) == generation {
+            *ipv6_probe().lock().unwrap() = Ipv6Probe::Done(ok);
+        }
+    });
+    false
 }
 
 /// Probe whether this network can actually use IPv6, mirroring the original
@@ -931,47 +973,36 @@ fn ipv6_resolution_enabled() -> bool {
 /// `PRIMARY_IPV6_ALI` for the AAAA record of `IPV6_TEST_DOMAIN` and require the
 /// answer to be the server address itself. A network without IPv6 has no route
 /// to that server, so the query fails; a v6-broken resolver returns another
-/// address or nothing. The answer is cached for the process (the original
-/// caches it in `DomainResolver.isIpv6` for the lifetime of that resolver), so
-/// the probe costs one query per run.
-pub async fn is_support_ipv6() -> bool {
-    if let Some(known) = *ipv6_probe().lock().unwrap() {
-        return known;
-    }
-    let ok = tokio::task::spawn_blocking(|| {
-        let Some(server) = dns_const::PRIMARY_IPV6_ALI.parse::<IpAddr>().ok() else {
-            return false;
-        };
-        // `GetIsIpv6SupportAsync` owns a separate client: `Timeout = 1s`,
-        // `Retries = 1` (two tries) and `UseCache = false`.
-        match dns_query_udp_with(
+/// address or nothing. The probe runs once per start.
+fn probe_ipv6_support() -> bool {
+    let Some(server) = dns_const::PRIMARY_IPV6_ALI.parse::<IpAddr>().ok() else {
+        return false;
+    };
+    // `GetIsIpv6SupportAsync` owns a separate client: `Timeout = 1s`,
+    // `Retries = 1` (two tries) and `UseCache = false`.
+    match dns_query_udp_with(
+        dns_const::IPV6_TEST_DOMAIN,
+        server,
+        QType::Aaaa,
+        IPV6_PROBE_TIMEOUT,
+        IPV6_PROBE_RETRIES,
+    ) {
+        Ok(answer) => answer.ips.contains(&server),
+        // `UseTcpFallback` (the default) also applies to this client.
+        Err(DnsQueryError::Truncated) => dns_query_tcp_with(
             dns_const::IPV6_TEST_DOMAIN,
             server,
             QType::Aaaa,
             IPV6_PROBE_TIMEOUT,
             IPV6_PROBE_RETRIES,
-        ) {
-            Ok(answer) => answer.ips.contains(&server),
-            // `UseTcpFallback` (the default) also applies to this client.
-            Err(DnsQueryError::Truncated) => dns_query_tcp_with(
-                dns_const::IPV6_TEST_DOMAIN,
-                server,
-                QType::Aaaa,
-                IPV6_PROBE_TIMEOUT,
-                IPV6_PROBE_RETRIES,
-            )
-            .map(|answer| answer.ips.contains(&server))
-            .unwrap_or(false),
-            Err(e) => {
-                log::debug!("[dns] IPv6 support probe failed: {e:?}");
-                false
-            }
+        )
+        .map(|answer| answer.ips.contains(&server))
+        .unwrap_or(false),
+        Err(e) => {
+            log::debug!("[dns] IPv6 support probe failed: {e:?}");
+            false
         }
-    })
-    .await
-    .unwrap_or(false);
-    *ipv6_probe().lock().unwrap() = Some(ok);
-    ok
+    }
 }
 
 /// `DnsQueryAndServerSettings.ShuffleNameServers`: `UseRandomNameServer`
