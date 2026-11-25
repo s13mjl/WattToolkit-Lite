@@ -5467,4 +5467,65 @@ mod tests {
         let head = seen.await.unwrap();
         assert!(head.to_ascii_lowercase().contains("get /data"), "{head}");
     }
+
+    /// A 304 is bodyless but keeps the origin's `Content-Length` (YARP leaves
+    /// the resource length alone), so the h2 client sees the header and no data.
+    #[tokio::test]
+    async fn an_h2_304_keeps_the_content_length() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/data")
+            .header("if-none-match", "\"etag\"")
+            .body(())
+            .unwrap();
+        let (response_fut, _body_send) = send.send_request(request, true).unwrap();
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 304);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-length")
+                .map(|value| value.as_bytes()),
+            Some(b"5".as_ref())
+        );
+        let mut body = response.into_body();
+        assert!(body.data().await.is_none());
+        let head = seen.await.unwrap();
+        assert!(head.to_ascii_lowercase().contains("get /data"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("if-none-match: \"etag\""),
+            "{head}"
+        );
+    }
 }
