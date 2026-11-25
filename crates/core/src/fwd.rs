@@ -5024,8 +5024,9 @@ async fn handle_http_body(
     // destination must not feed the other lookups.
     let req_host = host.clone();
     // The manifest patterns are matched against the request URL, not the host:
-    // `TryGetDomainConfig` receives `host[:port]/path?query` (L77).
-    let subject = url_subject(&req_host, port, &req2.path);
+    // `TryGetDomainConfig` receives `host[:port]/path?query` (L77), built from
+    // Kestrel's decoded path and the raw query (`Request.GetDisplayUrl`).
+    let subject = url_subject(&req_host, port, &crate::http1::redirect_raw_path(&req.path));
 
     // Plain-HTTP requests are answered with a redirect before any upstream work,
     // mirroring the original `HttpReverseProxyMiddleware` L118-L121: for an http

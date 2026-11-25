@@ -238,7 +238,7 @@ async fn handle_conn(
             crate::fwd::select_manifest(
                 &cfg,
                 &table,
-                &crate::fwd::url_subject(&host, request_port, &req.path),
+                &crate::fwd::url_subject(&host, request_port, &http1::redirect_raw_path(&req.path)),
                 Some("https"),
             )
             .and_then(|found| found.alias)
@@ -594,7 +594,7 @@ async fn handle_h2_request(
         crate::fwd::select_manifest(
             &cfg,
             &table,
-            &crate::fwd::url_subject(&host, request_port, &req.path),
+            &crate::fwd::url_subject(&host, request_port, &http1::redirect_raw_path(&req.path)),
             Some("https"),
         )
         .and_then(|found| found.alias)
@@ -1870,7 +1870,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // `TryGetDomainConfig` receives `host[:port]/path?query`
     // (`HttpReverseProxyMiddleware` L77) - so a path-scoped entry only applies to
     // the requests under it.
-    let subject = crate::fwd::url_subject(host, port, &req.path);
+    let subject = crate::fwd::url_subject(host, port, &http1::redirect_raw_path(&req.path));
     // The one entry the original would forward with: its `UserAgent`
     // (`HttpReverseProxyMiddleware` L134-L137), `TlsIgnoreNameMismatch`,
     // `TlsSniPattern`, `Destination` and `IPAddress` are all read from here, under
