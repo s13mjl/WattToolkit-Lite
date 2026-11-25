@@ -3421,7 +3421,7 @@ mod tests {
         client.read_to_end(&mut answer).await.unwrap();
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
-        let body = "ResponseHeaders:Invalid Content-Length: \"5, 6\". Value must be a positive integral number.";
+        let body = "ResponseHeaders:Invalid Content-Length: \"5,6\". Value must be a positive integral number.";
         assert!(
             text.contains(&format!("\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())),
             "{text}"

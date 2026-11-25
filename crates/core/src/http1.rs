@@ -2776,9 +2776,11 @@ pub fn invalid_content_length(head: &ResponseHead) -> Option<String> {
     if values.is_empty() {
         return None;
     }
-    let joined = values.join(", ");
+    // `StringValues.ToString()` joins the values with a comma and no space, and
+    // `HeaderUtilities.TryParseNonNegativeInt64` only takes one `long`.
+    let joined = values.join(",");
     let digits = !joined.is_empty() && joined.bytes().all(|b| b.is_ascii_digit());
-    if values.len() == 1 && digits {
+    if values.len() == 1 && digits && joined.parse::<i64>().is_ok() {
         return None;
     }
     Some(format!(
@@ -4829,7 +4831,14 @@ mod tests {
         let dup = response_head(200, &[("Content-Length", "5"), ("Content-Length", "6")]);
         assert_eq!(
             invalid_content_length(&dup).as_deref(),
-            Some("Invalid Content-Length: \"5, 6\". Value must be a positive integral number.")
+            Some("Invalid Content-Length: \"5,6\". Value must be a positive integral number.")
+        );
+        let overflow = response_head(200, &[("Content-Length", "99999999999999999999")]);
+        assert_eq!(
+            invalid_content_length(&overflow).as_deref(),
+            Some(
+                "Invalid Content-Length: \"99999999999999999999\". Value must be a positive integral number."
+            )
         );
         let same = response_head(200, &[("Content-Length", "5"), ("Content-Length", "5")]);
         assert!(invalid_content_length(&same).is_some());
