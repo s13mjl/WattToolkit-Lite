@@ -3799,6 +3799,24 @@ mod tests {
         assert!(!text.to_lowercase().contains("content-length"), "{text}");
     }
 
+    /// The pooling/framing predicate sees the transform's rule too: any
+    /// transfer coding masks the copied length (a chunked body is framed by its
+    /// chunks, a bodyless status needs no framing at all).
+    #[test]
+    fn a_transfer_coding_masks_the_content_length_for_framing() {
+        let coded = response_head(
+            200,
+            &[("Transfer-Encoding", "gzip"), ("Content-Length", "100")],
+        );
+        assert!(!response_is_framed(&coded, "GET"));
+        let chunked = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        assert!(response_is_framed(&chunked, "GET"));
+        let length = response_head(200, &[("Content-Length", "100")]);
+        assert!(response_is_framed(&length, "GET"));
+        let bodyless = response_head(204, &[("Transfer-Encoding", "gzip")]);
+        assert!(response_is_framed(&bodyless, "GET"));
+    }
+
     /// Any origin `Transfer-Encoding` makes YARP drop the copied
     /// `Content-Length`; the app then has no length and Kestrel re-chunks the
     /// close-delimited body for an HTTP/1.1 client (and closes for 1.0).
