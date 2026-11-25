@@ -561,8 +561,14 @@ async fn handle_h2_request(
         let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
         return Ok(());
     }
+    // Kestrel's `CanHaveBody` is false once END_STREAM is set, but a copied
+    // `Content-Length: 0` still reaches the destination: YARP's transformer
+    // falls back to an `EmptyHttpContent` (CL 0) for the zero-length header.
     let body_mode = if body_stream.is_end_stream() {
-        None
+        match content_length {
+            Some(0) => Some(http1::PumpMode::Length(0)),
+            _ => None,
+        }
     } else {
         Some(match content_length {
             Some(n) => http1::PumpMode::Length(n),
@@ -605,7 +611,12 @@ async fn handle_h2_request(
     // `CanHaveBody` is `!body.IsEmpty`, i.e. "the client has not ended the
     // stream yet", not a length test, so a `Content-Length: 0` request that
     // still waits for its END_STREAM has a body to read (and YARP reads it).
-    if body_mode.is_some() && http1::expects_continue(&req) {
+    // The END_STREAM form (a Length(0) mode kept only to forward CL: 0) has
+    // nothing to read and gets no interim reply.
+    if body_mode.is_some()
+        && !body_stream.is_end_stream()
+        && http1::expects_continue(&req)
+    {
         let informational = http::Response::builder()
             .status(100)
             .body(())
@@ -5353,6 +5364,31 @@ mod tests {
         assert!(head.starts_with("GET /hello HTTP/1.1\r\n"), "{head}");
         assert!(head.contains("Host: upstream.test\r\n"), "{head}");
         assert!(head.contains("TE: trailers\r\n"), "{head}");
+    }
+
+    /// A zero `Content-Length` on an END_STREAM h2 request still reaches the
+    /// origin: YARP's transformer turns the zero-length content header into an
+    /// `EmptyHttpContent`, so the destination sees `Content-Length: 0` even
+    /// though Kestrel's `CanHaveBody` is false.
+    #[tokio::test]
+    async fn an_h2_zero_length_end_stream_keeps_its_content_length() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream(0).await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/zero")
+            .header("content-length", "0")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let (head, _body) = seen.await.unwrap();
+        assert!(head.contains("Content-Length: 0\r\n"), "{head}");
     }
 
     /// `HttpTransformer.TransformResponseTrailersAsync` copies response trailers;
