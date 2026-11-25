@@ -2547,9 +2547,14 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 head.status,
                 started.elapsed(),
             ));
-            // An origin that asked to close keeps its connection out of the
-            // pool; the client connection itself may still stay open.
-            if keep && !http1::origin_wants_close(&head) {
+            // The upstream connection may return to the pool when its request
+            // body finished, the response ended on a length of its own and the
+            // origin did not ask to close - independently of whether the
+            // *client* connection stays open (HttpClient's reuse test).
+            if body_sent
+                && http1::response_is_framed(&head, &req.method)
+                && !http1::origin_wants_close(&head)
+            {
                 pool.put(
                     PooledUpstream {
                         host: host.to_string(),
