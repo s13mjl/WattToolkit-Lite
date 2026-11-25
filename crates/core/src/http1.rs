@@ -752,6 +752,42 @@ pub async fn read_chunked_body<R: AsyncReadExt + Unpin>(reader: &mut R) -> Resul
     Ok(body)
 }
 
+/// [`read_chunked_body`] with the per-read activity window made observable for
+/// the HTTP/1.0 buffering path: a stalled or malformed client body is
+/// `TimedOut`/`ClientFailed`, which the forwarding legs answer as 504/400.
+pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    idle: std::time::Duration,
+) -> Result<Vec<u8>, PumpFailure> {
+    let mut body = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let size_line = pump_read_line(reader, 4096, idle).await?;
+        let size = parse_chunk_size(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
+        if size == 0 {
+            // Consume the trailer section (or its empty terminator).
+            loop {
+                let line = pump_read_line(reader, 8192, idle).await?;
+                if line == b"\r\n" {
+                    return Ok(body);
+                }
+            }
+        }
+        let mut left = size;
+        while left > 0 {
+            let to_read = left.min(buf.len());
+            let n = pump_read(reader, &mut buf[..to_read], idle).await?;
+            if n == 0 {
+                return Err(PumpFailure::ClientFailed);
+            }
+            body.extend_from_slice(&buf[..n]);
+            left -= n;
+        }
+        let mut crlf = [0u8; 2];
+        pump_read_full(reader, &mut crlf, idle).await?;
+    }
+}
+
 /// How a body that arrives unframed (HTTP/2 DATA frames) is written to an
 /// HTTP/1.1 upstream: with the declared length when the client sent one, otherwise
 /// chunked - what YARP does when it forwards an HTTP/2 request to an HTTP/1.1
@@ -3981,6 +4017,31 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error, PumpFailure::UpstreamFailed);
+    }
+
+    /// The HTTP/1.0 buffering reader decodes the content and classifies a
+    /// stalled or malformed client body with the same failure kinds.
+    #[tokio::test]
+    async fn the_checked_chunked_buffer_classifies_failures() {
+        let mut raw: &[u8] = b"5\r\nhello\r\n0\r\nT: 1\r\n\r\n";
+        let body = read_chunked_body_checked(&mut raw, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(body, b"hello");
+
+        let mut raw: &[u8] = b"zz\r\n";
+        let error = read_chunked_body_checked(&mut raw, std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error, PumpFailure::ClientFailed);
+
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(b"5\r\nhe").await.unwrap();
+        let error = read_chunked_body_checked(&mut server, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(error, PumpFailure::TimedOut);
+        drop(client);
     }
 
     /// An unframed body (HTTP/2 DATA frames) is either copied with its declared

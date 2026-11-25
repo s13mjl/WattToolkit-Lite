@@ -1178,9 +1178,13 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     let mut framing = body.framing();
     let mut prebuffered: Option<Vec<u8>> = None;
     if http10 && matches!(&body, BodySource::Streamed(http1::BodyFraming::Chunked)) {
-        let bytes = http1::read_chunked_body(client)
-            .await
-            .map_err(|_| AttemptFailure::Write)?;
+        let bytes = match http1::read_chunked_body_checked(client, http1::BODY_IDLE_TIMEOUT).await {
+            Ok(bytes) => bytes,
+            Err(http1::PumpFailure::TimedOut) => return Err(AttemptFailure::BodyTimedOut),
+            // No upstream writer exists yet; every other failure is a client
+            // body problem.
+            Err(_) => return Err(AttemptFailure::BodyClientFailed),
+        };
         framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
         prebuffered = Some(bytes);
     }

@@ -5642,9 +5642,14 @@ where
     // content and sends it with a Content-Length instead.
     let mut prebuffered: Option<Vec<u8>> = None;
     if http10 && framing == Some(http1::BodyFraming::Chunked) {
-        let bytes = match http1::read_chunked_body(tcp).await {
+        let bytes = match http1::read_chunked_body_checked(tcp, http1::BODY_IDLE_TIMEOUT).await {
             Ok(bytes) => bytes,
-            Err(()) => return Ok(TransmitOutcome::ClientBroken),
+            Err(failure) => {
+                return Ok(answer_pump_failure(
+                    tcp, rt, req2, host, method, scheme, started, http10, failure,
+                )
+                .await)
+            }
         };
         framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
         prebuffered = Some(bytes);
