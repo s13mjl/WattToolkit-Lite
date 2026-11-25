@@ -272,13 +272,14 @@ async fn handle_h2_conn(
     port: u16,
     rt: MitmRuntime,
 ) -> Result<(), String> {
-    // `Http2Limits` defaults, unchanged by the original (ASP.NET Core 8):
-    // 100 streams per connection, 32 KiB for the request header list (its
-    // `MaxRequestHeaderFieldSize`/`MaxRequestHeadersTotalSize`), a 768 KiB stream
-    // window inside a 1 MiB connection window, and the protocol's own 4096-byte
-    // HPACK table and 16384-byte frame size. The `h2` crate defaults instead: no
-    // advertised stream limit, unbounded header list, and 64 KiB-1 windows - so a
-    // browser would be allowed more than Kestrel grants and would download through
+    // `Http2Limits` defaults, unchanged by the original (ASP.NET Core 10;
+    // values identical in 8): 100 streams per connection, 32 KiB for the
+    // request header list (its `MaxRequestHeaderFieldSize`/
+    // `MaxRequestHeadersTotalSize`), a 768 KiB stream window inside a 1 MiB
+    // connection window, and the protocol's own 4096-byte HPACK table and
+    // 16384-byte frame size. The `h2` crate defaults instead: no advertised
+    // stream limit, unbounded header list, and 64 KiB-1 windows - so a browser
+    // would be allowed more than Kestrel grants and would download through
     // smaller windows.
     let mut builder = h2::server::Builder::new();
     builder
@@ -288,6 +289,12 @@ async fn handle_h2_conn(
         .initial_connection_window_size(1024 * 1024)
         .max_frame_size(16 * 1024)
         .header_table_size(4096);
+    // No `enable_connect_protocol()` on purpose: Kestrel advertises RFC 8441
+    // extended CONNECT (`Http2PeerSettings.GetNonProtocolDefaults` always adds
+    // `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`) and YARP turns an h2 WebSocket into
+    // an h1 `Upgrade`, but this server has no CONNECT handler. Advertising it
+    // would send browsers into that missing path; without it they fall back to
+    // the h1 WebSocket upgrade, which is implemented here.
     let mut conn = builder
         .handshake(tls)
         .await
