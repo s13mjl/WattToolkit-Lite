@@ -5388,6 +5388,34 @@ mod tests {
         assert!(head.contains("Content-Length: 0\r\n"), "{head}");
     }
 
+    /// Kestrel counts pseudo-headers and resets the *connection* once more than
+    /// 100 headers arrive (`TooManyHeaders`); an established stream then fails
+    /// instead of producing a response.
+    #[tokio::test]
+    async fn an_h2_connection_with_too_many_headers_is_closed() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let mut builder = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/many");
+        for i in 0..100 {
+            builder = builder.header(format!("x-h{i}"), "1");
+        }
+        let request = builder.body(()).unwrap();
+        // The GOAWAY can arrive before the request is even written, in which
+        // case the send itself fails; both outcomes mean the connection died
+        // with TooManyHeaders.
+        if let Ok((response, _)) = send.send_request(request, true) {
+            assert!(
+                response.await.is_err(),
+                "the connection must be closed with TooManyHeaders"
+            );
+        }
+    }
+
     /// `HttpTransformer.TransformResponseTrailersAsync` copies response trailers;
     /// an h2 client must receive them as a trailing HEADERS frame.
     #[tokio::test]
