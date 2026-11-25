@@ -316,6 +316,12 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         method.to_string(),
         String::from_utf8_lossy(target).into_owned(),
     );
+    // The accelerator's `HttpProxyMiddleware` parses a CONNECT's head itself
+    // (`HttpParser.ParseRequestLine` + `ParseHeaders` with a no-op header
+    // handler) and hands the tunnel over without Kestrel's request pipeline:
+    // header *syntax* still has to parse, but the pipeline's Host rules
+    // (required in HTTP/1.1, single value) never run for a CONNECT.
+    let is_connect = method == "CONNECT";
     // The original Kestrel sets `RequestHeaderEncodingSelector = UTF8`, whose
     // replacement fallback turns a byte sequence that is not valid UTF-8 into
     // U+FFFD and keeps the request (probe-confirmed: a raw 0xE9 reaches the
@@ -359,20 +365,20 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         ));
     }
     // Kestrel keeps a single `Host` value; duplicate Host headers are a 400.
-    if hosts > 1 {
+    if !is_connect && hosts > 1 {
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
     // HTTP/1.1 requires a Host header (its value may be empty: the original runs
     // Kestrel with `AllowEmptyHosts`); HTTP/1.0 keeps it optional.
-    if hosts == 0 && !http10 {
+    if !is_connect && hosts == 0 && !http10 {
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
     // Kestrel's `IsHostHeaderValid` applies to an origin-form request that
     // carries a Host header (`ValidateNonOriginHostHeader` handles the other
     // forms, and `AllowEmptyHosts` makes the empty value valid).
-    if target.starts_with(b"/") {
+    if !is_connect && target.starts_with(b"/") {
         if let Some((_, host_value)) = headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
@@ -4900,6 +4906,32 @@ mod tests {
         expect_400("GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x01\r\n\r\n").await;
+    }
+
+    /// `HttpProxyMiddleware` parses a CONNECT's headers with a no-op handler and
+    /// hands the tunnel over before Kestrel's pipeline, so the pipeline's Host
+    /// rules (required in HTTP/1.1, one value) never apply to a CONNECT.
+    #[tokio::test]
+    async fn a_connect_head_skips_the_host_pipeline_rules() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, framing, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.method, "CONNECT");
+        assert_eq!(req.path, "example.com:443");
+        assert_eq!(framing, BodyFraming::None);
+
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.method, "CONNECT");
     }
 
     /// The accepted request `Content-Length` grammar is exactly Kestrel's
