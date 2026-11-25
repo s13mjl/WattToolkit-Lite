@@ -282,13 +282,15 @@ async fn handle_h2_conn(
     // would be allowed more than Kestrel grants and would download through
     // smaller windows.
     let mut builder = h2::server::Builder::new();
+    // `HEADER_TABLE_SIZE` (4096) and `MAX_FRAME_SIZE` (16384) are the HTTP/2
+    // defaults and Kestrel leaves them out of its SETTINGS frame; the h2 crate
+    // would send them when set explicitly, so they are left at their defaults
+    // here too (the values are identical either way).
     builder
         .max_concurrent_streams(100)
         .max_header_list_size(32 * 1024)
         .initial_window_size(768 * 1024)
-        .initial_connection_window_size(1024 * 1024)
-        .max_frame_size(16 * 1024)
-        .header_table_size(4096);
+        .initial_connection_window_size(1024 * 1024);
     // No `enable_connect_protocol()` on purpose: Kestrel advertises RFC 8441
     // extended CONNECT (`Http2PeerSettings.GetNonProtocolDefaults` always adds
     // `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`) and YARP turns an h2 WebSocket into
