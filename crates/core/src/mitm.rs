@@ -1739,6 +1739,52 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             return !close_after;
         }
     }
+    // `RequestUtilities.GetHttpMethod` refuses CONNECT ("Proxying CONNECT is
+    // not supported"), so `HandleRequestFailureAsync` reports `RequestCreation`
+    // and `HttpReverseProxyMiddleware.HandleErrorAsync` writes the text as the
+    // body. The plain h1 CONNECT is the tunnel on the proxy port; the decrypted
+    // leg is where one can still reach the forwarder, exactly as in the
+    // original's Kestrel pipeline.
+    if req.method.eq_ignore_ascii_case("CONNECT") {
+        let message = format!("Unsupported request method '{}'.", req.method);
+        let keep = !http10 && !client_close;
+        let _ = write_half
+            .write_all(&http1::forwarder_error_with_status(
+                502,
+                "Bad Gateway",
+                http1::ForwarderError::RequestCreation,
+                &message,
+                crate::fwd::allow_private_network(req),
+                http10,
+                client_close,
+                false,
+            ))
+            .await;
+        // The forwarder never read the body; Kestrel drains it after the
+        // response so the connection can serve the next request.
+        if keep {
+            if let BodySource::Streamed(framing) = &body {
+                if http1::drain_request_body(write_half, Some(*framing))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        rt.send_log(format!(
+            "{}\n{message}",
+            crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                502,
+                started.elapsed(),
+            ),
+        ));
+        return keep;
+    }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
     // The original `ConnectCallback` hand-builds the TLS stream and never sets
     // `SslClientAuthenticationOptions.ApplicationProtocols`
@@ -5262,5 +5308,36 @@ mod tests {
         assert!(body.data().await.is_none());
         let head = seen.await.unwrap();
         assert!(head.to_ascii_lowercase().contains("head /status"), "{head}");
+    }
+
+    /// YARP refuses CONNECT (`RequestUtilities.GetHttpMethod` throws), so the
+    /// forwarder reports `RequestCreation` and the middleware writes the text.
+    /// The decrypted leg is the only place a CONNECT can reach the forwarder
+    /// (the plain h1 CONNECT is the tunnel); an IP literal skips the DNS
+    /// pollution guard that runs before the forwarder in the original, so the
+    /// refusal is what the client sees.
+    #[tokio::test]
+    async fn a_decrypted_connect_is_refused_like_yarp() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 9).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, Some(b"0\r\n\r\n")).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(
+            text.contains("RequestCreation:Unsupported request method 'CONNECT'."),
+            "{text}"
+        );
+        assert!(
+            text.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{text}"
+        );
     }
 }

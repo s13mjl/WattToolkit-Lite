@@ -2449,6 +2449,10 @@ pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwarderError {
     Request,
+    /// The original's `CreateRequestMessageAsync` threw before anything was
+    /// sent - for the forwarder path here, only `GetHttpMethod`'s CONNECT
+    /// refusal is reachable.
+    RequestCreation,
     ResponseHeaders,
     RequestTimedOut,
     RequestBodyClient,
@@ -2459,6 +2463,7 @@ impl std::fmt::Display for ForwarderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             ForwarderError::Request => "Request",
+            ForwarderError::RequestCreation => "RequestCreation",
             ForwarderError::ResponseHeaders => "ResponseHeaders",
             ForwarderError::RequestTimedOut => "RequestTimedOut",
             ForwarderError::RequestBodyClient => "RequestBodyClient",
