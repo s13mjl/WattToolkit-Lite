@@ -1157,14 +1157,18 @@ pub fn write_request_head_version(
             }
             continue;
         }
-        // `TE: trailers` is the one TE value an HTTP/2 request may carry; YARP
-        // forwards it to the h1 origin. Everything else stays excluded.
+        // `TransformRequestAsync` re-adds the first `trailers` token of an
+        // HTTP/2 request's TE header(s) - the client's spelling of that token,
+        // and only once however many TE lines carried it.
         if kl == "te" {
-            if te_trailers
-                && v.split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
-            {
-                push_header_value(&mut merged, "te", "TE".to_string(), "trailers");
+            if te_trailers && !merged.iter().any(|(key, _, _)| key == "te") {
+                if let Some(token) = v
+                    .split(',')
+                    .map(|token| token.trim_matches(|c: char| c == ' ' || c == '\t'))
+                    .find(|token| token.eq_ignore_ascii_case("trailers"))
+                {
+                    push_header_value(&mut merged, "te", "TE".to_string(), token);
+                }
             }
             continue;
         }
@@ -4258,6 +4262,30 @@ mod tests {
         ))
         .unwrap();
         assert!(!wire.to_lowercase().contains("\r\nte:"), "{wire}");
+        // The token keeps the client's spelling, and two TE lines that both
+        // carry it still produce exactly one TE header.
+        let spelled = HttpRequest {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("TE".to_string(), "Trailers".to_string()),
+                ("TE".to_string(), "gzip, TRAILERS".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_head_version(
+            &spelled,
+            "example.com",
+            443,
+            false,
+            None,
+            false,
+            true,
+        ))
+        .unwrap();
+        assert!(wire.contains("\r\nTE: Trailers\r\n"), "{wire}");
+        assert_eq!(wire.to_lowercase().matches("\r\nte:").count(), 1, "{wire}");
     }
 
     /// `read_request` hands back a decoded body. The forwarded request must then
