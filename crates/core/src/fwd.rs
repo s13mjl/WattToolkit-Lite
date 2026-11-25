@@ -2822,6 +2822,48 @@ mod tests {
         }
     }
 
+    /// Only the connection's first head is pre-parsed by `HttpProxyMiddleware`;
+    /// once the input is rewound, Kestrel owns the connection and answers a
+    /// later keep-alive request's syntax error itself (status line + headers),
+    /// not with the middleware's bare 400.
+    #[tokio::test]
+    async fn a_second_proxy_request_is_rejected_by_kestrel_not_the_middleware() {
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(b"GET /pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGARBAGE\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut answer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("HTTP/1.1 200 OK"), "{text}");
+        assert!(
+            text.contains("HTTP/1.1 400 Bad Request\r\nContent-Length: 0"),
+            "the second request must get Kestrel's header-bearing 400: {text}"
+        );
+        task.await.unwrap().unwrap();
+    }
+
     /// An absolute-form request is never a PAC fetch, whatever its path: the
     /// original only serves the PAC file for `ProxyProtocol.None`, so
     /// `GET http://host/pac` goes through the proxy pipeline to the origin.
