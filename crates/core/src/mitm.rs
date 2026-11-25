@@ -1203,17 +1203,24 @@ impl AsyncRead for H2BodyReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         loop {
-            if let Some(pending) = self.pending.as_mut() {
-                let mut n = pending.len().min(buf.remaining());
-                if let Some(left) = self.remaining.as_mut() {
-                    if *left == 0 {
-                        return Poll::Ready(
-                            self.report_violation("DATA past the declared Content-Length"),
-                        );
-                    }
-                    n = n.min(usize::try_from(*left).unwrap_or(usize::MAX));
-                    *left -= n as u64;
+            if self.pending.is_some() {
+                // Kestrel checks each DATA buffer against `InputRemaining`
+                // before the app sees it (`MoreDataThanLength`): a buffer
+                // larger than the declared remainder resets the stream.
+                let overrun = match (self.remaining, self.pending.as_ref()) {
+                    (Some(left), Some(pending)) => pending.len() as u64 > left,
+                    _ => false,
+                };
+                if overrun {
+                    return Poll::Ready(
+                        self.report_violation("DATA past the declared Content-Length"),
+                    );
                 }
+                let pending = self.pending.as_mut().unwrap();
+                if let Some(left) = self.remaining.as_mut() {
+                    *left -= pending.len() as u64;
+                }
+                let n = pending.len().min(buf.remaining());
                 buf.put_slice(&pending[..n]);
                 pending.advance(n);
                 if pending.is_empty() {
