@@ -2422,20 +2422,23 @@ pub fn request_wire_len(req: &HttpRequest) -> u64 {
     len + "\r\n".len() as u64 + req.body.len() as u64
 }
 
-/// Relay one chunked request body verbatim, except the trailer section, which
-/// is consumed and dropped: YARP never forwards request trailers.
+/// Relay one chunked request body with its size lines and chunk extensions,
+/// except the trailer section, which is consumed and dropped: YARP never
+/// forwards request trailers. Size and terminator lines are re-framed with
+/// CRLF (`Kestrel` accepts a bare LF, the origin expects the canonical form).
 async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), ()> {
     loop {
-        let size_line = read_line(reader, 4096).await?;
-        let size = parse_chunk_size(&size_line)?;
+        let size_line = read_chunk_line(reader).await?;
+        let size = parse_chunk_size_strict(&size_line)?;
         write_body(writer, &size_line).await?;
+        write_body(writer, b"\r\n").await?;
         if size == 0 {
             loop {
-                let line = read_line(reader, 8192).await?;
-                if line == b"\r\n" {
+                let line = read_chunk_line(reader).await?;
+                if line.is_empty() {
                     break;
                 }
             }
@@ -2443,9 +2446,11 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
             return Ok(());
         }
         stream_exact_n(reader, writer, size).await?;
-        let mut crlf = [0u8; 2];
-        read_full(reader, &mut crlf).await?;
-        write_body(writer, &crlf).await?;
+        let terminator = read_chunk_line(reader).await?;
+        if !terminator.is_empty() {
+            return Err(());
+        }
+        write_body(writer, b"\r\n").await?;
     }
 }
 
@@ -2653,18 +2658,6 @@ where
         moved += n as u64;
         activity.notify_one();
     }
-}
-
-async fn read_full<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> Result<(), ()> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        let n = read_body(reader, &mut buf[offset..]).await?;
-        if n == 0 {
-            return Err(());
-        }
-        offset += n;
-    }
-    Ok(())
 }
 
 /// Read one CRLF-terminated line including the terminator.
@@ -4623,6 +4616,21 @@ mod tests {
             sink, b"5\r\nhello\r\n0\r\n\r\n",
             "chunk framing is kept; the client's trailers are not forwarded"
         );
+    }
+
+    /// Kestrel takes a bare LF in chunk framing too; the forwarded body is
+    /// re-framed with the canonical CRLF.
+    #[tokio::test]
+    async fn an_lf_only_chunked_request_body_is_reframed() {
+        let mut reader = &b"5\nhello\n0\n\nNEXT"[..];
+        let mut out: Vec<u8> = Vec::new();
+        pump_request_body(&mut reader, &mut out, BodyFraming::Chunked)
+            .await
+            .unwrap();
+        assert_eq!(&out, b"5\r\nhello\r\n0\r\n\r\n");
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"NEXT");
     }
 
     /// The checked pump reports YARP's activity timeout instead of a generic
