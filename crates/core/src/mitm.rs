@@ -844,7 +844,7 @@ async fn send_h2_response_head(
         // `HttpTransformer`: copy the origin's `Content-Length`, dropping only a
         // zero length on 1xx/204/205. A 304 keeps its resource length, and a
         // HEAD response keeps the length it advertises.
-        if !(http1::drops_zero_content_length(head.status) && cl.trim() == "0") {
+        if !(http1::drops_zero_content_length(head.status) && http1::content_length_is_zero(&cl)) {
             builder = builder.header("content-length", cl);
             has_content_length = true;
         }

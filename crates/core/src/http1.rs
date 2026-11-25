@@ -1774,6 +1774,14 @@ pub(crate) fn drops_zero_content_length(status: u16) -> bool {
     (100..200).contains(&status) || status == 204 || status == 205
 }
 
+/// `HttpContentHeaders.ContentLength` stores a number, so the `ToString() == "0"`
+/// test in `TransformResponseAsync` sees one canonical spelling: any all-digit
+/// value - leading zeros included - that equals zero is a zero here too.
+pub(crate) fn content_length_is_zero(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && value.bytes().all(|byte| byte == b'0')
+}
+
 /// Kestrel's `HttpUtilities.IsHostHeaderValid` (with `AllowEmptyHosts`): either
 /// `[IPv6]` with at least three characters inside and an optional `:port`, or a
 /// run of `!$&'()-._~`/alphanumerics with an optional all-digit port. Empty is
@@ -2306,7 +2314,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     let mut keep_content_length: Option<&str> = None;
     if !transfer_encoding {
         if let Some(value) = first_content_length {
-            if !(drops_zero_content_length(head.status) && value.trim() == "0") {
+            if !(drops_zero_content_length(head.status) && content_length_is_zero(value)) {
                 keep_content_length = Some(value);
             }
         }
@@ -6267,6 +6275,17 @@ mod tests {
         assert!(!keep);
         let text = String::from_utf8_lossy(&writer);
         assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
+    }
+
+    #[test]
+    fn a_zero_content_length_is_its_number_not_its_spelling() {
+        assert!(content_length_is_zero("0"));
+        assert!(content_length_is_zero("00"));
+        assert!(content_length_is_zero(" 000 "));
+        assert!(!content_length_is_zero(""));
+        assert!(!content_length_is_zero("0x0"));
+        assert!(!content_length_is_zero("+0"));
+        assert!(!content_length_is_zero("10"));
     }
 
     #[test]
