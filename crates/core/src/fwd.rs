@@ -6205,7 +6205,7 @@ where
     // The upstream connection can go back to the pool only when the body has a
     // length of its own and the origin did not ask to close it.
     let upstream_close = http1::origin_wants_close(&head);
-    let reusable = body_sent && http1::response_is_framed(&head, method) && !upstream_close;
+    let mut reusable = body_sent && http1::response_is_framed(&head, method) && !upstream_close;
     if head.status == 101 {
         // WebSocket (or another Upgrade protocol) over the plain proxy: relay
         // the switching headers and then copy both directions. YARP does the
@@ -6258,7 +6258,12 @@ where
             s.note_domain(host, moved);
             keep
         }
-        Err(()) => false,
+        Err(()) => {
+            // The relay stopped mid-body: the origin stream is not at a
+            // message boundary, so it cannot go back to the pool.
+            reusable = false;
+            false
+        }
     };
     rt.send_log(request_log_line(
         method,
