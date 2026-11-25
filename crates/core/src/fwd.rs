@@ -2951,6 +2951,85 @@ mod tests {
         assert_eq!(forwarded, 2, "the proxy forwarded the bytes it had");
     }
 
+    /// A stalled body is answered with the side the copy was waiting for, and
+    /// YARP's `HandleRequestBodyFailure` clears the pre-set PNA header.
+    #[tokio::test]
+    async fn a_body_stall_is_blamed_on_the_side_it_waited_for() {
+        for (failure, status, error_name) in [
+            (http1::PumpFailure::ClientTimedOut, 408, "RequestBodyClient"),
+            (
+                http1::PumpFailure::UpstreamTimedOut,
+                504,
+                "RequestBodyDestination",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut server = accept.await.unwrap();
+
+            let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+            let rt = FwdRuntime {
+                manifest: Arc::new(RwLock::new(Vec::new())),
+                config: Arc::new(RwLock::new(ProxySettings::default())),
+                domains: Arc::new(RwLock::new(Vec::new())),
+                stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+                log_tx,
+                mitm: None,
+                upstream_pool: Arc::default(),
+            };
+            let req = http1::HttpRequest {
+                method: "OPTIONS".to_string(),
+                path: "/".to_string(),
+                headers: vec![
+                    ("Host".to_string(), "example.com".to_string()),
+                    (
+                        "Access-Control-Request-Private-Network".to_string(),
+                        "1".to_string(),
+                    ),
+                ],
+                body: Vec::new(),
+            };
+            let outcome = answer_pump_failure(
+                &mut server,
+                &rt,
+                &req,
+                "example.com",
+                "OPTIONS",
+                "http",
+                std::time::Instant::now(),
+                false,
+                failure,
+            )
+            .await;
+            assert!(matches!(outcome, TransmitOutcome::Done { keep: false, .. }));
+
+            let mut answer = Vec::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && !answer.ends_with(b"0\r\n\r\n") {
+                let mut buf = [0u8; 4096];
+                match tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+                    .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => answer.extend_from_slice(&buf[..n]),
+                }
+            }
+            drop(server);
+            let text = String::from_utf8_lossy(&answer).to_string();
+            assert!(text.starts_with(&format!("HTTP/1.1 {status} ")), "{text}");
+            assert!(text.contains(&format!("{error_name}:")), "{text}");
+            assert!(text.contains(http1::REQUEST_BODY_FAILED_MESSAGE), "{text}");
+            assert!(
+                !text
+                    .to_ascii_lowercase()
+                    .contains("access-control-allow-private-network"),
+                "{text}"
+            );
+        }
+    }
+
     /// The plain leg forwards `Expect: 100-continue` to the origin (YARP copies
     /// the header) and starts the body once the origin answers 100.
     #[tokio::test]
