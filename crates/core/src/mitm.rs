@@ -3495,6 +3495,7 @@ mod tests {
                 ("Cache-Control".to_string(), "no-cache".to_string()),
                 ("x-unknown".to_string(), "u1".to_string()),
             ],
+            http10: false,
         };
         let mut out = Vec::new();
         write_upgrade_head(&mut out, &head).await.unwrap();

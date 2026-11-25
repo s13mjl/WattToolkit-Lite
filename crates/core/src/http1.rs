@@ -1247,6 +1247,10 @@ pub struct ResponseHead {
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
+    /// The status line's version was HTTP/1.0 (or earlier). 1.0 has no
+    /// persistent connection by default: the stream may only be reused when
+    /// the response explicitly carried `Connection: keep-alive`.
+    pub http10: bool,
 }
 
 pub async fn read_response_head<R: AsyncReadExt + Unpin>(
@@ -1434,6 +1438,7 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
         status,
         reason,
         headers,
+        http10: version == b"HTTP/1.0",
     })
 }
 
@@ -1900,12 +1905,29 @@ pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
 
 /// Whether the origin asked to close the connection (`Connection: close`).
 /// HttpClient never pools such a connection, even when the response is framed.
+/// Whether the origin's connection must be retired instead of pooled.
+///
+/// `SocketsHttpHandler` keeps a response connection only when it saw no
+/// `Connection: close` token and, for an HTTP/1.0 (or earlier) response, saw an
+/// explicit `Connection: keep-alive`; 1.0 has no persistent connection by
+/// default, so a 1.0 response that does not ask to stay open is dropped.
 pub(crate) fn origin_wants_close(head: &ResponseHead) -> bool {
-    head.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Connection")
-            && v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("close"))
-    })
+    let mut close = false;
+    let mut keep_alive = false;
+    for (k, v) in &head.headers {
+        if !k.eq_ignore_ascii_case("Connection") {
+            continue;
+        }
+        for token in v.split(',') {
+            let token = token.trim();
+            if token.eq_ignore_ascii_case("close") {
+                close = true;
+            } else if token.eq_ignore_ascii_case("keep-alive") {
+                keep_alive = true;
+            }
+        }
+    }
+    close || (head.http10 && !keep_alive)
 }
 
 pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
@@ -3386,6 +3408,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            http10: false,
         }
     }
 
@@ -3973,6 +3996,32 @@ mod tests {
         assert!(!origin_wants_close(&keep));
         let none = response_head(200, &[]);
         assert!(!origin_wants_close(&none));
+    }
+
+    /// An HTTP/1.0 response is only reusable when it explicitly asked for
+    /// `keep-alive`; the version comes from the status line, not the headers.
+    #[tokio::test]
+    async fn an_http10_response_is_pooled_only_with_keep_alive() {
+        let mut reader = &b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nabc"[..];
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(head.http10);
+        assert!(origin_wants_close(&head), "1.0 defaults to close");
+
+        let mut reader =
+            &b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc"[..];
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!origin_wants_close(&head), "1.0 keep-alive stays open");
+
+        let mut reader = &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..];
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!head.http10);
+        assert!(!origin_wants_close(&head), "1.1 defaults to keep-alive");
     }
 
     /// Any origin `Transfer-Encoding` makes YARP drop the copied
@@ -4682,6 +4731,7 @@ mod tests {
             status: 200,
             reason: "café".to_string(),
             headers: Vec::new(),
+            http10: false,
         };
         stream_response_body(&mut reader, &mut writer, &head, "GET")
             .await

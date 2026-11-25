@@ -1386,6 +1386,7 @@ mod tests {
                     "false".to_string(),
                 ),
             ],
+            http10: false,
         };
         apply_private_network_header(&mut head, allow_private_network(&preflight));
         assert_eq!(
@@ -1408,6 +1409,7 @@ mod tests {
             status: 200,
             reason: "OK".to_string(),
             headers: vec![("Content-Length".to_string(), "0".to_string())],
+            http10: false,
         };
         apply_private_network_header(&mut untouched, false);
         assert_eq!(untouched.headers.len(), 1);
