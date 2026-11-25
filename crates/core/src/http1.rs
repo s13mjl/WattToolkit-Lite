@@ -2460,14 +2460,14 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
     writer: &mut W,
 ) -> Result<(), ()> {
     loop {
-        let size_line = read_line(reader, 4096).await?;
-        let size = parse_chunk_size(&size_line)?;
+        let size_line = read_chunk_line(reader).await?;
+        let size = parse_chunk_size_strict(&size_line)?;
         if size == 0 {
             // Trailer section, terminated by an empty line: consumed, never
             // forwarded.
             loop {
-                let line = read_line(reader, 8192).await?;
-                if line == b"\r\n" {
+                let line = read_chunk_line(reader).await?;
+                if line.is_empty() {
                     break;
                 }
             }
@@ -2476,8 +2476,10 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
         }
         write_body(writer, format!("{size:x}\r\n").as_bytes()).await?;
         stream_exact_n(reader, writer, size).await?;
-        let mut crlf = [0u8; 2];
-        read_full(reader, &mut crlf).await?;
+        let terminator = read_chunk_line(reader).await?;
+        if !terminator.is_empty() {
+            return Err(());
+        }
         write_body(writer, b"\r\n").await?;
     }
 }
@@ -2511,13 +2513,13 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     mut trailers: Option<&mut Vec<(String, String)>>,
 ) -> Result<(), ()> {
     loop {
-        let size_line = read_line(reader, 4096).await?;
-        let size = parse_chunk_size(&size_line)?;
+        let size_line = read_chunk_line(reader).await?;
+        let size = parse_chunk_size_strict(&size_line)?;
         if size == 0 {
             // Consume the trailer section (or its empty terminator).
             loop {
-                let line = read_line(reader, 8192).await?;
-                if line == b"\r\n" {
+                let line = read_chunk_line(reader).await?;
+                if line.is_empty() {
                     return Ok(());
                 }
                 if let Some(sink) = trailers.as_deref_mut() {
@@ -2530,8 +2532,10 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
             }
         }
         stream_exact_n(reader, writer, size).await?;
-        let mut crlf = [0u8; 2];
-        read_full(reader, &mut crlf).await?;
+        let terminator = read_chunk_line(reader).await?;
+        if !terminator.is_empty() {
+            return Err(());
+        }
     }
 }
 
@@ -2679,6 +2683,43 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R, max: usize) -> Resul
             return Err(());
         }
     }
+}
+
+/// `.NET` reads every response chunk line with `TryReadNextChunkedLine`: the
+/// line ends at `\n` (an optional preceding `\r` is stripped) and is limited
+/// to 16 KiB.
+async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
+    const MAX_CHUNK_LINE: usize = 16 * 1024;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if read_body(reader, &mut byte).await? == 0 {
+            return Err(());
+        }
+        if byte[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(line);
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_CHUNK_LINE {
+            return Err(());
+        }
+    }
+}
+
+/// The chunk size before an optional `;extension`: `Utf8Parser` with the `X`
+/// format accepts hex digits only (no surrounding OWS, no empty size).
+fn parse_chunk_size_strict(line: &[u8]) -> Result<usize, ()> {
+    let size_part = match line.iter().position(|&byte| byte == b';') {
+        Some(index) => &line[..index],
+        None => line,
+    };
+    if size_part.is_empty() || !size_part.iter().all(u8::is_ascii_hexdigit) {
+        return Err(());
+    }
+    usize::from_str_radix(std::str::from_utf8(size_part).map_err(|_| ())?, 16).map_err(|_| ())
 }
 
 fn parse_chunk_size(line: &[u8]) -> Result<usize, ()> {
@@ -4991,6 +5032,26 @@ mod tests {
             read_response_head(&mut reader, std::time::Duration::from_secs(5))
                 .await
                 .is_none()
+        );
+    }
+
+    /// The .NET chunk reader takes LF-only framing and rejects anything but an
+    /// empty chunk terminator line.
+    #[tokio::test]
+    async fn an_lf_only_chunked_response_is_parsed() {
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let mut reader = &b"5\nhello\n0\n\n"[..];
+        let mut out = Vec::new();
+        stream_response_body_decoded(&mut reader, &mut out, &head, "GET")
+            .await
+            .unwrap();
+        assert_eq!(&out, b"hello");
+
+        let mut reader = &b"5\r\nhelloX0\r\n\r\n"[..];
+        assert!(
+            stream_response_body_decoded(&mut reader, &mut Vec::new(), &head, "GET")
+                .await
+                .is_err()
         );
     }
 
