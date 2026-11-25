@@ -1260,9 +1260,20 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 Err(http1::PumpFailure::TimedOut) => Err(AttemptFailure::BodyTimedOut),
                 Err(http1::PumpFailure::Failed) => Err(AttemptFailure::Write),
             },
-            BodySource::H2 { mode, reader } => http1::pump_stream_body(reader, stream, mode)
+            BodySource::H2 { mode, reader } => {
+                match http1::pump_stream_body_checked(
+                    reader,
+                    stream,
+                    mode,
+                    http1::BODY_IDLE_TIMEOUT,
+                )
                 .await
-                .map_err(|_| AttemptFailure::Write),
+                {
+                    Ok(()) => Ok(()),
+                    Err(http1::PumpFailure::TimedOut) => Err(AttemptFailure::BodyTimedOut),
+                    Err(http1::PumpFailure::Failed) => Err(AttemptFailure::Write),
+                }
+            }
         },
     };
     pumped?;

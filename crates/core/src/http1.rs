@@ -799,6 +799,47 @@ pub async fn pump_stream_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>
     }
 }
 
+/// [`pump_stream_body`] with the same per-read/write activity window as
+/// [`pump_request_body_checked`]: a DATA stream that moves no bytes for `idle`
+/// is canceled as `TimedOut` (YARP's `RequestTimedOut`), other failures stay
+/// `Failed`.
+pub(crate) async fn pump_stream_body_checked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    mode: PumpMode,
+    idle: std::time::Duration,
+) -> Result<(), PumpFailure> {
+    match mode {
+        PumpMode::Length(n) => {
+            let mut left = usize::try_from(n).map_err(|_| PumpFailure::Failed)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            while left > 0 {
+                let to_read = left.min(buf.len());
+                let n = pump_read(reader, &mut buf[..to_read], idle).await?;
+                if n == 0 {
+                    return Err(PumpFailure::Failed);
+                }
+                pump_write(writer, &buf[..n], idle).await?;
+                left -= n;
+            }
+            Ok(())
+        }
+        PumpMode::Chunked => {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = pump_read(reader, &mut buf, idle).await?;
+                if n == 0 {
+                    pump_write(writer, b"0\r\n\r\n", idle).await?;
+                    return Ok(());
+                }
+                pump_write(writer, format!("{n:x}\r\n").as_bytes(), idle).await?;
+                pump_write(writer, &buf[..n], idle).await?;
+                pump_write(writer, b"\r\n", idle).await?;
+            }
+        }
+    }
+}
+
 /// Read exactly `n` bytes into a new vector.
 async fn read_n<R: AsyncReadExt + Unpin>(reader: &mut R, n: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
@@ -3854,6 +3895,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sink, b"he");
+    }
+
+    /// The checked unframed pump forwards complete bodies exactly like the plain
+    /// one and reports a stalled DATA stream as an activity timeout.
+    #[tokio::test]
+    async fn the_checked_unframed_pump_reports_a_stalled_stream() {
+        let mut raw: &[u8] = b"hello";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_stream_body_checked(
+            &mut raw,
+            &mut sink,
+            PumpMode::Chunked,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink, b"5\r\nhello\r\n0\r\n\r\n");
+
+        let mut raw: &[u8] = b"hello";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_stream_body_checked(
+            &mut raw,
+            &mut sink,
+            PumpMode::Length(5),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink, b"hello");
+
+        // The stream is still open but no DATA arrives: the 100 s window would
+        // fire; a 50 ms one stands in for it here.
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_stream_body_checked(
+            &mut server,
+            &mut sink,
+            PumpMode::Length(5),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::TimedOut);
+        drop(client);
     }
 
     /// The head-only writer advertises exactly the framing the pump is about to
