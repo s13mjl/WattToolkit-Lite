@@ -727,6 +727,9 @@ enum UpstreamFailure {
     NoResponse,
     TooLarge,
     TimedOut,
+    /// The activity window elapsed while the request body was copied; the
+    /// client body is still unread, so the connection cannot be reused.
+    BodyTimedOut,
 }
 
 /// Why the exchange on an established connection failed. Both variants end the
@@ -740,6 +743,9 @@ enum AttemptFailure {
     TooLarge,
     /// The 100 s `ActivityTimeout` elapsed while the response head was owed.
     TimedOut,
+    /// The same activity window elapsed while the request body was being
+    /// copied; the body is still on the client stream.
+    BodyTimedOut,
 }
 
 /// Whether the request is safe to put on a *reused* pooled connection.
@@ -1231,24 +1237,36 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-    // No deadline on the body itself: an upload may legitimately take minutes,
-    // and the original sets no per-request body timeout either.
-    let pumped = match prebuffered {
+    // No overall deadline on the body - an upload may legitimately take minutes -
+    // but each read/write may stall for `BODY_IDLE_TIMEOUT`, YARP's 100 s
+    // `ActivityTimeout` (which is reported as `RequestTimedOut`, not a send
+    // failure).
+    let pumped: Result<(), AttemptFailure> = match prebuffered {
         Some(bytes) => stream
             .write_all(&bytes)
             .await
             .map_err(|_| AttemptFailure::Write),
         None => match body {
             BodySource::Buffered => Ok(()),
-            BodySource::Streamed(framing) => http1::pump_request_body(client, stream, framing)
-                .await
-                .map_err(|_| AttemptFailure::Write),
+            BodySource::Streamed(framing) => match http1::pump_request_body_checked(
+                client,
+                stream,
+                framing,
+                http1::BODY_IDLE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(http1::PumpFailure::TimedOut) => Err(AttemptFailure::BodyTimedOut),
+                Err(http1::PumpFailure::Failed) => Err(AttemptFailure::Write),
+            },
             BodySource::H2 { mode, reader } => http1::pump_stream_body(reader, stream, mode)
                 .await
                 .map_err(|_| AttemptFailure::Write),
         },
     };
-    if pumped.is_err() || stream.flush().await.is_err() {
+    pumped?;
+    if stream.flush().await.is_err() {
         return Err(AttemptFailure::Write);
     }
     match http1::read_response_head_checked(stream, http1::RESPONSE_HEAD_TIMEOUT).await {
@@ -1429,6 +1447,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
                 return Err(match failure {
                     AttemptFailure::TooLarge => UpstreamFailure::TooLarge,
                     AttemptFailure::TimedOut => UpstreamFailure::TimedOut,
+                    AttemptFailure::BodyTimedOut => UpstreamFailure::BodyTimedOut,
                     _ => UpstreamFailure::NoResponse,
                 });
             }
@@ -1768,8 +1787,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             }
             Err(failure) => {
                 // The 100 s activity window is not a dead reused connection:
-                // YARP reports RequestTimedOut (504) and never re-sends.
-                if matches!(failure, AttemptFailure::TimedOut) {
+                // YARP reports RequestTimedOut (504) and never re-sends. A body
+                // that stopped mid-copy stays on the client stream.
+                if matches!(
+                    failure,
+                    AttemptFailure::TimedOut | AttemptFailure::BodyTimedOut
+                ) {
+                    let consumed = matches!(failure, AttemptFailure::TimedOut);
                     let keep = write_forwarder_error_status(
                         write_half,
                         504,
@@ -1778,8 +1802,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         http1::REQUEST_TIMED_OUT_MESSAGE,
                         crate::fwd::allow_private_network(req),
                         http10,
-                        client_close,
-                        true,
+                        client_close || !consumed,
+                        consumed,
                         req.method.eq_ignore_ascii_case("HEAD"),
                     )
                     .await;
@@ -2035,6 +2059,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         | Err(UpstreamFailure::NoResponse)
         | Err(UpstreamFailure::TooLarge)
         | Err(UpstreamFailure::TimedOut) => true,
+        // The copy stopped mid-body: the rest is still on the client stream.
+        Err(UpstreamFailure::BodyTimedOut) => false,
         Err(UpstreamFailure::Connect) => match &body {
             BodySource::Streamed(framing) => http1::drain_request_body(write_half, Some(*framing))
                 .await
@@ -2103,7 +2129,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                         http1::MAX_RESPONSE_HEADERS_LENGTH
                     ),
                 ),
-                UpstreamFailure::TimedOut => (
+                UpstreamFailure::TimedOut | UpstreamFailure::BodyTimedOut => (
                     504,
                     http1::ForwarderError::RequestTimedOut,
                     http1::REQUEST_TIMED_OUT_MESSAGE.to_string(),
@@ -2128,7 +2154,9 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 &message,
                 crate::fwd::allow_private_network(req),
                 http10,
-                client_close,
+                // A body that stopped mid-copy leaves the rest on the client
+                // stream; Kestrel closes such a connection.
+                client_close || !bodyless,
                 bodyless,
                 req.method.eq_ignore_ascii_case("HEAD"),
             )

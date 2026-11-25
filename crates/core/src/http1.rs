@@ -573,6 +573,144 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
+/// Why the request-body pump stopped. A copy that moves no bytes for the
+/// activity timeout is YARP's `RequestTimedOut` (504); every other transport
+/// failure stays a generic send/body failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PumpFailure {
+    TimedOut,
+    Failed,
+}
+
+async fn pump_read<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    idle: std::time::Duration,
+) -> Result<usize, PumpFailure> {
+    match tokio::time::timeout(idle, reader.read(buf)).await {
+        Err(_) => Err(PumpFailure::TimedOut),
+        Ok(Err(_)) => Err(PumpFailure::Failed),
+        Ok(Ok(n)) => Ok(n),
+    }
+}
+
+async fn pump_write<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+    idle: std::time::Duration,
+) -> Result<(), PumpFailure> {
+    let mut rest = buf;
+    while !rest.is_empty() {
+        match tokio::time::timeout(idle, writer.write(rest)).await {
+            Err(_) => return Err(PumpFailure::TimedOut),
+            Ok(Err(_)) => return Err(PumpFailure::Failed),
+            Ok(Ok(0)) => return Err(PumpFailure::Failed),
+            Ok(Ok(n)) => rest = &rest[n..],
+        }
+    }
+    Ok(())
+}
+
+async fn pump_read_full<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    idle: std::time::Duration,
+) -> Result<(), PumpFailure> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        let n = pump_read(reader, &mut buf[offset..], idle).await?;
+        if n == 0 {
+            return Err(PumpFailure::Failed);
+        }
+        offset += n;
+    }
+    Ok(())
+}
+
+async fn pump_read_line<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    max: usize,
+    idle: std::time::Duration,
+) -> Result<Vec<u8>, PumpFailure> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if pump_read(reader, &mut byte, idle).await? == 0 {
+            return Err(PumpFailure::Failed);
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n") {
+            return Ok(buf);
+        }
+        if buf.len() > max {
+            return Err(PumpFailure::Failed);
+        }
+    }
+}
+
+/// [`pump_request_body`] with YARP's `ActivityTimeout` made observable: every
+/// read and write may stall for `idle` (the same 100 s `StreamCopier` gives a
+/// copy that makes no progress) before the pump is canceled as `TimedOut`.
+/// The wire is forwarded exactly like the plain pump - chunk framing and
+/// extensions verbatim, trailer section consumed and dropped.
+pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    framing: BodyFraming,
+    idle: std::time::Duration,
+) -> Result<(), PumpFailure> {
+    match framing {
+        BodyFraming::None => Ok(()),
+        BodyFraming::Length(n) => {
+            let mut left = usize::try_from(n).map_err(|_| PumpFailure::Failed)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            while left > 0 {
+                let to_read = left.min(buf.len());
+                let n = pump_read(reader, &mut buf[..to_read], idle).await?;
+                if n == 0 {
+                    return Err(PumpFailure::Failed);
+                }
+                pump_write(writer, &buf[..n], idle).await?;
+                left -= n;
+            }
+            Ok(())
+        }
+        BodyFraming::Chunked => {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let size_line = pump_read_line(reader, 4096, idle).await?;
+                let size = parse_chunk_size(&size_line).map_err(|_| PumpFailure::Failed)?;
+                pump_write(writer, &size_line, idle).await?;
+                if size == 0 {
+                    // Trailer section: consumed and dropped (YARP never
+                    // forwards request trailers); only the empty line is sent.
+                    loop {
+                        let line = pump_read_line(reader, 8192, idle).await?;
+                        if line == b"\r\n" {
+                            break;
+                        }
+                    }
+                    pump_write(writer, b"\r\n", idle).await?;
+                    return Ok(());
+                }
+                let mut left = size;
+                while left > 0 {
+                    let to_read = left.min(buf.len());
+                    let n = pump_read(reader, &mut buf[..to_read], idle).await?;
+                    if n == 0 {
+                        return Err(PumpFailure::Failed);
+                    }
+                    pump_write(writer, &buf[..n], idle).await?;
+                    left -= n;
+                }
+                let mut crlf = [0u8; 2];
+                pump_read_full(reader, &mut crlf, idle).await?;
+                pump_write(writer, &crlf, idle).await?;
+            }
+        }
+    }
+}
+
 /// Drain an unread request body after a locally generated response so the
 /// connection can serve the next request (Kestrel does the same, probe-confirmed
 /// with small, chunked and 2 MB bodies). Gives up after five seconds, after
@@ -2016,7 +2154,7 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
 /// sometimes a first 32 KiB) and then stops is therefore cut after 100 s instead
 /// of hanging forever; closing the connection lets the client retry, and the
 /// retry goes through the endpoint fallback again.
-const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
+pub(crate) const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
 
 async fn read_body<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> Result<usize, ()> {
     tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read(buf))
@@ -3618,6 +3756,75 @@ mod tests {
         assert_eq!(
             sink, b"5\r\nhello\r\n0\r\n\r\n",
             "chunk framing is kept; the client's trailers are not forwarded"
+        );
+    }
+
+    /// The checked pump reports YARP's activity timeout instead of a generic
+    /// failure when the client stops sending a declared-length body.
+    #[tokio::test]
+    async fn a_stalled_length_upload_is_an_activity_timeout() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_request_body_checked(
+            &mut server,
+            &mut sink,
+            BodyFraming::Length(5),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::TimedOut);
+        drop(client);
+    }
+
+    /// The same classification applies inside a chunked body, after the chunk
+    /// size and a partial payload already moved.
+    #[tokio::test]
+    async fn a_stalled_chunked_upload_is_an_activity_timeout() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        client.write_all(b"5\r\nhe").await.unwrap();
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_request_body_checked(
+            &mut server,
+            &mut sink,
+            BodyFraming::Chunked,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::TimedOut);
+        drop(client);
+    }
+
+    /// A complete body (either framing) still copies verbatim through the
+    /// checked pump.
+    #[tokio::test]
+    async fn the_checked_pump_forwards_a_complete_body() {
+        let mut raw: &[u8] = b"hello";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_request_body_checked(
+            &mut raw,
+            &mut sink,
+            BodyFraming::Length(5),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink, b"hello");
+
+        let mut raw: &[u8] = b"5;x\r\nhello\r\n0\r\nX-T: 1\r\n\r\n";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_request_body_checked(
+            &mut raw,
+            &mut sink,
+            BodyFraming::Chunked,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sink, b"5;x\r\nhello\r\n0\r\n\r\n",
+            "extensions stay, trailers are dropped"
         );
     }
 

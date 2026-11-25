@@ -5661,13 +5661,49 @@ where
                 return Ok(TransmitOutcome::NoResponse);
             }
         } else if let Some(framing) = streamed {
-            // The body may take minutes; the original sets no per-request body
-            // timeout, so only the head above is bounded.
-            if http1::pump_request_body(tcp, upstream, framing)
+            // Each read/write may stall for YARP's 100 s `ActivityTimeout`; the
+            // copy itself has no overall bound.
+            match http1::pump_request_body_checked(tcp, upstream, framing, http1::BODY_IDLE_TIMEOUT)
                 .await
-                .is_err()
-                || upstream.flush().await.is_err()
             {
+                Ok(()) => {}
+                Err(http1::PumpFailure::TimedOut) => {
+                    // The activity window is `RequestTimedOut` (504); the
+                    // unread client body closes the connection.
+                    let keep = send_forwarder_error_status(
+                        tcp,
+                        504,
+                        "Gateway Timeout",
+                        http1::ForwarderError::RequestTimedOut,
+                        http1::REQUEST_TIMED_OUT_MESSAGE,
+                        allow_private_network(req2),
+                        http10,
+                        true,
+                        false,
+                        method.eq_ignore_ascii_case("HEAD"),
+                    )
+                    .await;
+                    let _ = tcp.flush().await;
+                    rt.send_log(format!(
+                        "{}\n{}",
+                        request_log_line(
+                            method,
+                            scheme,
+                            req2.header("Host").unwrap_or(host),
+                            &req2.path,
+                            504,
+                            started.elapsed(),
+                        ),
+                        http1::REQUEST_TIMED_OUT_MESSAGE,
+                    ));
+                    return Ok(TransmitOutcome::Done {
+                        keep,
+                        reusable: false,
+                    });
+                }
+                Err(http1::PumpFailure::Failed) => return Ok(TransmitOutcome::ClientBroken),
+            }
+            if upstream.flush().await.is_err() {
                 return Ok(TransmitOutcome::ClientBroken);
             }
         }
