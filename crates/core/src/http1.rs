@@ -2852,6 +2852,55 @@ pub fn outbound_path_absolute(raw: &str) -> String {
     }
 }
 
+/// `HttpRequest.RawUrl` for the port-80 redirect listener: `PathBase + Path +
+/// QueryString`. `Path` is Kestrel's decoded path with dot segments removed
+/// (origin-form: `PathNormalizer`, `%2F` stays encoded; absolute-form:
+/// `Uri.LocalPath`, `%2F` decoded, fragment dropped), and `QueryString` is the
+/// raw span from the first `?` to the end of the target - `#` included and not
+/// re-encoded, exactly what the middleware appends to the `Location`.
+pub fn redirect_raw_path(target: &str) -> String {
+    let query_at = target.find('?');
+    let path_part = &target[..query_at.unwrap_or(target.len())];
+    let query = query_at.map(|index| &target[index..]);
+    let path = match strip_absolute_scheme(path_part) {
+        Some(rest) => {
+            let end = rest.find(['/', '#']).unwrap_or(rest.len());
+            let segment = rest[end..].split('#').next().unwrap_or("");
+            let mut path = remove_dot_segments(&decode_path_with(segment, false));
+            if path.is_empty() {
+                path.push('/');
+            }
+            if !path.starts_with('/') {
+                path.insert(0, '/');
+            }
+            path
+        }
+        None => remove_dot_segments(&decode_path(path_part)),
+    };
+    match query {
+        Some(query) => format!("{path}{query}"),
+        None => path,
+    }
+}
+
+/// `GetKnownHttpScheme`: only `http://` and `https://` make a target
+/// absolute-form.
+fn strip_absolute_scheme(target: &str) -> Option<&str> {
+    if target
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        Some(&target[7..])
+    } else if target
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        Some(&target[8..])
+    } else {
+        None
+    }
+}
+
 /// Whether the path (not the query) contains an escape that decodes to NUL:
 /// Kestrel's path decoder rejects that with a 400.
 pub fn path_has_decoded_nul(raw_target: &str) -> bool {
@@ -5328,6 +5377,27 @@ mod tests {
             ("/a/..", "/"),
         ] {
             assert_eq!(outbound_path_absolute(raw), expected, "raw: {raw:?}");
+        }
+    }
+
+    /// `RawUrl` on the port-80 redirect: Kestrel's decoded path plus the raw
+    /// query span; `%2F` stays encoded for origin-form, decodes for the
+    /// absolute form, and a `#` only ends the path in the absolute form.
+    #[test]
+    fn the_redirect_raw_url_uses_the_decoded_path() {
+        for (raw, expected) in [
+            ("/a%41b?x=1", "/aAb?x=1"),
+            ("/a%2Fb?x", "/a%2Fb?x"),
+            ("/a/../b", "/b"),
+            ("/a#f?x", "/a#f?x"),
+            ("/", "/"),
+            ("http://h/a%41?q#f", "/aA?q#f"),
+            ("http://h/a#f?x", "/a?x"),
+            ("http://h", "/"),
+            ("http://h?x=1", "/?x=1"),
+            ("https://h/a%2Fb", "/a/b"),
+        ] {
+            assert_eq!(redirect_raw_path(raw), expected, "raw: {raw:?}");
         }
     }
 
