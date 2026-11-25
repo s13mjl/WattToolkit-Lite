@@ -6204,11 +6204,7 @@ where
     http1::append_server_product(&mut head);
     // The upstream connection can go back to the pool only when the body has a
     // length of its own and the origin did not ask to close it.
-    let upstream_close = head.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Connection")
-            && v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("close"))
-    });
+    let upstream_close = http1::origin_wants_close(&head);
     let reusable = body_sent && http1::response_is_framed(&head, method) && !upstream_close;
     if head.status == 101 {
         // WebSocket (or another Upgrade protocol) over the plain proxy: relay

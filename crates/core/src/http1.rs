@@ -1898,6 +1898,16 @@ pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
     bodyless || chunked || content_length
 }
 
+/// Whether the origin asked to close the connection (`Connection: close`).
+/// HttpClient never pools such a connection, even when the response is framed.
+pub(crate) fn origin_wants_close(head: &ResponseHead) -> bool {
+    head.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Connection")
+            && v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
 pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
@@ -3949,6 +3959,20 @@ mod tests {
         assert!(response_is_framed(&length, "GET"));
         let bodyless = response_head(204, &[("Transfer-Encoding", "gzip")]);
         assert!(response_is_framed(&bodyless, "GET"));
+    }
+
+    /// An origin `Connection: close` keeps its connection out of the pool even
+    /// when the response is framed; other tokens and an absent header do not.
+    #[test]
+    fn an_origin_close_token_keeps_the_connection_out_of_the_pool() {
+        let close = response_head(200, &[("Connection", "close")]);
+        assert!(origin_wants_close(&close));
+        let mixed = response_head(200, &[("Connection", "keep-alive, close")]);
+        assert!(origin_wants_close(&mixed));
+        let keep = response_head(200, &[("Connection", "keep-alive")]);
+        assert!(!origin_wants_close(&keep));
+        let none = response_head(200, &[]);
+        assert!(!origin_wants_close(&none));
     }
 
     /// Any origin `Transfer-Encoding` makes YARP drop the copied

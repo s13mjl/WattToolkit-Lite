@@ -2547,7 +2547,9 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 head.status,
                 started.elapsed(),
             ));
-            if keep {
+            // An origin that asked to close keeps its connection out of the
+            // pool; the client connection itself may still stay open.
+            if keep && !http1::origin_wants_close(&head) {
                 pool.put(
                     PooledUpstream {
                         host: host.to_string(),
