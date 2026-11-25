@@ -5699,4 +5699,97 @@ mod tests {
         let head = seen.await.unwrap();
         assert!(head.to_ascii_lowercase().contains("get /data"), "{head}");
     }
+
+    /// `finish_response` blames a body stall on the side the copy waited for
+    /// (408/504) and drops the pre-set PNA header, while request-level failures
+    /// keep it.
+    #[tokio::test]
+    async fn finish_response_blames_a_body_stall_and_clears_pna() {
+        for (failure, status, error_name, bodyless, pna_expected) in [
+            (
+                UpstreamFailure::BodyClientTimedOut,
+                408u16,
+                "RequestBodyClient",
+                false,
+                false,
+            ),
+            (
+                UpstreamFailure::BodyUpstreamTimedOut,
+                504,
+                "RequestBodyDestination",
+                false,
+                false,
+            ),
+            (
+                UpstreamFailure::TimedOut,
+                504,
+                "RequestTimedOut",
+                true,
+                true,
+            ),
+            (UpstreamFailure::Connect, 502, "Request", true, true),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let root = crate::cert::test_root();
+            let agent = test_agent(None).await;
+            let (rt, _log_rx) =
+                test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+            let pool = UpstreamPool {
+                inner: Arc::new(Mutex::new(PoolState {
+                    connections: Vec::new(),
+                    generation: Default::default(),
+                })),
+            };
+            let req = http1::HttpRequest {
+                method: "OPTIONS".to_string(),
+                path: "/".to_string(),
+                headers: vec![
+                    ("Host".to_string(), "example.com".to_string()),
+                    (
+                        "Access-Control-Request-Private-Network".to_string(),
+                        "1".to_string(),
+                    ),
+                ],
+                body: Vec::new(),
+            };
+            finish_response(
+                &mut server,
+                &req,
+                "example.com",
+                "example.com",
+                443,
+                &rt,
+                &pool,
+                std::time::Instant::now(),
+                Err(failure),
+                false,
+                false,
+                bodyless,
+                false,
+            )
+            .await;
+            drop(server);
+
+            let mut answer = Vec::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && !answer.ends_with(b"0\r\n\r\n") {
+                let mut buf = [0u8; 4096];
+                match tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+                    .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => answer.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&answer).to_string();
+            assert!(text.starts_with(&format!("HTTP/1.1 {status} ")), "{text}");
+            assert!(text.contains(&format!("{error_name}:")), "{text}");
+            assert_eq!(
+                text.to_ascii_lowercase()
+                    .contains("access-control-allow-private-network"),
+                pna_expected,
+                "{text}"
+            );
+        }
+    }
 }
