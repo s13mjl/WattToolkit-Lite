@@ -2795,6 +2795,74 @@ mod tests {
         assert!(head.starts_with("GET /pac HTTP/1.1\r\n"), "{head}");
     }
 
+    /// The plain leg forwards `Expect: 100-continue` to the origin (YARP copies
+    /// the header) and starts the body once the origin answers 100.
+    #[tokio::test]
+    async fn a_plain_upstream_sees_expect_and_gets_the_body_after_its_100() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while sock.read(&mut byte).await.unwrap_or(0) != 0 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .unwrap();
+            let mut body = [0u8; 5];
+            sock.read_exact(&mut body).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            (String::from_utf8_lossy(&head).to_string(), body)
+        });
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{up_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nhello"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut answer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("HTTP/1.1 100 Continue"), "{text}");
+        assert!(text.contains("200 OK") && text.contains("ok"), "{text}");
+        let (head, body) = fake.await.unwrap();
+        assert!(head.contains("Expect: 100-continue"), "{head}");
+        assert_eq!(&body, b"hello");
+        let _ = task.await;
+    }
+
     /// A locally answered request with an unread body still keeps the
     /// connection: the body is drained before the next request (Kestrel
     /// probe-confirmed for small, chunked and 2 MB bodies).
