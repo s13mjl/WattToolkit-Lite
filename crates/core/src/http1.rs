@@ -854,6 +854,20 @@ pub fn write_request(req: &HttpRequest, host: &str, port: u16, absolute: bool) -
     write_request_version(req, host, port, absolute, false, false)
 }
 
+/// `RequestUtilities.GetHttpMethod`: the known methods are matched
+/// case-insensitively and forwarded under .NET's upper-case spelling; anything
+/// else is a custom method and keeps the client's spelling.
+fn outbound_method(method: &str) -> &str {
+    const KNOWN: [&str; 9] = [
+        "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "QUERY", "TRACE",
+    ];
+    KNOWN
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(method))
+        .copied()
+        .unwrap_or(method)
+}
+
 /// Like `write_request`, with the request line carrying the client's own HTTP
 /// version (`GetHttpVersion` in the original): an HTTP/1.0 client reaches the
 /// origin as an HTTP/1.0 request.
@@ -919,8 +933,13 @@ pub fn write_request_head_version(
     // casing never reaches the origin.
     let host_lower = host.to_ascii_lowercase();
     let host = host_lower.as_str();
+    // `RequestUtilities.GetHttpMethod` maps the known methods case-insensitively
+    // to .NET's static `HttpMethod` instances, whose `ToString()` is the upper
+    // case spelling; a custom method keeps the client's spelling. The request
+    // line therefore never carries `get` where the original writes `GET`.
+    let method = outbound_method(&req.method);
     let mut out = Vec::new();
-    out.extend_from_slice(req.method.as_bytes());
+    out.extend_from_slice(method.as_bytes());
     out.push(b' ');
     if absolute {
         let scheme = if port == 443 { "https" } else { "http" };
@@ -1035,12 +1054,13 @@ pub fn write_request_head_version(
     // content (`HttpConnection`'s request writer, `HttpMethod.MustHaveRequestBody`),
     // and YARP always hands the forwarder a content object - a bodyless POST
     // reaches the origin with an explicit zero length, not with no framing at all.
+    // The flag is false only for the known GET/HEAD/DELETE/CONNECT/OPTIONS
+    // (`MustHaveRequestBody`); every other method - TRACE, QUERY, custom names
+    // included - is true. `method` is already the normalized spelling YARP
+    // forwards, so the comparison is exact.
     // The same happens for any method whose bodyless request carries one of the
     // content headers: YARP's `AddHeader` creates an empty content object for it.
-    let must_have_body = matches!(
-        req.method.to_ascii_uppercase().as_str(),
-        "POST" | "PUT" | "PATCH"
-    );
+    let must_have_body = !matches!(method, "GET" | "HEAD" | "DELETE" | "CONNECT" | "OPTIONS");
     let has_content_header = req
         .headers
         .iter()
@@ -3426,6 +3446,44 @@ mod tests {
         assert!(wire.starts_with("GET /x HTTP/1.0\r\n"), "{wire}");
         let wire = String::from_utf8(write_request(&req, "example.com", 80, false)).unwrap();
         assert!(wire.starts_with("GET /x HTTP/1.1\r\n"), "{wire}");
+    }
+
+    /// `RequestUtilities.GetHttpMethod` forwards known methods under .NET's
+    /// upper-case spelling (matched case-insensitively) and custom methods
+    /// verbatim; `MustHaveRequestBody` is false only for five known methods, so
+    /// a bodyless TRACE/PROPFIND request carries `Content-Length: 0`.
+    #[test]
+    fn the_outbound_method_and_zero_length_follow_net() {
+        let req = |method: &str| HttpRequest {
+            method: method.to_string(),
+            path: "/x".to_string(),
+            headers: vec![("Host".to_string(), "example.com".to_string())],
+            body: Vec::new(),
+        };
+        let wire = |method: &str| {
+            String::from_utf8(write_request_head(
+                &req(method),
+                "example.com",
+                443,
+                false,
+                None,
+            ))
+            .unwrap()
+        };
+        let post = wire("post");
+        assert!(post.starts_with("POST /x HTTP/1.1\r\n"), "{post}");
+        assert!(post.contains("\r\nContent-Length: 0\r\n"), "{post}");
+        let trace = wire("TRACE");
+        assert!(trace.starts_with("TRACE /x HTTP/1.1\r\n"), "{trace}");
+        assert!(trace.contains("\r\nContent-Length: 0\r\n"), "{trace}");
+        let custom = wire("PROPFIND");
+        assert!(custom.starts_with("PROPFIND /x HTTP/1.1\r\n"), "{custom}");
+        assert!(custom.contains("\r\nContent-Length: 0\r\n"), "{custom}");
+        assert!(wire("get").starts_with("GET /x HTTP/1.1\r\n"));
+        for method in ["GET", "HEAD", "DELETE", "OPTIONS"] {
+            let head = wire(method);
+            assert!(!head.contains("Content-Length"), "{method}: {head}");
+        }
     }
 
     /// YARP copies `Expect` to the origin (it is not in its excluded set): the
