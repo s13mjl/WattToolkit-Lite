@@ -645,6 +645,16 @@ async fn resolve_a_with(
     doh_address: &str,
     use_cache: bool,
 ) -> Resolved {
+    // A manifest `ForwardDestination` can be an IP literal (the live list uses
+    // them for several GitHub entries). The original's resolver hands an
+    // address straight back; without this the DoH legs would burn their
+    // timeouts before the OS lookup returned the same value.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Resolved {
+            ips: vec![ip],
+            aborted: false,
+        };
+    }
     let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
     if !use_doh && !use_cache && !has_configured_servers(dns) {
         let (ips, aborted) = plain_system_servers(host, v6, true).await;
@@ -2874,6 +2884,18 @@ mod tests {
         a: &'static [(u32, u16, &'static [u8])],
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         spawn_doh_wire(aaaa, a).await
+    }
+
+    /// A manifest alias can be an IP literal; it resolves without any query
+    /// (the DoH legs would otherwise time out before the OS lookup echoed it).
+    #[tokio::test]
+    async fn an_ip_literal_resolves_without_a_query() {
+        let v4 = resolve_a_checked("203.0.113.7", "System Default", true, "").await;
+        assert_eq!(v4.ips, vec!["203.0.113.7".parse::<IpAddr>().unwrap()]);
+        assert!(!v4.aborted);
+        let v6 = resolve_a_checked("2001:db8::1", "System Default", true, "").await;
+        assert_eq!(v6.ips, vec!["2001:db8::1".parse::<IpAddr>().unwrap()]);
+        assert!(!v6.aborted);
     }
 
     /// `use_doh=true` 时 DoH 在明文之前被采用：`System Default` 一定能把
