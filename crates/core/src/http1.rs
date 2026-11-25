@@ -720,38 +720,26 @@ async fn pump_write<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-async fn pump_read_full<R: AsyncReadExt + Unpin>(
+/// [`read_chunk_line`] with the per-read activity window made observable.
+async fn pump_read_chunk_line<R: AsyncReadExt + Unpin>(
     reader: &mut R,
-    buf: &mut [u8],
-    idle: std::time::Duration,
-) -> Result<(), PumpFailure> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        let n = pump_read(reader, &mut buf[offset..], idle).await?;
-        if n == 0 {
-            return Err(PumpFailure::ClientFailed);
-        }
-        offset += n;
-    }
-    Ok(())
-}
-
-async fn pump_read_line<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-    max: usize,
     idle: std::time::Duration,
 ) -> Result<Vec<u8>, PumpFailure> {
-    let mut buf = Vec::new();
+    const MAX_CHUNK_LINE: usize = 16 * 1024;
+    let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
         if pump_read(reader, &mut byte, idle).await? == 0 {
             return Err(PumpFailure::ClientFailed);
         }
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n") {
-            return Ok(buf);
+        if byte[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(line);
         }
-        if buf.len() > max {
+        line.push(byte[0]);
+        if line.len() > MAX_CHUNK_LINE {
             return Err(PumpFailure::ClientFailed);
         }
     }
@@ -787,15 +775,17 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
         BodyFraming::Chunked => {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
-                let size_line = pump_read_line(reader, 4096, idle).await?;
-                let size = parse_chunk_size(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
+                let size_line = pump_read_chunk_line(reader, idle).await?;
+                let size =
+                    parse_chunk_size_strict(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
                 pump_write(writer, &size_line, idle).await?;
+                pump_write(writer, b"\r\n", idle).await?;
                 if size == 0 {
                     // Trailer section: consumed and dropped (YARP never
                     // forwards request trailers); only the empty line is sent.
                     loop {
-                        let line = pump_read_line(reader, 8192, idle).await?;
-                        if line == b"\r\n" {
+                        let line = pump_read_chunk_line(reader, idle).await?;
+                        if line.is_empty() {
                             break;
                         }
                     }
@@ -812,9 +802,11 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                     pump_write(writer, &buf[..n], idle).await?;
                     left -= n;
                 }
-                let mut crlf = [0u8; 2];
-                pump_read_full(reader, &mut crlf, idle).await?;
-                pump_write(writer, &crlf, idle).await?;
+                let terminator = pump_read_chunk_line(reader, idle).await?;
+                if !terminator.is_empty() {
+                    return Err(PumpFailure::ClientFailed);
+                }
+                pump_write(writer, b"\r\n", idle).await?;
             }
         }
     }
@@ -869,13 +861,13 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
     let mut body = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let size_line = pump_read_line(reader, 4096, idle).await?;
-        let size = parse_chunk_size(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
+        let size_line = pump_read_chunk_line(reader, idle).await?;
+        let size = parse_chunk_size_strict(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
         if size == 0 {
             // Consume the trailer section (or its empty terminator).
             loop {
-                let line = pump_read_line(reader, 8192, idle).await?;
-                if line == b"\r\n" {
+                let line = pump_read_chunk_line(reader, idle).await?;
+                if line.is_empty() {
                     return Ok(body);
                 }
             }
@@ -890,8 +882,10 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
             body.extend_from_slice(&buf[..n]);
             left -= n;
         }
-        let mut crlf = [0u8; 2];
-        pump_read_full(reader, &mut crlf, idle).await?;
+        let terminator = pump_read_chunk_line(reader, idle).await?;
+        if !terminator.is_empty() {
+            return Err(PumpFailure::ClientFailed);
+        }
     }
 }
 
