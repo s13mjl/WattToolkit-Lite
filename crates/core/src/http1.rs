@@ -5124,6 +5124,20 @@ mod tests {
         }
     }
 
+    /// The head terminator accepts every mixed LF/CRLF form and nothing less.
+    #[test]
+    fn the_head_terminator_accepts_every_mixed_form() {
+        assert!(!head_is_complete(b""));
+        assert!(!head_is_complete(b"GET / HTTP/1.1\n"));
+        assert!(!head_is_complete(b"GET / HTTP/1.1\r\n"));
+        assert!(!head_is_complete(b"\n\r"));
+        assert!(!head_is_complete(b"x\n\rx"));
+        assert!(head_is_complete(b"GET / HTTP/1.1\n\n"));
+        assert!(head_is_complete(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(head_is_complete(b"GET / HTTP/1.1\r\n\n"));
+        assert!(head_is_complete(b"GET / HTTP/1.1\n\r\n"));
+    }
+
     /// The proxy port's first request: `HttpProxyMiddleware` answers a parse
     /// exception with a header-less 400, while a semantic failure Kestrel would
     /// make after the input rewind keeps Kestrel's answer.
