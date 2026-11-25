@@ -2995,6 +2995,14 @@ pub fn h2_path_rejected(method: &str, path: &str) -> bool {
     (asterisk && method != "OPTIONS") || (!asterisk && !path.starts_with('/'))
 }
 
+/// Kestrel's h2 request-line budget (`TryValidatePseudoHeaders`): the method,
+/// the connection's scheme (`https`, 5), the `:authority`/Host text and the
+/// raw `:path` together must not exceed `MaxRequestLineSize` (8 KiB); a longer
+/// one resets the stream with PROTOCOL_ERROR (`RequestLineTooLong`).
+pub fn h2_request_line_too_long(method: &str, host: &str, path: &str) -> bool {
+    method.len() + 5 + host.len() + path.len() > 8 * 1024
+}
+
 /// Kestrel's `Content-Length` setter (`ParseContentLength`) takes the joined
 /// `StringValues` and requires one non-negative integer, so duplicate or
 /// non-numeric lengths make YARP's header copy throw `ResponseHeaders`.
@@ -5672,6 +5680,16 @@ mod tests {
         assert!(!h2_path_rejected("OPTIONS", "/a"));
         assert!(h2_path_rejected("GET", "http://example.com/x"));
         assert!(h2_path_rejected("GET", "foo"));
+    }
+
+    /// Kestrel's h2 request-line budget: method + scheme (5 for `https`) +
+    /// `:authority`/Host + raw `:path`, inclusive of `MaxRequestLineSize`.
+    #[test]
+    fn h2_request_line_budget_is_kestrels() {
+        let host = "example.com";
+        let exact = 8 * 1024 - ("GET".len() + 5 + host.len());
+        assert!(!h2_request_line_too_long("GET", host, &"/".repeat(exact)));
+        assert!(h2_request_line_too_long("GET", host, &"/".repeat(exact + 1)));
     }
 
     /// Content headers follow the request group (Kestrel's known order then the

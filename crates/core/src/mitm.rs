@@ -523,6 +523,23 @@ async fn handle_h2_request(
             return Ok(());
         }
     };
+    // Kestrel's request-line budget for h2: a plain CONNECT returns before
+    // this check, every other method is measured with the connection scheme.
+    if !is_connect {
+        let host_text = authority
+            .as_deref()
+            .or_else(|| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
+                    .map(|(_, value)| value.as_str())
+            })
+            .unwrap_or_default();
+        if http1::h2_request_line_too_long(&method, host_text, &path) {
+            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(());
+        }
+    }
     // The body is no longer assembled here: its DATA frames are pumped to the
     // upstream by `pump_stream_body`. A declared length is forwarded as is,
     // otherwise the body is re-chunked, which is what YARP sends when it
