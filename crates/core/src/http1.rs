@@ -5156,6 +5156,45 @@ mod tests {
         assert!(!wire.contains("Content-Length"), "{wire}");
     }
 
+    /// A realistic browser request: known headers in Kestrel's slots, then the
+    /// client's unknown headers in their own order, with no body framing.
+    #[test]
+    fn a_browser_request_puts_known_headers_before_unknown_ones() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/page".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Connection".to_string(), "keep-alive".to_string()),
+                ("X-Trace".to_string(), "t".to_string()),
+                ("User-Agent".to_string(), "Mozilla/5.0".to_string()),
+                ("Accept".to_string(), "text/html".to_string()),
+                ("X-Client".to_string(), "c".to_string()),
+                ("Accept-Language".to_string(), "zh-CN".to_string()),
+                ("Accept-Encoding".to_string(), "gzip, br".to_string()),
+                ("Cookie".to_string(), "a=b".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert_eq!(
+            request_header_names(&wire),
+            vec![
+                "Accept",
+                "Host",
+                "User-Agent",
+                "Accept-Encoding",
+                "Accept-Language",
+                "Cookie",
+                "X-Trace",
+                "X-Client",
+            ],
+            "{wire}"
+        );
+        assert!(!wire.contains("Connection:"), "{wire}");
+        assert!(!wire.contains("Content-Length"), "{wire}");
+    }
+
     /// An asterisk-form target has an empty Kestrel Path, so the rebuilt URI is
     /// "/" - the origin sees `OPTIONS /`.
     #[test]
