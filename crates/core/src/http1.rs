@@ -134,9 +134,10 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     read_request_head_inner(stream, true).await
 }
 
-/// Like [`read_request_head`], but never answers `Expect: 100-continue`: a
-/// handler that completes without reading the body (the hosts-mode port-80
-/// redirect listener) never triggers Kestrel's lazy interim response.
+/// Like [`read_request_head`], but never answers `Expect: 100-continue`. The
+/// forwarding listeners use this and write the interim reply only when the body
+/// copy starts (Kestrel's lazy answer); a handler that completes without
+/// reading the body (the hosts-mode port-80 redirect listener) never sends it.
 pub async fn read_request_head_without_100<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
@@ -3854,6 +3855,35 @@ mod tests {
         let req = task.await.unwrap().unwrap();
         assert_eq!(req.body, b"hello");
         assert_eq!(req.header("Expect"), Some("100-continue"));
+    }
+
+    /// The forwarding head reader never writes the interim reply itself: the
+    /// legs send it once the body copy starts (Kestrel's lazy answer).
+    #[tokio::test]
+    async fn the_forwarding_head_reader_does_not_answer_expect() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let parsed = read_request_head_without_100(&mut server).await;
+            // Keep the server half open so the client sees silence, not EOF.
+            (server, parsed)
+        });
+        client
+            .write_all(
+                b"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (_server, parsed) = task.await.unwrap();
+        let (req, framing, _) = parsed.unwrap();
+        assert_eq!(req.header("Expect"), Some("100-continue"));
+        assert_eq!(framing, BodyFraming::Length(5));
+        let mut buf = [0u8; 1];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.read(&mut buf))
+                .await
+                .is_err(),
+            "the head reader must not write the interim reply"
+        );
     }
 
     /// Splitting the head from the body is what lets a request body be forwarded
