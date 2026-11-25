@@ -5103,6 +5103,66 @@ mod tests {
         assert_eq!(&body, b"hello");
     }
 
+    /// A `Content-Length: 0` does not make an h2 request bodyless: Kestrel's
+    /// `CanHaveBody` is `!body.IsEmpty`, i.e. the END_STREAM has not arrived,
+    /// so YARP still reads the body and the continue is produced.
+    #[tokio::test]
+    async fn an_h2_zero_length_expect_still_gets_100() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) = test_tls_upstream(0).await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("https://upstream.test/upload")
+            .header("expect", "100-continue")
+            .header("content-length", "0")
+            .body(())
+            .unwrap();
+        let (mut response_fut, _body_send) = send.send_request(request, false).unwrap();
+        let informational = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| response_fut.poll_informational(cx)),
+        )
+        .await
+        .expect("no 100 Continue for a zero length body");
+        let informational = informational
+            .expect("the stream ended before an informational response")
+            .expect("informational response failed");
+        assert_eq!(informational.status(), 100);
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let (head, body) = seen.await.unwrap();
+        assert!(
+            head.to_ascii_lowercase().contains("content-length: 0"),
+            "{head}"
+        );
+        assert!(body.is_empty());
+    }
+
     /// Kestrel's `ProduceStart` re-adds `Content-Length: 0` to a 205 response
     /// that carries none (the transform drops the origin's zero), and the rule
     /// lives in the shared `HttpProtocol`, so the h2 client sees it too.
