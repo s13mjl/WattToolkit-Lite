@@ -3055,7 +3055,9 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     // completes without a body first, so Kestrel swaps in its error 500.
     if http1::nonzero_content_length_on_205(&head) {
         if req.method.eq_ignore_ascii_case("HEAD") {
-            let keep = !client_close && !http10;
+            // A failed before the body pump leaves the client stream unserial;
+            // the connection only survives once the body was written.
+            let keep = body_sent && !client_close && !http10;
             let connection = if keep {
                 http1::connection_header(http10, client_close)
                     .map(|value| format!("Connection: {value}\r\n"))

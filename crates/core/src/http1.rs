@@ -4602,8 +4602,11 @@ mod tests {
         assert!(!text.to_lowercase().contains("content-length"), "{text}");
     }
 
-    /// A HEAD 205 never reads an origin body: the advertised length is metadata
-    /// (kept, not dropped) and the connection stays open.
+    /// The inner relay keeps a HEAD 205's metadata-only length and leaves the
+    /// connection open. Production never reaches this: the forwarders reject a
+    /// nonzero 205 length first (see
+    /// `a_nonzero_205_length_is_rejected_like_kestrel`), so this is a unit of
+    /// the relay itself.
     #[tokio::test]
     async fn a_head_205_keeps_its_length_without_reading_a_body() {
         let mut reader: &[u8] = b"ignored";
