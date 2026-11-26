@@ -2625,9 +2625,11 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 // bytes are gone once anything was written.
                 if !retry_response || !replayable {
                     // A dead reused connection before the response head is the
-                    // same HttpClient failure as any other transport error; the
-                    // unread streamed body is drained so the 502 can keep the
-                    // connection.
+                    // same HttpClient failure as any other transport error. A
+                    // streamed body's pump result cannot be told apart here
+                    // (the failure may predate the pump), so the client leg
+                    // closes instead of draining a body that may already be
+                    // consumed - draining again would eat the next request.
                     let keep = write_forwarder_error(
                         write_half,
                         http1::ForwarderError::Request,
@@ -2635,20 +2637,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         crate::fwd::allow_private_network(req),
                         http10,
                         client_close,
-                        true,
+                        !matches!(&body, BodySource::Streamed(_)),
                         req.method.eq_ignore_ascii_case("HEAD"),
                     )
                     .await;
-                    if keep {
-                        if let BodySource::Streamed(framing) = &body {
-                            if http1::drain_request_body(write_half, Some(*framing))
-                                .await
-                                .is_err()
-                            {
-                                return false;
-                            }
-                        }
-                    }
                     return keep;
                 }
             }
