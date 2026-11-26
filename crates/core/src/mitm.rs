@@ -5339,11 +5339,12 @@ mod tests {
             "chat"
         );
         assert!(response.headers().get("sec-websocket-accept").is_none());
+        let mut recv = response.into_body();
         body.send_data(bytes::Bytes::from_static(b"ping"), false)
             .unwrap();
-        let chunk = body.data().await.unwrap().unwrap();
+        let chunk = recv.data().await.unwrap().unwrap();
         assert_eq!(chunk.as_ref(), b"ping");
-        let _ = body.flow_control().release_capacity(chunk.len());
+        let _ = recv.flow_control().release_capacity(chunk.len());
         let _ = body.send_data(bytes::Bytes::new(), true);
         let _ = upstream.await;
     }
