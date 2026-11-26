@@ -709,7 +709,9 @@ async fn handle_h2_request(
     }));
 
     let head = tokio::select! {
-        _ = violation_rx.recv() => {
+        // Only a real report is a violation: the channel closes when the
+        // forwarding task ends (`None`), and that must not reset the stream.
+        Some(()) = violation_rx.recv() => {
             if let Some(handle) = task.take() {
                 handle.abort();
             }
@@ -977,59 +979,47 @@ async fn handle_h2_websocket(
             }
         };
         rt.send_log(format!("[MITM:h2] CONNECT {host} upgraded to websocket"));
-        // The origin side is `copy_upgraded` inside `forward_one` (it counts
-        // the bytes); this loop only moves frames between the h2 stream and
-        // the duplex. A client END_STREAM shuts the upstream write side; an
-        // origin EOF ends the h2 stream.
-        let (mut origin_rx, mut origin_tx) = tokio::io::split(response_reader);
-        let mut client_done = false;
-        let mut origin_done = false;
-        let mut buf = vec![0u8; 16 * 1024];
-        while !origin_done {
-            tokio::select! {
-                // The flow-control release rides inside the future, so the
-                // stream is not borrowed again while the other branch's
-                // future is still in scope.
-                data = async {
-                    let data = body_stream.data().await;
-                    if let Some(Ok(chunk)) = &data {
-                        let _ = body_stream.flow_control().release_capacity(chunk.len());
-                    }
-                    data
-                }, if !client_done => match data {
+        // Each direction runs on its own task/loop: a blocking write to the
+        // duplex while the other direction is not polled would stall bulk
+        // traffic once the 64 KiB pipe fills.
+        let (mut origin_rx, origin_tx) = tokio::io::split(response_reader);
+        let client_pump = tokio::spawn(async move {
+            let mut body_stream = body_stream;
+            let mut origin_tx = origin_tx;
+            let client_reset = loop {
+                match body_stream.data().await {
                     Some(Ok(chunk)) => {
+                        let _ = body_stream.flow_control().release_capacity(chunk.len());
                         if origin_tx.write_all(&chunk).await.is_err() {
-                            client_done = true;
+                            break true;
                         }
                     }
-                    Some(Err(_)) => {
-                        // The client reset the stream: there is nothing left to
-                        // send it, so the upstream side is retired rather than
-                        // half-closed and drained.
-                        client_done = true;
-                        origin_done = true;
+                    Some(Err(_)) => break true,
+                    None => break false,
+                }
+            };
+            if !client_reset {
+                let _ = origin_tx.shutdown().await;
+            }
+        });
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match origin_rx.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if send_h2_bytes(&mut send, bytes::Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
-                    None => {
-                        let _ = origin_tx.shutdown().await;
-                        client_done = true;
-                    }
-                },
-                read = origin_rx.read(&mut buf), if !origin_done => match read {
-                    Ok(0) | Err(_) => origin_done = true,
-                    Ok(n) => {
-                        if send_h2_bytes(&mut send, bytes::Bytes::copy_from_slice(&buf[..n]))
-                            .await
-                            .is_err()
-                        {
-                            origin_done = true;
-                        }
-                    }
-                },
+                }
             }
         }
         let _ = send.send_data(bytes::Bytes::new(), true);
-        drop(origin_tx);
         drop(origin_rx);
+        client_pump.abort();
+        let _ = client_pump.await;
         let _ = task.await;
         return Ok(());
     }
@@ -1626,12 +1616,15 @@ impl AsyncRead for H2BodyReader {
                         this.report_violation("DATA past the declared Content-Length"),
                     );
                 }
-                let (consumed, take) = {
-                    let pending = this.pending.as_ref().unwrap();
-                    (pending.len(), pending.len().min(buf.remaining()))
-                };
+                let take = this
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.len().min(buf.remaining()))
+                    .unwrap_or(0);
                 if let Some(left) = this.remaining.as_mut() {
-                    *left -= consumed as u64;
+                    // Only the bytes handed to the caller this poll count; the
+                    // rest stay pending and are subtracted when delivered.
+                    *left -= take as u64;
                 }
                 let pending = this.pending.as_mut().unwrap();
                 buf.put_slice(&pending[..take]);
