@@ -2525,7 +2525,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     )),
                     http10,
                     client_close,
-                    bodyless,
+                    body_sent,
                     cert_relaxed,
                     downstream_h2,
                 )
@@ -2536,7 +2536,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 // reused connection: YARP reports RequestTimedOut (504) and
                 // never re-sends.
                 if matches!(failure, AttemptFailure::TimedOut) {
-                    let consumed = matches!(failure, AttemptFailure::TimedOut);
+                    // The activity window only expires while the response head
+                    // is read, i.e. after the request body was written out;
+                    // nothing more of this request is on the client stream.
                     let keep = write_forwarder_error_status(
                         write_half,
                         504,
@@ -2545,8 +2547,8 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         http1::REQUEST_TIMED_OUT_MESSAGE,
                         crate::fwd::allow_private_network(req),
                         http10,
-                        client_close || !consumed,
-                        consumed,
+                        client_close,
+                        true,
                         req.method.eq_ignore_ascii_case("HEAD"),
                     )
                     .await;
@@ -2922,7 +2924,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     outcome: Result<UpstreamAnswer, UpstreamFailure>,
     http10: bool,
     client_close: bool,
-    bodyless: bool,
+    body_drained: bool,
     cert_relaxed: bool,
     downstream_h2: bool,
 ) -> bool {
@@ -3003,8 +3005,8 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                 http10,
                 // A body that stopped mid-copy leaves the rest on the client
                 // stream; Kestrel closes such a connection.
-                client_close || !bodyless,
-                bodyless,
+                client_close || !body_drained,
+                body_drained,
                 req.method.eq_ignore_ascii_case("HEAD"),
             )
             .await;
@@ -3037,10 +3039,11 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             // set before proxying does not survive.
             false,
             http10,
-            // A request that carried a body never keeps the connection here;
-            // the head says so too.
-            client_close || !body_sent || !bodyless,
-            bodyless,
+            // The request body was fully forwarded before the head was read;
+            // only an unsent body (an early final response) still costs the
+            // connection, and the head follows the same rule.
+            client_close || !body_sent,
+            body_sent,
             req.method.eq_ignore_ascii_case("HEAD"),
         )
         .await;
@@ -3095,8 +3098,8 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
             crate::fwd::allow_private_network(req),
             http10,
-            client_close || !body_sent || !bodyless,
-            bodyless,
+            client_close || !body_sent,
+            body_sent,
             false,
         )
         .await;

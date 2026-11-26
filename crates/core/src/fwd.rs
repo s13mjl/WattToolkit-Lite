@@ -5055,9 +5055,10 @@ async fn handle_http_body(
     let mut req2 = req.clone();
     req2.path = path;
     // A 502 can keep the connection only when the next request can start
-    // cleanly: a body still on the stream is not drained here.
-    let bodyless_request =
-        req2.body.is_empty() && framing.is_none_or(|framing| framing == http1::BodyFraming::None);
+    // cleanly: a body still on the stream is not drained here. A declared zero
+    // length leaves nothing to read, so it counts as bodyless like Kestrel's
+    // empty request body.
+    let bodyless_request = req2.body.is_empty() && !http1::framing_has_body(framing);
 
     let cfg = rt.config.read().unwrap().clone();
     let domains = rt.domains.read().unwrap().clone();
@@ -6356,16 +6357,17 @@ where
                 reusable: false,
             });
         }
-        let request_bodyless = req2.body.is_empty()
-            && framing.is_none_or(|framing| framing == http1::BodyFraming::None);
+        // The request body was fully forwarded before the head was read, so
+        // the client stream is clean; only an unsent body costs the
+        // connection, and the head follows the same rule.
         let keep = send_forwarder_error(
             tcp,
             http1::ForwarderError::ResponseBody,
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
             allow_private_network(req2),
             http10,
-            client_close || !body_sent || !request_bodyless,
-            request_bodyless,
+            client_close || !body_sent,
+            body_sent,
             false,
         )
         .await;
