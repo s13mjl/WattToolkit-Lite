@@ -304,9 +304,10 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let target_end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
     let target = &rest[..target_end];
     // `GetAsciiStringNonNullCharacters`: NUL and any byte above 0x7F reject the
-    // request; TAB, CR and DEL are ordinary target bytes.
+    // request; TAB, CR and DEL are ordinary target bytes. The parser throws
+    // here, so the proxy port's first request gets its bare 400.
     if target.iter().any(|&b| b == 0 || b > 0x7f) {
-        write_reject(stream, "400 Bad Request").await;
+        reject_parse(stream, reject, "400 Bad Request").await;
         return None;
     }
     // Kestrel's path decoder rejects an escape that decodes to NUL.
@@ -1581,6 +1582,11 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
             let Some((_, value)) = headers.last_mut() else {
                 return None;
             };
+            // The unfolded value goes through the same control-character test
+            // as a normal one; `ParseHeadersCore` validates what it stores.
+            if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                return None;
+            }
             value.push_str("  ");
             value.push_str(line);
             continue;
@@ -2336,14 +2342,24 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // HTTP/1.0 client keeps the close-delimited shape.
     let framed = response_is_framed(head, request_method);
     let (http10, client_close) = client.unwrap_or((false, false));
+    // A 205 whose destination answered with a body: SocketsHttpHandler reads it
+    // (the status is not bodyless there), while Kestrel's client-facing 205 is
+    // bodyless. The head must not advertise any framing of its own — no
+    // re-chunking — and the connection closes once the origin body is drained.
+    let discard_205 =
+        head.status == 205 && (chunked || content_length.is_some_and(|len| len > 0) || !framed);
     // HTTP/1.0 has no chunked transfer coding: Kestrel decodes such a body and
     // close-delimits it (TE stripped, connection closes).
     let chunked_for_10 = client.is_some() && http10 && chunked;
-    let chunk_unframed = client.is_some() && !framed && !http10;
-    let keep_alive = match client {
-        Some(_) if client_close => false,
-        Some(_) => (framed && !chunked_for_10) || chunk_unframed,
-        None => framed,
+    let chunk_unframed = client.is_some() && !framed && !http10 && !discard_205;
+    let keep_alive = if discard_205 {
+        false
+    } else {
+        match client {
+            Some(_) if client_close => false,
+            Some(_) => (framed && !chunked_for_10) || chunk_unframed,
+            None => framed,
+        }
     };
 
     // Write the response head to the client in Kestrel's order: the framing
@@ -2434,25 +2450,21 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // `SocketsHttpHandler` does not treat a 205 as bodyless: it reads the
     // declared length, the chunked content or everything up to the close.
     // Kestrel's 205 carries no body for the client, so an origin body is
-    // consumed and discarded here and the connection is not reused. A
-    // compliant 205 (`Content-Length: 0`, no coding) falls through unchanged.
-    if head.status == 205 {
-        let has_origin_body = chunked
-            || content_length.is_some_and(|len| len > 0)
-            || (!transfer_encoding && content_length.is_none());
-        if has_origin_body {
-            let mut sink = tokio::io::sink();
-            if chunked {
-                let _ = relay_chunked_decoded(&mut reader, &mut sink, None).await;
-            } else if let Some(len) = content_length {
-                let _ = stream_exact_n(&mut reader, &mut sink, len).await;
-            } else {
-                let mut buf = vec![0u8; 64 * 1024];
-                while matches!(read_body(&mut reader, &mut buf).await, Ok(n) if n > 0) {}
-            }
-            writer.flush().await.map_err(|_| ())?;
-            return Ok((false, writer.moved));
+    // consumed and discarded here and the connection is not reused (the head
+    // above already dropped any chunked framing and says `Connection: close`).
+    // A compliant 205 (`Content-Length: 0`, no coding) falls through unchanged.
+    if discard_205 {
+        let mut sink = tokio::io::sink();
+        if chunked {
+            let _ = relay_chunked_decoded(&mut reader, &mut sink, None).await;
+        } else if let Some(len) = content_length {
+            let _ = stream_exact_n(&mut reader, &mut sink, len).await;
+        } else {
+            let mut buf = vec![0u8; 64 * 1024];
+            while matches!(read_body(&mut reader, &mut buf).await, Ok(n) if n > 0) {}
         }
+        writer.flush().await.map_err(|_| ())?;
+        return Ok((false, writer.moved));
     }
 
     if bodyless {
@@ -4045,6 +4057,34 @@ mod tests {
         assert!(!keep.0);
         assert_eq!(reader, b"", "the origin body is consumed");
         assert!(writer.ends_with(b"\r\n\r\n"));
+
+        // A 205 with no framing at all must not advertise chunked to the
+        // client: Kestrel's 205 is bodyless (`Content-Length: 0`) and closes.
+        let mut reader: &[u8] = b"rest";
+        let mut writer: Vec<u8> = Vec::new();
+        let head = response_head(205, &[]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(!keep.0);
+        assert_eq!(reader, b"", "the close-delimited body is consumed");
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+
+        // A non-chunked transfer coding is close-delimited for the origin too.
+        let mut reader: &[u8] = b"rest";
+        let mut writer: Vec<u8> = Vec::new();
+        let head = response_head(205, &[("Transfer-Encoding", "gzip")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(!keep.0);
+        assert_eq!(reader, b"", "the close-delimited body is consumed");
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
     }
 
     /// Local responses follow the same connection-intent rule as Kestrel.
@@ -5289,6 +5329,14 @@ mod tests {
                 .await
                 .is_none()
         );
+        // A continuation carries the same value validation as a normal line:
+        // a control byte inside it makes the response invalid.
+        let mut reader = &b"HTTP/1.1 200 OK\r\nX-A: one\r\n two\x7f\r\n\r\n"[..];
+        assert!(
+            read_response_head(&mut reader, std::time::Duration::from_secs(5))
+                .await
+                .is_none()
+        );
     }
 
     /// The .NET chunk reader takes LF-only framing and rejects anything but an
@@ -5534,6 +5582,9 @@ mod tests {
             "GET / HTTP/9.9\r\nHost: x\r\n\r\n",
             "GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: x\r\nBad Name: y\r\n\r\n",
+            // A raw NUL (or a byte above 0x7F) in the target fails
+            // `GetAsciiStringNonNullCharacters` inside `HttpParser`.
+            "GET /a\0b HTTP/1.1\r\nHost: x\r\n\r\n",
         ] {
             let (mut client, mut server) = tokio::io::duplex(4096);
             let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
