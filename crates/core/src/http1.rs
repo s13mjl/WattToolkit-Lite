@@ -1463,7 +1463,7 @@ pub async fn read_response_head_checked<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     timeout: std::time::Duration,
 ) -> Result<ResponseHead, HeadError> {
-    let mut buf: Vec<u8> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
     read_response_head_checked_into(reader, timeout, &mut buf).await
 }
 
@@ -1542,7 +1542,7 @@ pub async fn read_single_response_head<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     timeout: std::time::Duration,
 ) -> Result<ResponseHead, HeadError> {
-    let mut buf: Vec<u8> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
     read_single_response_head_into(reader, timeout, &mut buf).await
 }
 
@@ -1586,18 +1586,10 @@ pub enum HeadError {
     TimedOut,
 }
 
-async fn read_one_response_head<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-    too_large: &mut bool,
-) -> Option<ResponseHead> {
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    read_one_response_head_into(reader, too_large, &mut buf).await
-}
-
-/// [`read_one_response_head`] with the read buffer owned by the caller: when
-/// the future is cancelled mid-head (the Expect window's timeout) the bytes
-/// already taken from the origin stay in `buf`, and the next reader resumes
-/// from them instead of parsing a truncated head.
+/// Read one response head into `buf`, which the caller owns: when the future
+/// is cancelled mid-head (the Expect window's timeout) the bytes already taken
+/// from the origin stay in `buf`, and the next reader resumes from them
+/// instead of parsing a truncated head.
 async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     too_large: &mut bool,

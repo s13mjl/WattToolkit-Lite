@@ -6124,6 +6124,9 @@ where
     let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
     let mut early_head: Option<http1::ResponseHead> = None;
     let mut early_error: Option<http1::HeadError> = None;
+    // A head split by the 1 s Expect window is resumed from these carried
+    // bytes instead of being restarted mid-line.
+    let mut head_carry: Vec<u8> = Vec::new();
     if http1::expects_continue(&outbound) && http1::framing_has_body(framing) {
         let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
         loop {
@@ -6133,7 +6136,7 @@ where
             }
             match tokio::time::timeout(
                 left,
-                http1::read_single_response_head(upstream, head_budget),
+                http1::read_single_response_head_into(upstream, head_budget, &mut head_carry),
             )
             .await
             {
@@ -6207,7 +6210,9 @@ where
         Some(head) => Ok(head),
         None => match early_error {
             Some(error) => Err(error),
-            None => http1::read_response_head_checked(upstream, head_budget).await,
+            None => {
+                http1::read_response_head_checked_into(upstream, head_budget, &mut head_carry).await
+            }
         },
     };
     let mut head = match head_result {
