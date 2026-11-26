@@ -672,7 +672,7 @@ async fn handle_h2_request(
     let task_rt = rt.clone();
     let task_host = host.clone();
     let task_connect = connect_host.clone();
-    let task = tokio::spawn(async move {
+    let mut task = Some(tokio::spawn(async move {
         let mut response_writer = response_writer;
         let pool = upstream_pool();
         let mut h2_body = H2BodyReader {
@@ -706,18 +706,22 @@ async fn handle_h2_request(
             true,
         )
         .await
-    });
+    }));
 
     let head = tokio::select! {
         _ = violation_rx.recv() => {
-            task.abort();
+            if let Some(handle) = task.take() {
+                handle.abort();
+            }
             let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
             return Ok(());
         }
         head = http1::read_response_head(&mut response_reader, H2_HEAD_WAIT) => match head {
             Some(head) => head,
             None => {
-                task.abort();
+                if let Some(handle) = task.take() {
+                    handle.abort();
+                }
                 return send_h2_error(respond, 502).await;
             }
         },
@@ -727,7 +731,9 @@ async fn handle_h2_request(
     // (absent) `Sec-WebSocket-Accept` with the value derived from the request's
     // key, fails, clears the response and leaves a 502 with the forwarder text.
     if head.status == 101 {
-        task.abort();
+        if let Some(handle) = task.take() {
+            handle.abort();
+        }
         let response = http::Response::builder()
             .status(502)
             .header("date", http1::http_date_now())
@@ -766,7 +772,9 @@ async fn handle_h2_request(
         Ok(send) => send,
         Err(e) => {
             rt.send_log(format!("[MITM:h2] response head failed for {host}: {e}"));
-            task.abort();
+            if let Some(handle) = task.take() {
+                handle.abort();
+            }
             return Err(e);
         }
     };
@@ -791,6 +799,12 @@ async fn handle_h2_request(
                 s.on_flow(crate::proxy::FlowType::Write, moved, now);
                 s.note_domain(&host, moved);
                 drop(s);
+                // The forwarding task is done once the body it wrote has been
+                // relayed; reaping it first means a length violation queued at
+                // the very end is still observed below.
+                if let Some(handle) = task.take() {
+                    let _ = handle.await;
+                }
                 // A request body that broke its declared length after the
                 // response had already started is a stream error in Kestrel
                 // (`Http2StreamErrorException`): the stream is reset with
@@ -831,7 +845,9 @@ async fn handle_h2_request(
             }
         }
     }
-    let _ = task.await;
+    if let Some(handle) = task {
+        let _ = handle.await;
+    }
     Ok(())
 }
 
@@ -1084,9 +1100,12 @@ async fn send_h2_bytes(
         let capacity = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
             Some(Ok(capacity)) => capacity,
             Some(Err(e)) => return Err(e.to_string()),
-            None => return Ok(()),
+            // The send side is gone (client reset the stream): report it so the
+            // caller stops draining the origin into a dead stream.
+            None => return Err("h2 stream closed".to_string()),
         };
         if capacity == 0 {
+            tokio::task::yield_now().await;
             continue;
         }
         let take = capacity.min(data.len() - offset);
