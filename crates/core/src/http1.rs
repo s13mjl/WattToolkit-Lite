@@ -326,8 +326,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // is authority-form, which Kestrel only accepts for CONNECT.
     if target != b"*"
         && !target.starts_with(b"/")
-        && !target.starts_with(b"http://")
-        && !target.starts_with(b"https://")
+        && !starts_with_http_scheme(target)
         && method != "CONNECT"
     {
         write_reject_allow(stream, "405 Method Not Allowed", "CONNECT").await;
@@ -455,7 +454,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // sides). The original leaves `AllowHostHeaderOverride` off, so a mismatch
     // is a 400; HTTP/1.0 without a Host has nothing to compare. An absolute
     // target `Uri.TryCreate` cannot parse is rejected on its own.
-    if target.starts_with(b"http://") || target.starts_with(b"https://") {
+    if starts_with_http_scheme(target) {
         let Some(authority) = absolute_target_authority(&String::from_utf8_lossy(target)) else {
             write_reject(stream, "400 Bad Request").await;
             return None;
@@ -660,9 +659,35 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     Some(req)
 }
 
+/// Kestrel parses a request trailer section under the header limits
+/// (`MaxRequestHeadersTotalSize` 32 KiB, `MaxRequestHeaderCount` 100); without
+/// a cap a client could hold the connection open with endless trailer fields
+/// while the origin waits for the terminating empty line.
+struct TrailerBudget {
+    bytes: usize,
+    fields: usize,
+}
+
+impl TrailerBudget {
+    fn new() -> Self {
+        TrailerBudget {
+            bytes: 0,
+            fields: 0,
+        }
+    }
+
+    fn accept(&mut self, line_len: usize) -> bool {
+        self.bytes += line_len + 2;
+        self.fields += 1;
+        self.bytes <= 32 * 1024 && self.fields <= 100
+    }
+}
+
 /// Forward the request body the client is still sending, without buffering it.
-/// `Length(n)` copies exactly `n` bytes; `Chunked` relays the chunk framing
-/// verbatim (size lines and extensions) but not the client's trailer section:
+/// `Length(n)` copies exactly `n` bytes; `Chunked` re-frames the body with
+/// canonical size lines (chunk extensions and padding are dropped, like
+/// Kestrel's de-chunking followed by YARP's re-chunking) but not the client's
+/// trailer section:
 /// YARP's proxy request never carries request trailers (its transformer copies
 /// headers only and `StreamCopyHttpContent` has no trailer support), so the
 /// origin sees a plain chunked body. `None` writes nothing.
@@ -755,8 +780,9 @@ async fn pump_read_chunk_line<R: AsyncReadExt + Unpin>(
 /// [`pump_request_body`] with YARP's `ActivityTimeout` made observable: every
 /// read and write may stall for `idle` (the same 100 s `StreamCopier` gives a
 /// copy that makes no progress) before the pump is canceled as `TimedOut`.
-/// The wire is forwarded exactly like the plain pump - chunk framing and
-/// extensions verbatim, trailer section consumed and dropped.
+/// The wire is forwarded exactly like the plain pump - canonical chunk size
+/// lines (extensions and padding dropped), trailer section consumed and
+/// dropped.
 pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
@@ -792,10 +818,15 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                 if size == 0 {
                     // Trailer section: consumed and dropped (YARP never
                     // forwards request trailers); only the empty line is sent.
+                    // The section is bounded by Kestrel's header limits.
+                    let mut budget = TrailerBudget::new();
                     loop {
                         let line = pump_read_chunk_line(reader, idle).await?;
                         if line.is_empty() {
                             break;
+                        }
+                        if !budget.accept(line.len()) {
+                            return Err(PumpFailure::ClientFailed);
                         }
                     }
                     pump_write(writer, b"\r\n", idle).await?;
@@ -873,11 +904,16 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
         let size_line = pump_read_chunk_line(reader, idle).await?;
         let size = parse_chunk_size_strict(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
         if size == 0 {
-            // Consume the trailer section (or its empty terminator).
+            // Consume the trailer section (or its empty terminator) under
+            // Kestrel's header limits.
+            let mut budget = TrailerBudget::new();
             loop {
                 let line = pump_read_chunk_line(reader, idle).await?;
                 if line.is_empty() {
                     return Ok(body);
+                }
+                if !budget.accept(line.len()) {
+                    return Err(());
                 }
             }
         }
@@ -1723,12 +1759,13 @@ pub fn reason_phrase(reason: &str, status: u16) -> String {
 
 /// Stream the response (head already read) back to the client.
 ///
-/// The body is relayed in the same framing the upstream used. A chunked body is
-/// **not** de-chunked while its `Transfer-Encoding: chunked` header is kept -
-/// that combination tells the client to parse raw entity bytes as chunk
-/// headers, so every chunked response (GitHub's HTML/JSON among them) gets
-/// corrupted and the page never finishes loading. Chunk sizes, extensions,
-/// chunk data and trailers are forwarded verbatim instead.
+/// The body is relayed in Kestrel's own framing: a chunked body is re-chunked
+/// with canonical size lines (chunk extensions and padding are dropped), and
+/// the source trailer section only reaches an HTTP/2 downstream (the
+/// `stream_response_body_for_h2_downstream` wrapper); an HTTP/1.1 client never
+/// receives it. De-chunking while keeping `Transfer-Encoding: chunked` would
+/// tell the client to parse raw entity bytes as chunk headers, so every
+/// chunked response (GitHub's HTML/JSON among them) would be corrupted.
 ///
 /// `request_method` only decides whether a body can exist at all: a `HEAD`
 /// answer (and `1xx`/`204`/`304`) carries no body even though it may advertise a
@@ -1863,11 +1900,18 @@ fn valid_port_tail(bytes: &[u8], offset: usize) -> bool {
 /// when the target cannot be parsed (`Uri.TryCreate` failure), which Kestrel
 /// rejects with a 400.
 pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
-    let (rest, default_port) = if let Some(rest) = target.strip_prefix("http://") {
-        (rest, 80u16)
+    let (rest, default_port) = if target
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        (&target[7..], 80u16)
+    } else if target
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        (&target[8..], 443u16)
     } else {
-        let rest = target.strip_prefix("https://")?;
-        (rest, 443u16)
+        return None;
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
@@ -2584,10 +2628,16 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         write_body(writer, format!("{size:x}").as_bytes()).await?;
         write_body(writer, b"\r\n").await?;
         if size == 0 {
+            // Trailer section under Kestrel's header limits, then the empty
+            // line that ends the request body.
+            let mut budget = TrailerBudget::new();
             loop {
                 let line = read_chunk_line(reader).await?;
                 if line.is_empty() {
                     break;
+                }
+                if !budget.accept(line.len()) {
+                    return Err(());
                 }
             }
             write_body(writer, b"\r\n").await?;
@@ -3147,6 +3197,17 @@ fn raw_url_parts(target: &str) -> (String, Option<String>) {
         None => remove_dot_segments(&decode_path(path_part)),
     };
     (path, query)
+}
+
+/// `GetKnownHttpScheme`: only `http://` and `https://` make a target
+/// absolute-form; the scheme comparison is case-insensitive like `Uri`.
+fn starts_with_http_scheme(target: &[u8]) -> bool {
+    target
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+        || target
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
 }
 
 /// `GetKnownHttpScheme`: only `http://` and `https://` make a target
@@ -5037,9 +5098,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            sink, b"5;x\r\nhello\r\n0\r\n\r\n",
-            "extensions stay, trailers are dropped"
+            sink, b"5\r\nhello\r\n0\r\n\r\n",
+            "size lines are canonical, trailers are dropped"
         );
+    }
+
+    /// The request trailer section is bounded by Kestrel's header limits, so a
+    /// client cannot hold the connection open with endless trailer fields.
+    #[tokio::test]
+    async fn an_oversized_request_trailer_section_fails() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"0\r\n");
+        for i in 0..101 {
+            raw.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        let mut reader: &[u8] = raw.as_slice();
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_request_body_checked(
+            &mut reader,
+            &mut sink,
+            BodyFraming::Chunked,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::ClientFailed);
     }
 
     /// A client body that ends early or carries malformed chunk framing is
