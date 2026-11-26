@@ -2856,10 +2856,18 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // drain it so the 502 can keep the connection. A NoResponse body was
     // pumped already and must not be read again.
     let body_drained = match &outcome {
-        Ok(_)
-        | Err(UpstreamFailure::NoResponse)
+        Ok(_) => true,
+        // These failures come either from before the body pump (origin head
+        // write, the Expect window) or after it (final head read) and the two
+        // cannot be told apart here; a streamed body may still be on the
+        // client stream, so the connection closes instead of risking a
+        // desynchronized next request.
+        Err(UpstreamFailure::NoResponse)
         | Err(UpstreamFailure::TooLarge)
-        | Err(UpstreamFailure::TimedOut) => true,
+        | Err(UpstreamFailure::TimedOut) => match &body {
+            BodySource::Streamed(_) => false,
+            _ => true,
+        },
         // The copy stopped mid-body: the rest is still on the client stream.
         Err(UpstreamFailure::BodyClientTimedOut)
         | Err(UpstreamFailure::BodyUpstreamTimedOut)
