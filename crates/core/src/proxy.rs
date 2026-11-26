@@ -190,7 +190,7 @@ async fn run_http_redirect_on(
                 else {
                     break;
                 };
-                let client_close = crate::http1::client_wants_close(&req, http10);
+                let client_close = crate::http1::request_forces_close(&req, http10);
                 // HTTP/1.1 requires a Host (validated above); HTTP/1.0 without
                 // one has no name to redirect, so the connection closes silently
                 // like the previous listener did.

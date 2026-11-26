@@ -218,7 +218,7 @@ async fn handle_conn(
             Some(parts) => parts,
             None => break,
         };
-        let client_close = crate::http1::client_wants_close(&req, http10);
+        let client_close = crate::http1::request_forces_close(&req, http10);
         // The original builds its destination prefix from `context.Request.Host`
         // (`GetDestinationPrefix` L232-L243), so a port on the Host header is the
         // upstream dial port; without one the https default (443) applies. The

@@ -372,7 +372,7 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
             Some(parts) => parts,
             None => return Ok(()),
         };
-        let client_close = http1::client_wants_close(&req, http10);
+        let client_close = http1::request_forces_close(&req, http10);
         let method = req.method.clone();
         let target = req.path.clone();
 

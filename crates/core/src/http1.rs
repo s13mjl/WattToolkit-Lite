@@ -58,12 +58,23 @@ impl HttpRequest {
     }
 }
 
-/// Whether the client asked for the connection to end after this response.
-/// HTTP/1.1 defaults to keep-alive and ends on `Connection: close`; an HTTP/1.0
-/// connection ends by default unless `Connection: keep-alive` was sent
-/// (Kestrel's own rule). The non-standard `Proxy-Connection` used by old proxies
-/// is not consulted.
-pub(crate) fn client_wants_close(req: &HttpRequest, http10: bool) -> bool {
+/// Whether the connection must end after this request's response. The client
+/// asked for it when it sent `Connection: close` (HTTP/1.1, which otherwise
+/// defaults to keep-alive) or omitted `Connection: keep-alive` (HTTP/1.0, which
+/// otherwise ends). Kestrel also ends the connection for a request that carries
+/// both `Transfer-Encoding` and `Content-Length`: its TE+CL defence strips the
+/// length into `X-Content-Length` and disables keep-alive before the app runs
+/// (`MessageBody.For`, the `AllowKeepAliveAfterCLTE` switch is off upstream).
+/// The non-standard `Proxy-Connection` used by old proxies is not consulted.
+pub(crate) fn request_forces_close(req: &HttpRequest, http10: bool) -> bool {
+    let has = |name: &str| {
+        req.headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(name))
+    };
+    if has("Transfer-Encoding") && has("Content-Length") {
+        return true;
+    }
     let tokens = || {
         req.headers
             .iter()
@@ -577,12 +588,21 @@ pub(crate) fn inbound_content_length(value: &str) -> Option<u64> {
 /// length is dropped (YARP removes the stale `Content-Length` before
 /// forwarding).
 fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
+    // `GetFinalTransferCoding` (Kestrel 10) classifies only the **last** token:
+    // earlier codings (`gzip, chunked`) leave a chunked body on the wire, a run
+    // of commas or spaces is skipped, and any other final token is the 400
+    // `FinalTransferCodingNotChunked` - including an empty list (`,` alone).
+    let has_transfer_encoding = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
     let codings: Vec<&str> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
         .flat_map(|(_, v)| v.split(','))
         .map(|v| v.trim_matches(|c: char| c == ' ' || c == '\t'))
+        .filter(|v| !v.is_empty())
         .collect();
+    let final_coding = codings.last().copied();
     let lengths: Vec<&str> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
@@ -597,11 +617,8 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
         1 => Some(inbound_content_length(lengths[0]).ok_or(())?),
         _ => return Err(()),
     };
-    if !codings.is_empty() {
-        return if codings
-            .iter()
-            .all(|coding| coding.eq_ignore_ascii_case("chunked"))
-        {
+    if has_transfer_encoding {
+        return if final_coding.is_some_and(|coding| coding.eq_ignore_ascii_case("chunked")) {
             Ok(BodyFraming::Chunked)
         } else {
             Err(())
@@ -1310,6 +1327,7 @@ pub fn write_request_head_version(
     // matched case-insensitively and the first spelling (canonical for known
     // headers) is written once.
     let mut merged: Vec<(String, String, Vec<&str>)> = Vec::new();
+    let mut raw_content_length: Option<&str> = None;
     for (k, v) in &req.headers {
         let kl = k.to_lowercase();
         let name = canonical_header_name(k).unwrap_or(k.as_str()).to_string();
@@ -1344,6 +1362,9 @@ pub fn write_request_head_version(
         if is_excluded_header(&kl) && kl != "transfer-encoding" {
             continue;
         }
+        if kl == "content-length" {
+            raw_content_length = Some(v.as_str());
+        }
         if kl == "transfer-encoding" || kl == "content-length" {
             body_was_framed = true;
             continue;
@@ -1353,6 +1374,23 @@ pub fn write_request_head_version(
         }
         let value: &str = if kl == "cookie" { v.trim() } else { v };
         push_header_value(&mut merged, &kl, name, value);
+    }
+    // Kestrel's TE+CL defence (`MessageBody.For`): the app - and therefore
+    // YARP - sees the length under the custom `X-Content-Length` header after
+    // `Content-Length` is removed, and the header rides upstream like any
+    // other. It was added after the request was parsed, so it is the last
+    // custom header HttpClient writes. An HTTP/2 client's `TE: trailers` with
+    // a length is YARP's own transformation instead: the transformer drops the
+    // length and invents no header.
+    if !te_trailers && matches!(framing, Some(BodyFraming::Chunked)) {
+        if let Some(value) = raw_content_length {
+            push_header_value(
+                &mut merged,
+                "x-content-length",
+                "X-Content-Length".to_string(),
+                value,
+            );
+        }
     }
     // .NET writes `Content-Length: 0` when a method that must carry a body has no
     // content (`HttpConnection`'s request writer, `HttpMethod.MustHaveRequestBody`),
@@ -4285,13 +4323,30 @@ mod tests {
                 body: Vec::new(),
             }
         };
-        assert!(!client_wants_close(&req(None), false));
-        assert!(client_wants_close(&req(Some("close")), false));
-        assert!(!client_wants_close(&req(Some("keep-alive")), false));
-        assert!(client_wants_close(&req(None), true));
-        assert!(client_wants_close(&req(Some("close")), true));
-        assert!(!client_wants_close(&req(Some("Keep-Alive")), true));
-        assert!(!client_wants_close(&req(Some("keep-alive, foo")), true));
+        assert!(!request_forces_close(&req(None), false));
+        assert!(request_forces_close(&req(Some("close")), false));
+        assert!(!request_forces_close(&req(Some("keep-alive")), false));
+        assert!(request_forces_close(&req(None), true));
+        assert!(request_forces_close(&req(Some("close")), true));
+        assert!(!request_forces_close(&req(Some("Keep-Alive")), true));
+        assert!(!request_forces_close(&req(Some("keep-alive, foo")), true));
+        // Kestrel's TE+CL defence ends the connection whatever the client
+        // asked for; transfer coding alone leaves keep-alive intact.
+        let with_te = |add_length: bool| {
+            let mut request = req(Some("keep-alive"));
+            request
+                .headers
+                .push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+            if add_length {
+                request
+                    .headers
+                    .push(("Content-Length".to_string(), "5".to_string()));
+            }
+            request
+        };
+        assert!(request_forces_close(&with_te(true), false));
+        assert!(request_forces_close(&with_te(true), true));
+        assert!(!request_forces_close(&with_te(false), false));
     }
 
     /// `GetHttpVersion`: an HTTP/1.0 client's request reaches the origin as an
@@ -4369,6 +4424,56 @@ mod tests {
             let head = wire(method);
             assert!(!head.contains("Content-Length"), "{method}: {head}");
         }
+    }
+
+    /// Kestrel's TE+CL defence hands the length to the app as the custom
+    /// `X-Content-Length` header (`MessageBody.For`); YARP copies it upstream
+    /// after the client's own custom headers, and the chunked framing stays.
+    /// An HTTP/2 client's `TE: trailers` plus length is YARP's own
+    /// transformation and gets no such header.
+    #[test]
+    fn a_te_cl_request_moves_its_length_to_x_content_length() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/upload".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("X-Trace".to_string(), "1".to_string()),
+                ("Transfer-Encoding".to_string(), "chunked".to_string()),
+                ("Content-Length".to_string(), "5".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            Some(BodyFraming::Chunked),
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            wire.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{wire}"
+        );
+        assert!(!wire.contains("\r\nContent-Length: 5"), "{wire}");
+        assert!(
+            wire.find("\r\nX-Content-Length: 5\r\n") > wire.find("\r\nX-Trace: 1\r\n"),
+            "{wire}"
+        );
+        let h2 = String::from_utf8(write_request_head_version(
+            &req,
+            "example.com",
+            443,
+            false,
+            Some(BodyFraming::Chunked),
+            false,
+            true,
+        ))
+        .unwrap();
+        assert!(!h2.contains("X-Content-Length"), "{h2}");
     }
 
     /// YARP copies `Expect` to the origin (it is not in its excluded set): the
@@ -5883,6 +5988,19 @@ mod tests {
             ("Content-Length".to_string(), "5".to_string()),
         ])
         .is_err());
+        // `GetFinalTransferCoding`: only the last token decides, runs of
+        // separators are skipped, and any other final token is a 400.
+        let te =
+            |value: &str| body_framing(&[("Transfer-Encoding".to_string(), value.to_string())]);
+        assert_eq!(te("gzip, chunked"), Ok(BodyFraming::Chunked));
+        assert_eq!(te("chunked, chunked"), Ok(BodyFraming::Chunked));
+        assert_eq!(te("chunked,"), Ok(BodyFraming::Chunked));
+        assert_eq!(te(" , chunked"), Ok(BodyFraming::Chunked));
+        assert!(te("chunked, gzip").is_err());
+        assert!(te("gzip").is_err());
+        assert!(te("chunked;x").is_err());
+        assert!(te("").is_err());
+        assert!(te(",").is_err());
     }
 
     /// Kestrel skips any run of spaces between the target and the version, so
