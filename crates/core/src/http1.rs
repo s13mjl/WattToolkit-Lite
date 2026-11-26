@@ -588,6 +588,15 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
         .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
         .map(|(_, v)| v.trim_matches(|c: char| c == ' ' || c == '\t'))
         .collect();
+    // Kestrel parses every `Content-Length` header as the header section is
+    // read (`HttpRequestHeaders.AppendContentLength`), whatever else the request
+    // carries: a duplicate or malformed value is a 400 before the transfer
+    // coding is consulted.
+    let length = match lengths.len() {
+        0 => None,
+        1 => Some(inbound_content_length(lengths[0]).ok_or(())?),
+        _ => return Err(()),
+    };
     if !codings.is_empty() {
         return if codings
             .iter()
@@ -598,13 +607,10 @@ fn body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
             Err(())
         };
     }
-    match lengths.len() {
-        0 => Ok(BodyFraming::None),
-        1 => inbound_content_length(lengths[0])
-            .map(BodyFraming::Length)
-            .ok_or(()),
-        _ => Err(()),
-    }
+    Ok(match length {
+        None => BodyFraming::None,
+        Some(n) => BodyFraming::Length(n),
+    })
 }
 
 /// Read one HTTP/1.1 request including its whole body, for the callers that do not
@@ -5575,6 +5581,25 @@ mod tests {
         }
         // A second header is `MultipleContentLengths`, even with equal values.
         assert!(body_framing(&[
+            ("Content-Length".to_string(), "5".to_string()),
+            ("Content-Length".to_string(), "5".to_string()),
+        ])
+        .is_err());
+        // A transfer coding never bypasses the length check: Kestrel parses
+        // every `Content-Length` as its header is read, so a malformed or
+        // repeated value is a 400 even next to `Transfer-Encoding: chunked`.
+        let chunked_with = |value: Option<&str>| {
+            let mut headers = vec![("Transfer-Encoding".to_string(), "chunked".to_string())];
+            if let Some(value) = value {
+                headers.push(("Content-Length".to_string(), value.to_string()));
+            }
+            body_framing(&headers)
+        };
+        assert_eq!(chunked_with(None), Ok(BodyFraming::Chunked));
+        assert_eq!(chunked_with(Some("5")), Ok(BodyFraming::Chunked));
+        assert!(chunked_with(Some("x")).is_err());
+        assert!(body_framing(&[
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
             ("Content-Length".to_string(), "5".to_string()),
             ("Content-Length".to_string(), "5".to_string()),
         ])
