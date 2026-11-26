@@ -2643,7 +2643,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         "An error occurred while sending the request.",
                         crate::fwd::allow_private_network(req),
                         http10,
-                        client_close,
+                        // A request that carried a body never keeps the
+                        // connection here; the head says so too.
+                        client_close
+                            || matches!(&body, BodySource::Streamed(framing) if http1::framing_has_body(Some(*framing))),
                         !matches!(&body, BodySource::Streamed(framing) if http1::framing_has_body(Some(*framing))),
                         req.method.eq_ignore_ascii_case("HEAD"),
                     )
@@ -3034,7 +3037,9 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             // set before proxying does not survive.
             false,
             http10,
-            client_close || !body_sent,
+            // A request that carried a body never keeps the connection here;
+            // the head says so too.
+            client_close || !body_sent || !bodyless,
             bodyless,
             req.method.eq_ignore_ascii_case("HEAD"),
         )
@@ -3090,7 +3095,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
             crate::fwd::allow_private_network(req),
             http10,
-            client_close || !body_sent,
+            client_close || !body_sent || !bodyless,
             bodyless,
             false,
         )

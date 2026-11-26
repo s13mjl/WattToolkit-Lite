@@ -6011,7 +6011,9 @@ async fn answer_no_response(
         "An error occurred while sending the request.",
         allow_private_network(req2),
         http10,
-        client_close,
+        // A request that carried a body never keeps the connection here; the
+        // head says so too.
+        client_close || !bodyless,
         bodyless,
         method.eq_ignore_ascii_case("HEAD"),
     )
@@ -6354,15 +6356,16 @@ where
                 reusable: false,
             });
         }
+        let request_bodyless = req2.body.is_empty()
+            && framing.is_none_or(|framing| framing == http1::BodyFraming::None);
         let keep = send_forwarder_error(
             tcp,
             http1::ForwarderError::ResponseBody,
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
             allow_private_network(req2),
             http10,
-            client_close || !body_sent,
-            req2.body.is_empty()
-                && framing.is_none_or(|framing| framing == http1::BodyFraming::None),
+            client_close || !body_sent || !request_bodyless,
+            request_bodyless,
             false,
         )
         .await;
