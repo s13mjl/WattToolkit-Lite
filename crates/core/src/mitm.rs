@@ -3050,9 +3050,38 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         return keep;
     }
     // Kestrel rejects a 205 whose copied `Content-Length` is nonzero
-    // (`RejectNonzeroContentLengthOn205Response`); YARP's body copy surfaces
-    // `ForwarderError.ResponseBody` and the middleware writes its 502 text.
-    if http1::nonzero_content_length_on_205(&head, &req.method) {
+    // (`RejectNonzeroContentLengthOn205Response`). A non-HEAD answer fails in
+    // YARP's body copy (`ForwarderError.ResponseBody`, 502 text); a HEAD answer
+    // completes without a body first, so Kestrel swaps in its error 500.
+    if http1::nonzero_content_length_on_205(&head) {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            let keep = !client_close && !http10;
+            let connection = if keep {
+                http1::connection_header(http10, client_close)
+                    .map(|value| format!("Connection: {value}\r\n"))
+                    .unwrap_or_default()
+            } else {
+                "Connection: close\r\n".to_string()
+            };
+            let _ = write_half
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
+                        http1::http_date_now()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            rt.send_log(crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                500,
+                started.elapsed(),
+            ));
+            return keep;
+        }
         let keep = write_forwarder_error(
             write_half,
             http1::ForwarderError::ResponseBody,

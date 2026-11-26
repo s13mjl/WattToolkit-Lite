@@ -3067,12 +3067,13 @@ pub const NONZERO_CONTENT_LENGTH_ON_205_MESSAGE: &str =
     "Responses with status code 205 cannot have a non-zero Content-Length value.";
 
 /// `RejectNonzeroContentLengthOn205Response`: a 205 whose copied
-/// `Content-Length` is nonzero fails in Kestrel's `ProduceStart`. YARP drops the
-/// length when a transfer coding is present, so only a coding-free response can
-/// trip it. HEAD answers keep the metadata-only length and are not rejected
-/// here (their upstream shape - a 500 - is a recorded approximation).
-pub fn nonzero_content_length_on_205(head: &ResponseHead, method: &str) -> bool {
-    if head.status != 205 || method.eq_ignore_ascii_case("HEAD") {
+/// `Content-Length` is nonzero fails in Kestrel's `ProduceStart`, whatever the
+/// method. YARP drops the length when a transfer coding is present, so only a
+/// coding-free response can trip it. Non-HEAD answers surface YARP's
+/// `ForwarderError.ResponseBody` 502; a HEAD answer completes without a body
+/// first, so Kestrel swaps in `SetErrorResponseHeaders(500)` instead.
+pub fn nonzero_content_length_on_205(head: &ResponseHead) -> bool {
+    if head.status != 205 {
         return false;
     }
     if head
@@ -4623,17 +4624,16 @@ mod tests {
     #[test]
     fn a_nonzero_205_length_is_rejected_like_kestrel() {
         let zero = response_head(205, &[("Content-Length", "0")]);
-        assert!(!nonzero_content_length_on_205(&zero, "GET"));
+        assert!(!nonzero_content_length_on_205(&zero));
         let five = response_head(205, &[("Content-Length", "5")]);
-        assert!(nonzero_content_length_on_205(&five, "GET"));
-        assert!(!nonzero_content_length_on_205(&five, "HEAD"));
+        assert!(nonzero_content_length_on_205(&five));
         let coded = response_head(
             205,
             &[("Content-Length", "5"), ("Transfer-Encoding", "gzip")],
         );
-        assert!(!nonzero_content_length_on_205(&coded, "GET"));
+        assert!(!nonzero_content_length_on_205(&coded));
         let other = response_head(200, &[("Content-Length", "5")]);
-        assert!(!nonzero_content_length_on_205(&other, "GET"));
+        assert!(!nonzero_content_length_on_205(&other));
     }
 
     /// The pooling/framing predicate sees the transform's rule too: any
