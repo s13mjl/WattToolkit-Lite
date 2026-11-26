@@ -913,7 +913,7 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
                     return Ok(body);
                 }
                 if !budget.accept(line.len()) {
-                    return Err(());
+                    return Err(PumpFailure::ClientFailed);
                 }
             }
         }

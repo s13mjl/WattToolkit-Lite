@@ -5041,10 +5041,15 @@ async fn handle_http_body(
     let (mut host, mut port) = parse_host_port_default(&hostpart, default_port)
         .unwrap_or_else(|| (hostpart.clone(), default_port));
     // `Uri.LocalPath` is "/" when the URL has no path, but its raw query span
-    // still follows it: `http://host?x=1` forwards as `/?x=1`.
-    let path = match (r.find('/'), r.find('?')) {
-        (Some(i), _) => r[i..].to_string(),
-        (None, Some(i)) => format!("/{}", &r[i..]),
+    // still follows it: `http://host?x=1` forwards as `/?x=1`. The fragment is
+    // never forwarded, and the earliest of `/`/`?` wins - a `/` inside the
+    // query (`http://h?x=/a`) does not start the path.
+    let without_fragment = r.split('#').next().unwrap_or("");
+    let path = match (without_fragment.find('/'), without_fragment.find('?')) {
+        (Some(slash), query) if query.is_none_or(|query| slash < query) => {
+            without_fragment[slash..].to_string()
+        }
+        (_, Some(query)) => format!("/{}", &without_fragment[query..]),
         (None, None) => "/".to_string(),
     };
     let mut req2 = req.clone();
@@ -5517,8 +5522,10 @@ async fn handle_http_body(
                 TransmitOutcome::ClientBroken => return Ok(false),
                 TransmitOutcome::NoResponse => {
                     // `SocketsHttpHandler` retries an idempotent request on a
-                    // fresh connection when the pooled one turns out to be stale.
-                    if attempt == 0 && from_pool && idempotent {
+                    // fresh connection when the pooled one turns out to be
+                    // stale - but only while the request body has not been
+                    // streamed; a replay cannot rewind it.
+                    if attempt == 0 && from_pool && idempotent && bodyless_request {
                         attempt += 1;
                         rt.send_log(format!(
                             "[HTTP] {host}:{port} pooled connection failed before a response, redialling"
@@ -6005,7 +6012,7 @@ async fn answer_no_response(
         allow_private_network(req2),
         http10,
         client_close,
-        true,
+        bodyless,
         method.eq_ignore_ascii_case("HEAD"),
     )
     .await
