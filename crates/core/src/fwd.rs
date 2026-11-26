@@ -882,10 +882,8 @@ pub(crate) fn request_log_line(
     elapsed: std::time::Duration,
 ) -> String {
     // `RequestLoggingMiddleware` logs `{Scheme}://{Host}{Path}`: Kestrel's
-    // decoded path without the query. `RawUrl` is exactly that path plus the
-    // raw query span, and it also drops an absolute target's authority.
-    let raw_url = crate::http1::redirect_raw_path(target);
-    let path = raw_url.split('?').next().unwrap_or("/");
+    // decoded path (no query; an escaped `%3F` stays inside the path).
+    let path = crate::http1::decoded_path_only(target);
     format!(
         "{method} {scheme}://{host}{path} responded {status} in {} ms",
         elapsed.as_secs_f64() * 1000.0
@@ -5089,10 +5087,14 @@ async fn handle_http_body(
     if cfg.enable_http_proxy_to_https && is_plain_http(uri) && accelerated {
         // `Redirect("https://" + Request.Host.Host + RawUrl())`: the Location
         // carries the decoded path and the raw query span, not the raw target.
-        let location = format!(
-            "https://{req_host}{}",
-            crate::http1::redirect_raw_path(&req.path)
-        );
+        // `Response.Redirect` feeds that value to Kestrel's header validation,
+        // which throws on a control byte - the connection then aborts without
+        // a response instead of emitting a split head.
+        let raw_url = crate::http1::redirect_raw_path(&req.path);
+        if raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Ok(false);
+        }
+        let location = format!("https://{req_host}{raw_url}");
         let pna = if allow_private_network(&req2) {
             "Access-Control-Allow-Private-Network: true\r\n"
         } else {

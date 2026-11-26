@@ -3097,14 +3097,30 @@ pub fn outbound_path_absolute(raw: &str) -> String {
 /// raw span from the first `?` to the end of the target - `#` included and not
 /// re-encoded, exactly what the middleware appends to the `Location`.
 pub fn redirect_raw_path(target: &str) -> String {
+    let (path, query) = raw_url_parts(target);
+    match query {
+        Some(query) => format!("{path}{query}"),
+        None => path,
+    }
+}
+
+/// Kestrel's `Request.Path` alone - the decoded path with no query, which is
+/// what `RequestLoggingMiddleware` puts between the host and the status. The
+/// query is cut from the **raw** target first, so an escaped `%3F` decodes
+/// into a literal '?' that stays part of the path.
+pub fn decoded_path_only(target: &str) -> String {
+    raw_url_parts(target).0
+}
+
+fn raw_url_parts(target: &str) -> (String, Option<String>) {
     // Asterisk-form: Kestrel keeps `*` in `RawTarget` and leaves `Path` and
     // `QueryString` empty, so `RawUrl` is empty too.
     if target == "*" {
-        return String::new();
+        return (String::new(), None);
     }
     let query_at = target.find('?');
     let path_part = &target[..query_at.unwrap_or(target.len())];
-    let query = query_at.map(|index| &target[index..]);
+    let query = query_at.map(|index| target[index..].to_string());
     let path = match strip_absolute_scheme(path_part) {
         Some(rest) => {
             let end = rest.find(['/', '#']).unwrap_or(rest.len());
@@ -3120,10 +3136,7 @@ pub fn redirect_raw_path(target: &str) -> String {
         }
         None => remove_dot_segments(&decode_path(path_part)),
     };
-    match query {
-        Some(query) => format!("{path}{query}"),
-        None => path,
-    }
+    (path, query)
 }
 
 /// `GetKnownHttpScheme`: only `http://` and `https://` make a target
@@ -5943,6 +5956,16 @@ mod tests {
             ("*", ""),
         ] {
             assert_eq!(redirect_raw_path(raw), expected, "raw: {raw:?}");
+        }
+        // The log path is the same decoded path without the query; an escaped
+        // `%3F` decodes into a literal '?' that stays part of the path.
+        for (raw, expected) in [
+            ("/a%41b?x=1", "/aAb"),
+            ("/a%3Fb?x", "/a?b"),
+            ("http://h/a%2Fb?q", "/a/b"),
+            ("*", ""),
+        ] {
+            assert_eq!(decoded_path_only(raw), expected, "raw: {raw:?}");
         }
     }
 

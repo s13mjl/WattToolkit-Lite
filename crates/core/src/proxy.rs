@@ -198,9 +198,15 @@ async fn run_http_redirect_on(
                     break;
                 };
                 // `Request.RawUrl()` is the path and query, never the absolute
-                // target's authority.
+                // target's authority. `Response.Redirect` hands that value to
+                // Kestrel's header validation, which throws on a control byte:
+                // the connection aborts without a response rather than
+                // emitting a split head.
                 let raw_path = crate::http1::redirect_raw_path(&req.path);
                 let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
+                if accelerated && raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    break;
+                }
                 // `HttpLocalRequestMiddleware`: an OPTIONS carrying
                 // `Access-Control-Request-Private-Network` gets the allowance
                 // header before any later middleware writes the response, so
