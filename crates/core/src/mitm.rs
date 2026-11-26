@@ -442,23 +442,6 @@ async fn handle_h2_request(
         // (`StringValues.IsNullOrEmpty`), so it follows the plain CONNECT
         // rules (no `:scheme`/`:path`).
         .filter(|protocol| !protocol.is_empty());
-    // Kestrel `TryValidatePseudoHeaders`: a CONNECT without `:protocol` must
-    // carry neither `:scheme` nor `:path`, and the authority-only form reaches
-    // the application, where YARP refuses the method with a 502
-    // (`Unsupported request method 'CONNECT'.`). An extended CONNECT keeps the
-    // normal scheme/path rules.
-    if is_connect && connect_protocol.is_none() {
-        if parts.uri.scheme_str().is_some() || parts.uri.path_and_query().is_some() {
-            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-            return Ok(());
-        }
-    } else if parts.uri.scheme_str() != Some("https") {
-        // Kestrel keys `:scheme` to the connection's TLS state: this listener
-        // is TLS-only, so anything but `https` resets the stream (probe:
-        // `https` and `ftp` over h2c are RST).
-        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-        return Ok(());
-    }
     // A `#` in `:path` is kept by Kestrel's path/raw target, but `http::Uri`
     // rejects fragments outright, so such a stream never reaches this handler
     // (registered as a known stack difference).
@@ -476,19 +459,6 @@ async fn handle_h2_request(
             }
         });
     let authority = parts.uri.authority().map(|a| a.as_str().to_string());
-    // Kestrel's h2 `:path` rules (probe-confirmed): origin-form only, `*` just
-    // for OPTIONS - anything else resets the stream. A plain CONNECT has no
-    // path; an extended CONNECT's path follows the normal rules.
-    if (!is_connect || connect_protocol.is_some()) && http1::h2_path_rejected(&method, &path) {
-        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-        return Ok(());
-    }
-    // Kestrel's h2 path decoder rejects an escape that decodes to NUL with
-    // RST_STREAM(PROTOCOL_ERROR); the connection stays.
-    if http1::path_has_decoded_nul(&path) {
-        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-        return Ok(());
-    }
     let mut headers: Vec<(String, String)> = Vec::new();
     for (name, value) in parts.headers.iter() {
         // The original Kestrel's `RequestHeaderEncodingSelector` is UTF-8, with
@@ -497,18 +467,6 @@ async fn handle_h2_request(
         // aborted (probe-confirmed).
         let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
         headers.push((name.as_str().to_string(), value));
-    }
-    // Kestrel counts every decoded header, pseudo-headers included
-    // (`HttpProtocol.OnHeader`/`IncrementRequestHeadersCount`), and more than
-    // `MaxRequestHeaderCount` (100) aborts the connection with
-    // `TooManyHeaders`.
-    let pseudo_headers = 1
-        + usize::from(parts.uri.scheme_str().is_some())
-        + usize::from(authority.is_some())
-        + usize::from(parts.uri.path_and_query().is_some());
-    if pseudo_headers + headers.len() > 100 {
-        let _ = fail_tx.try_send(());
-        return Ok(());
     }
     // Every decoded header goes through Kestrel's `HttpRequestHeaders.Append`,
     // so a malformed or duplicated `Content-Length` aborts the header block
@@ -525,6 +483,57 @@ async fn handle_h2_request(
             return Ok(());
         }
     };
+    // Kestrel counts every decoded field, pseudo-headers included
+    // (`Http2Connection.OnHeaderCore` -> `Http2Stream.OnHeader` ->
+    // `IncrementRequestHeadersCount`). The decoder's ceiling is
+    // `MaxRequestHeaderCount * 2` (200): crossing it is a connection error
+    // (`Http2ConnectionErrorException`, GOAWAY PROTOCOL_ERROR). At or below
+    // it, more than `MaxRequestHeaderCount` (100) is rejected per stream by
+    // `Http2Stream.TryParseRequest`, which `ProduceEnd` answers with a 431
+    // head - zero length, a date, no body.
+    let parsed_fields = 1
+        + usize::from(parts.uri.scheme_str().is_some())
+        + usize::from(authority.is_some())
+        + usize::from(parts.uri.path_and_query().is_some())
+        + usize::from(connect_protocol.is_some())
+        + headers.len();
+    if parsed_fields > 200 {
+        let _ = fail_tx.try_send(());
+        return Ok(());
+    }
+    if parsed_fields > 100 {
+        return send_h2_error(respond, 431).await;
+    }
+    // Kestrel `TryValidatePseudoHeaders`: a CONNECT without `:protocol` must
+    // carry neither `:scheme` nor `:path`, and the authority-only form reaches
+    // the application, where YARP refuses the method with a 502
+    // (`Unsupported request method 'CONNECT'.`). An extended CONNECT keeps the
+    // normal scheme/path rules.
+    if is_connect && connect_protocol.is_none() {
+        if parts.uri.scheme_str().is_some() || parts.uri.path_and_query().is_some() {
+            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(());
+        }
+    } else if parts.uri.scheme_str() != Some("https") {
+        // Kestrel keys `:scheme` to the connection's TLS state: this listener
+        // is TLS-only, so anything but `https` resets the stream (probe:
+        // `https` and `ftp` over h2c are RST).
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
+    // Kestrel's h2 `:path` rules (probe-confirmed): origin-form only, `*` just
+    // for OPTIONS - anything else resets the stream. A plain CONNECT has no
+    // path; an extended CONNECT's path follows the normal rules.
+    if (!is_connect || connect_protocol.is_some()) && http1::h2_path_rejected(&method, &path) {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
+    // Kestrel's h2 path decoder rejects an escape that decodes to NUL with
+    // RST_STREAM(PROTOCOL_ERROR); the connection stays.
+    if http1::path_has_decoded_nul(&path) {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
     // Kestrel's `TryValidateAuthorityAndHost`: `:authority` wins and replaces
     // the Host header (the comment in Kestrel: "we don't want mismatched
     // :authority and Host headers, replace Host if :authority is defined"), and
@@ -6109,11 +6118,12 @@ mod tests {
         assert!(head.contains("Content-Length: 0\r\n"), "{head}");
     }
 
-    /// Kestrel counts pseudo-headers and resets the *connection* once more than
-    /// 100 headers arrive (`TooManyHeaders`); an established stream then fails
-    /// instead of producing a response.
+    /// Kestrel counts every decoded field, pseudo-headers included. Over
+    /// `MaxRequestHeaderCount` (100) the stream itself is answered 431
+    /// (`TryParseRequest`); the decoder's `MaxRequestHeaderCount * 2` ceiling
+    /// (200) is a connection error (`TooManyHeaders` -> GOAWAY).
     #[tokio::test]
-    async fn an_h2_connection_with_too_many_headers_is_closed() {
+    async fn an_h2_stream_over_the_header_count_is_answered_431() {
         let root = crate::cert::test_root();
         let agent = test_agent(None).await;
         let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
@@ -6125,14 +6135,35 @@ mod tests {
         for i in 0..100 {
             builder = builder.header(format!("x-h{i}"), "1");
         }
-        let request = builder.body(()).unwrap();
-        // The GOAWAY can arrive before the request is even written, in which
-        // case the send itself fails; both outcomes mean the connection died
-        // with TooManyHeaders.
-        if let Ok((response, _)) = send.send_request(request, true) {
+        let (response, _) = send
+            .send_request(builder.body(()).unwrap(), true)
+            .expect("the stream is accepted");
+        let response = response.await.expect("a 431 head, not a connection error");
+        assert_eq!(
+            response.status(),
+            http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-length")
+                .map(|value| value.as_bytes()),
+            Some(&b"0"[..])
+        );
+        let mut body = response.into_body();
+        assert!(body.data().await.is_none(), "a rejection carries no body");
+        // Over the decoder's 200-field ceiling the connection dies instead
+        // (the GOAWAY can beat the request, in which case the send fails).
+        let mut builder = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/many2");
+        for i in 0..200 {
+            builder = builder.header(format!("y-h{i}"), "1");
+        }
+        if let Ok((response, _)) = send.send_request(builder.body(()).unwrap(), true) {
             assert!(
                 response.await.is_err(),
-                "the connection must be closed with TooManyHeaders"
+                "the connection must be closed at the 200-field ceiling"
             );
         }
     }
