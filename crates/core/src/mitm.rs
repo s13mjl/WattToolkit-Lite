@@ -437,7 +437,11 @@ async fn handle_h2_request(
     let connect_protocol = parts
         .extensions
         .get::<h2::ext::Protocol>()
-        .map(|protocol| protocol.as_str().to_string());
+        .map(|protocol| protocol.as_str().to_string())
+        // Kestrel treats an empty `:protocol` as absent
+        // (`StringValues.IsNullOrEmpty`), so it follows the plain CONNECT
+        // rules (no `:scheme`/`:path`).
+        .filter(|protocol| !protocol.is_empty());
     // Kestrel `TryValidatePseudoHeaders`: a CONNECT without `:protocol` must
     // carry neither `:scheme` nor `:path`, and the authority-only form reaches
     // the application, where YARP refuses the method with a 502
