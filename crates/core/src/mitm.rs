@@ -1757,10 +1757,15 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     started: std::time::Instant,
 ) -> Result<(http1::ResponseHead, bool), AttemptFailure> {
     // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
-    // target the client sent.
+    // target the client sent. An absolute-form target goes through `Uri`
+    // (`Uri.LocalPath`, escapes decoded), exactly like the plain leg.
     let outbound = {
         let mut outbound = req.clone();
-        outbound.path = http1::outbound_origin_path(&req.path);
+        outbound.path = if http1::is_absolute_target(&req.path) {
+            http1::outbound_path_absolute(&http1::absolute_target_path(&req.path))
+        } else {
+            http1::outbound_origin_path(&req.path)
+        };
         outbound
     };
     // HTTP/1.0 cannot carry chunked coding: SocketsHttpHandler buffers the
@@ -5857,6 +5862,34 @@ mod tests {
                 "socks5={socks5}: {head}"
             );
         }
+    }
+
+    /// An absolute-form target inside the tunnel goes through `Uri` like the
+    /// plain leg: the origin receives the rebuilt path (`%2F` decoded to a
+    /// separator, the early `/` winning over `?`), never the absolute URI.
+    #[tokio::test]
+    async fn an_absolute_form_target_is_forwarded_as_its_uri_path() {
+        let root = crate::cert::test_root();
+        let (up_addr, seen) =
+            test_tls_upstream_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+        let mut tls = connect_test_client(&connector, addr).await;
+        tls.write_all(
+            b"GET https://upstream.test/hello%2Fx?q=1 HTTP/1.1\r\nHost: upstream.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        let head = seen.await.unwrap();
+        assert!(head.starts_with("GET /hello/x?q=1 HTTP/1.1\r\n"), "{head}");
     }
 
     /// The guard covers an unmanifested, domain-form host and only then:

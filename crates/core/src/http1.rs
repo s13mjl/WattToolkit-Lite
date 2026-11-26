@@ -3306,6 +3306,28 @@ fn raw_url_parts(target: &str) -> (String, Option<String>) {
 }
 
 /// `GetKnownHttpScheme`: only `http://` and `https://` make a target
+/// absolute-form (`Uri` parses it), with the scheme comparison case-insensitive.
+pub fn is_absolute_target(target: &str) -> bool {
+    starts_with_http_scheme(target.as_bytes())
+}
+
+/// The path-and-query span `Uri` keeps for an absolute-form target.
+/// `Uri.LocalPath` is "/" when the URL has no path, but its raw query span
+/// still follows it: `http://host?x=1` forwards as `/?x=1`. The fragment is
+/// never forwarded, and the earliest of `/`/`?` wins - a `/` inside the query
+/// (`http://h?x=/a`) does not start the path.
+pub fn absolute_target_path(target: &str) -> String {
+    let without_fragment = target.split('#').next().unwrap_or("");
+    match (without_fragment.find('/'), without_fragment.find('?')) {
+        (Some(slash), query) if query.is_none_or(|query| slash < query) => {
+            without_fragment[slash..].to_string()
+        }
+        (_, Some(query)) => format!("/{}", &without_fragment[query..]),
+        (_, None) => "/".to_string(),
+    }
+}
+
+/// `GetKnownHttpScheme`: only `http://` and `https://` make a target
 /// absolute-form; the scheme comparison is case-insensitive like `Uri`.
 fn starts_with_http_scheme(target: &[u8]) -> bool {
     target

@@ -5042,16 +5042,8 @@ async fn handle_http_body(
         .unwrap_or_else(|| (hostpart.clone(), default_port));
     // `Uri.LocalPath` is "/" when the URL has no path, but its raw query span
     // still follows it: `http://host?x=1` forwards as `/?x=1`. The fragment is
-    // never forwarded, and the earliest of `/`/`?` wins - a `/` inside the
-    // query (`http://h?x=/a`) does not start the path.
-    let without_fragment = r.split('#').next().unwrap_or("");
-    let path = match (without_fragment.find('/'), without_fragment.find('?')) {
-        (Some(slash), query) if query.is_none_or(|query| slash < query) => {
-            without_fragment[slash..].to_string()
-        }
-        (_, Some(query)) => format!("/{}", &without_fragment[query..]),
-        (_, None) => "/".to_string(),
-    };
+    // never forwarded (see `absolute_target_path`).
+    let path = http1::absolute_target_path(r);
     let mut req2 = req.clone();
     req2.path = path;
     // A 502 can keep the connection only when the next request can start
