@@ -1813,6 +1813,9 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // the origin's interim reply before it starts the body. A final response
     // that arrives first means the origin rejected the request without reading
     // it: the body stays unsent and the caller closes both connections.
+    // A head that was split by the window's timeout is resumed from these
+    // carried bytes instead of being restarted mid-line.
+    let mut head_carry: Vec<u8> = Vec::new();
     if http1::expects_continue(req) && http1::framing_has_body(framing) {
         let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
         loop {
@@ -1822,7 +1825,11 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
             }
             match tokio::time::timeout(
                 left,
-                http1::read_single_response_head(stream, http1::RESPONSE_HEAD_TIMEOUT),
+                http1::read_single_response_head_into(
+                    stream,
+                    http1::RESPONSE_HEAD_TIMEOUT,
+                    &mut head_carry,
+                ),
             )
             .await
             {
@@ -1932,7 +1939,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         return Err(AttemptFailure::Write);
     }
     let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
-    match http1::read_response_head_checked(stream, head_budget).await {
+    match http1::read_response_head_checked_into(stream, head_budget, &mut head_carry).await {
         Ok(head) => Ok((head, true)),
         Err(http1::HeadError::TooLarge) => Err(AttemptFailure::TooLarge),
         Err(http1::HeadError::TimedOut) => Err(AttemptFailure::TimedOut),

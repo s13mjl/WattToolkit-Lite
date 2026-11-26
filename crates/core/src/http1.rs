@@ -1463,12 +1463,27 @@ pub async fn read_response_head_checked<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     timeout: std::time::Duration,
 ) -> Result<ResponseHead, HeadError> {
+    let mut buf: Vec<u8> = Vec::new();
+    read_response_head_checked_into(reader, timeout, &mut buf).await
+}
+
+/// [`read_response_head_checked`] with a caller-owned carry buffer, shared
+/// with the Expect gate so a head split across its timeout window is resumed
+/// rather than restarted mid-line.
+pub async fn read_response_head_checked_into<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    timeout: std::time::Duration,
+    buf: &mut Vec<u8>,
+) -> Result<ResponseHead, HeadError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut too_large = false;
-        let head = match tokio::time::timeout(left, read_one_response_head(reader, &mut too_large))
-            .await
+        let head = match tokio::time::timeout(
+            left,
+            read_one_response_head_into(reader, &mut too_large, buf),
+        )
+        .await
         {
             Ok(Some(head)) => head,
             Ok(None) => {
@@ -1527,11 +1542,26 @@ pub async fn read_single_response_head<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     timeout: std::time::Duration,
 ) -> Result<ResponseHead, HeadError> {
+    let mut buf: Vec<u8> = Vec::new();
+    read_single_response_head_into(reader, timeout, &mut buf).await
+}
+
+/// [`read_single_response_head`] with a caller-owned carry buffer: bytes taken
+/// from the origin before the timeout stay in `buf` for the next reader (the
+/// Expect window then resumes from a partial head instead of losing it).
+pub async fn read_single_response_head_into<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    timeout: std::time::Duration,
+    buf: &mut Vec<u8>,
+) -> Result<ResponseHead, HeadError> {
     let mut too_large = false;
-    let head = tokio::time::timeout(timeout, read_one_response_head(reader, &mut too_large))
-        .await
-        .ok()
-        .flatten();
+    let head = tokio::time::timeout(
+        timeout,
+        read_one_response_head_into(reader, &mut too_large, buf),
+    )
+    .await
+    .ok()
+    .flatten();
     let Some(head) = head else {
         return Err(if too_large {
             HeadError::TooLarge
@@ -1561,13 +1591,25 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
     too_large: &mut bool,
 ) -> Option<ResponseHead> {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    read_one_response_head_into(reader, too_large, &mut buf).await
+}
+
+/// [`read_one_response_head`] with the read buffer owned by the caller: when
+/// the future is cancelled mid-head (the Expect window's timeout) the bytes
+/// already taken from the origin stay in `buf`, and the next reader resumes
+/// from them instead of parsing a truncated head.
+async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    too_large: &mut bool,
+    buf: &mut Vec<u8>,
+) -> Option<ResponseHead> {
     let mut byte = [0u8; 1];
     loop {
         match reader.read(&mut byte).await {
             Ok(0) => return None,
             Ok(_) => {
                 buf.push(byte[0]);
-                if head_is_complete(&buf) {
+                if head_is_complete(buf) {
                     break;
                 }
                 if buf.len() > MAX_RESPONSE_HEADERS_LENGTH {
@@ -1578,7 +1620,7 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
             Err(_) => return None,
         }
     }
-    let text = String::from_utf8_lossy(&buf).to_string();
+    let text = String::from_utf8_lossy(buf.as_slice()).to_string();
     let mut lines = text.lines();
     let _ = lines.next()?;
     // The status line is parsed from the raw bytes: SocketsHttpHandler decodes
@@ -1657,6 +1699,8 @@ async fn read_one_response_head<R: AsyncReadExt + Unpin>(
         let trimmed = value.trim_end_matches([' ', '\t']);
         value.truncate(trimmed.len());
     }
+    // A complete head was parsed; the carry starts empty for the next read.
+    buf.clear();
     Some(ResponseHead {
         status,
         reason,
