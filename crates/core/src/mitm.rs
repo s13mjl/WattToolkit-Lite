@@ -2889,6 +2889,98 @@ pub(crate) async fn write_upgrade_head<W: AsyncWrite + Unpin>(
     writer.flush().await.map_err(|_| ())
 }
 
+/// RFC 6455 `Sec-WebSocket-Accept`: Base64(SHA-1(key + GUID)), the value
+/// YARP's `ProtocolHelper.CreateSecWebSocketAccept` derives for an outgoing
+/// WebSocket upgrade that the client did not provide a key for.
+fn sec_websocket_accept(key: &str) -> String {
+    use base64::Engine as _;
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    base64::engine::general_purpose::STANDARD.encode(sha1(&[key.as_bytes(), GUID]))
+}
+
+/// `ProtocolHelper.CreateSecWebSocketKey`: 16 random bytes, Base64.
+fn fresh_sec_websocket_key() -> String {
+    use base64::Engine as _;
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&random_u64().to_be_bytes());
+    bytes[8..].copy_from_slice(&random_u64().to_be_bytes());
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A fresh random value from the OS-randomized `RandomState`, advanced through
+/// a xorshift (the same source `dns::random_u64` uses).
+fn random_u64() -> u64 {
+    use std::hash::BuildHasher;
+    let mut seed = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        | 1;
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+}
+
+/// SHA-1 (FIPS 180-1): the hash RFC 6455's accept value is built from.
+fn sha1(parts: &[&[u8]]) -> [u8; 20] {
+    let mut message = Vec::new();
+    for part in parts {
+        message.extend_from_slice(part);
+    }
+    let bit_len = (message.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    for chunk in message.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 /// The upstream trust anchors: the Windows `ROOT` store (machine + current
 /// user), which is what .NET's `SslStream`/`X509Chain` consults. If the store
 /// yields no usable anchor the webpki bundle keeps TLS working instead of
@@ -3430,6 +3522,39 @@ fn sni_candidates<'a>(primary: &'a str, fallback: &'a str) -> Vec<&'a str> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn sha1_matches_the_known_vectors() {
+        use base64::Engine as _;
+        let b64 = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(sha1(&[data]));
+        assert_eq!(b64(b""), "2jmj7l5rSw0yVb/vlWAYkK/YBwk=");
+        assert_eq!(b64(b"abc"), "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=");
+        assert_eq!(
+            b64(b"The quick brown fox jumps over the lazy dog"),
+            "L9ThxnotKPzthJ7hu3bnORuT6xI="
+        );
+    }
+
+    /// RFC 6455's own handshake example: the key from §1.3 must yield the
+    /// accept value it prints.
+    #[test]
+    fn the_sec_websocket_accept_matches_rfc6455() {
+        assert_eq!(
+            sec_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn a_fresh_websocket_key_is_sixteen_base64_bytes() {
+        use base64::Engine as _;
+        let key = fresh_sec_websocket_key();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&key)
+            .unwrap();
+        assert_eq!(decoded.len(), 16);
+        assert_ne!(fresh_sec_websocket_key(), fresh_sec_websocket_key());
+    }
 
     /// The dial order is the original's: the no-SNI handshake (what a manifest
     /// entry without `FakeServerName` always uses) is tried against every
