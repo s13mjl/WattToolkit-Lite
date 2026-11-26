@@ -2346,8 +2346,11 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // (the status is not bodyless there), while Kestrel's client-facing 205 is
     // bodyless. The head must not advertise any framing of its own — no
     // re-chunking — and the connection closes once the origin body is drained.
-    let discard_205 =
-        head.status == 205 && (chunked || content_length.is_some_and(|len| len > 0) || !framed);
+    // HEAD never reads a body upstream, so its advertised length is metadata
+    // and the connection stays reusable.
+    let discard_205 = head.status == 205
+        && !request_method.eq_ignore_ascii_case("HEAD")
+        && (chunked || content_length.is_some_and(|len| len > 0) || !framed);
     // HTTP/1.0 has no chunked transfer coding: Kestrel decodes such a body and
     // close-delimits it (TE stripped, connection closes).
     let chunked_for_10 = client.is_some() && http10 && chunked;
@@ -4461,6 +4464,23 @@ mod tests {
         let text = String::from_utf8_lossy(&writer);
         assert!(text.starts_with("HTTP/1.1 205 "), "{text}");
         assert!(!text.to_lowercase().contains("content-length"), "{text}");
+    }
+
+    /// A HEAD 205 never reads an origin body: the advertised length is metadata
+    /// (kept, not dropped) and the connection stays open.
+    #[tokio::test]
+    async fn a_head_205_keeps_its_length_without_reading_a_body() {
+        let mut reader: &[u8] = b"ignored";
+        let mut writer = Vec::new();
+        let head = response_head(205, &[("Content-Length", "5")]);
+        let keep = stream_response_body(&mut reader, &mut writer, &head, "HEAD")
+            .await
+            .unwrap();
+        assert!(keep.0);
+        assert_eq!(reader, b"ignored", "a HEAD body is never read");
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 5\r\n"), "{text}");
+        assert!(!text.contains("Connection: close"), "{text}");
     }
 
     /// The pooling/framing predicate sees the transform's rule too: any
