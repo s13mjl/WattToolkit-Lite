@@ -2138,6 +2138,37 @@ pub async fn stream_response_body_for_client<R: AsyncReadExt + Unpin, W: AsyncWr
     .await
 }
 
+/// Like `stream_response_body_for_client`, but the body is destined for the
+/// in-process duplex of an HTTP/2 downstream. `Http2Stream` is Kestrel's only
+/// implementation of a writable `IHttpResponseTrailersFeature`, so the source
+/// trailer section rides this stream's chunked framing; the h2 stage re-parses
+/// it and sends the fields as trailing HEADERS. An HTTP/1.1 client never sees
+/// them - YARP's `TransformResponseTrailersAsync` gets a null feature there.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_response_body_for_h2_downstream<
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+>(
+    reader: &mut R,
+    writer: &mut W,
+    head: &ResponseHead,
+    request_method: &str,
+    http10: bool,
+    client_close: bool,
+) -> Result<(bool, u64), ()> {
+    let mut trailers: Vec<(String, String)> = Vec::new();
+    stream_response_body_inner(
+        reader,
+        writer,
+        head,
+        request_method,
+        false,
+        Some(&mut trailers),
+        Some((http10, client_close)),
+    )
+    .await
+}
+
 /// Like `stream_response_body`, but a chunked body is **decoded**: only the
 /// chunk data is written, without chunk sizes, CRLFs or trailers.
 ///
@@ -2411,7 +2442,11 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         if decode_chunked || chunked_for_10 {
             relay_chunked_decoded(&mut reader, &mut writer, trailers.as_deref_mut()).await?;
         } else {
-            relay_chunked_rechunked(&mut reader, &mut writer).await?;
+            // A sink means the caller can deliver a trailer section (the h2
+            // downstream): write it after the empty chunk. Without one the
+            // section is dropped, like Kestrel's HTTP/1.1 output, which has no
+            // writable response-trailer feature.
+            relay_chunked_rechunked(&mut reader, &mut writer, trailers.is_some()).await?;
         }
     } else if let Some(len) = content_length {
         if len > 0 {
@@ -2525,18 +2560,33 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
 
 /// Relay one chunked body the way Kestrel does for an HTTP/1.1 client: YARP
 /// hands Kestrel the decoded upstream content and Kestrel re-chunks it, so the
-/// origin's chunk extensions and its trailer section never reach the client
-/// (Kestrel's HTTP/1.1 output has no response-trailer feature - only
-/// `Http2Stream` implements `IHttpResponseTrailersFeature`). One frame is
-/// emitted per origin chunk, which keeps the streaming shape.
+/// origin's chunk extensions never reach the client. One frame is emitted per
+/// origin chunk, which keeps the streaming shape. The trailer section is
+/// dropped unless the caller can deliver it (`emit_trailers`, the h2
+/// downstream): Kestrel's HTTP/1.1 output has no response-trailer feature -
+/// only `Http2Stream` implements `IHttpResponseTrailersFeature`.
 async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
+    emit_trailers: bool,
 ) -> Result<(), ()> {
     loop {
         let size_line = read_chunk_line(reader).await?;
         let size = parse_chunk_size_strict(&size_line)?;
         if size == 0 {
+            if emit_trailers {
+                write_body(writer, b"0\r\n").await?;
+                loop {
+                    let line = read_chunk_line(reader).await?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    write_body(writer, line.as_slice()).await?;
+                    write_body(writer, b"\r\n").await?;
+                }
+                write_body(writer, b"\r\n").await?;
+                return Ok(());
+            }
             // Trailer section, terminated by an empty line: consumed, never
             // forwarded.
             loop {
@@ -3834,6 +3884,35 @@ mod tests {
         );
         assert!(!text.contains("name=value"), "{text}");
         assert!(!text.contains("X-Trailer"), "{text}");
+    }
+
+    /// The h2 downstream keeps the origin trailer section: `Http2Stream` is
+    /// Kestrel's only writable response-trailer feature, so the fields ride the
+    /// chunked framing of the duplex and the h2 stage sends them as trailing
+    /// HEADERS (`decoded_trailers_are_returned_to_the_h2_leg` reads them back).
+    #[tokio::test]
+    async fn an_h2_downstream_receives_the_origin_trailer_section() {
+        let body: &[u8] = b"4\r\nWiki\r\n0\r\nX-Trailer: yes\r\nX-Two: 2\r\n\r\n";
+        let mut reader = body;
+        let mut writer: Vec<u8> = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let (keep, moved) = stream_response_body_for_h2_downstream(
+            &mut reader,
+            &mut writer,
+            &head,
+            "GET",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(keep);
+        assert_eq!(moved, writer.len() as u64);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(
+            text.ends_with("4\r\nWiki\r\n0\r\nX-Trailer: yes\r\nX-Two: 2\r\n\r\n"),
+            "{text}"
+        );
     }
 
     /// The h2 path must receive entity bytes only: chunk framing (and trailers)

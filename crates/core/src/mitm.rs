@@ -257,6 +257,7 @@ async fn handle_conn(
             http10,
             client_close,
             false,
+            false,
         )
         .await;
         // The response must be delimited (or upgraded away) and the client must
@@ -671,6 +672,7 @@ async fn handle_h2_request(
             false,
             false,
             te_trailers,
+            true,
         )
         .await
     });
@@ -1853,6 +1855,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     client_close: bool,
     te_trailers: bool,
+    downstream_h2: bool,
 ) -> bool {
     // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
     // so the time it reports covers the manifest lookup, the dialling and the
@@ -2179,6 +2182,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     client_close,
                     bodyless,
                     cert_relaxed,
+                    downstream_h2,
                 )
                 .await;
             }
@@ -2544,6 +2548,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         client_close,
         body_drained,
         cert_relaxed,
+        downstream_h2,
     )
     .await
 }
@@ -2572,6 +2577,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     client_close: bool,
     bodyless: bool,
     cert_relaxed: bool,
+    downstream_h2: bool,
 ) -> bool {
     let (mut stream, mut head, _, sni, no_sni, created_at, body_sent) = match outcome {
         Ok(answer) => answer,
@@ -2745,16 +2751,32 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         ));
         return false;
     }
-    match http1::stream_response_body_for_client(
-        &mut stream,
-        write_half,
-        &head,
-        &req.method,
-        http10,
-        client_close || !body_sent,
-    )
-    .await
-    {
+    // A response written into the duplex of an HTTP/2 downstream carries the
+    // origin trailer section in its chunked framing so the h2 stage can relay
+    // it as trailing HEADERS; a real HTTP/1.1 client never receives it
+    // (`Http2Stream` is Kestrel's only writable response-trailer feature).
+    let pumped = if downstream_h2 {
+        http1::stream_response_body_for_h2_downstream(
+            &mut stream,
+            write_half,
+            &head,
+            &req.method,
+            http10,
+            client_close || !body_sent,
+        )
+        .await
+    } else {
+        http1::stream_response_body_for_client(
+            &mut stream,
+            write_half,
+            &head,
+            &req.method,
+            http10,
+            client_close || !body_sent,
+        )
+        .await
+    };
+    match pumped {
         Ok((keep, moved)) => {
             // An unsent request body also retires the upstream connection:
             // SocketsHttpHandler never reuses a connection whose request
@@ -6139,6 +6161,7 @@ mod tests {
                 false,
                 false,
                 bodyless,
+                false,
                 false,
             )
             .await;
