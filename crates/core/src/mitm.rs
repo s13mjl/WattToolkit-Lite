@@ -19,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
@@ -294,13 +294,11 @@ async fn handle_h2_conn(
         .max_concurrent_streams(100)
         .max_header_list_size(32 * 1024)
         .initial_window_size(768 * 1024)
-        .initial_connection_window_size(1024 * 1024);
-    // No `enable_connect_protocol()` on purpose: Kestrel advertises RFC 8441
-    // extended CONNECT (`Http2PeerSettings.GetNonProtocolDefaults` always adds
-    // `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`) and YARP turns an h2 WebSocket into
-    // an h1 `Upgrade`, but this server has no CONNECT handler. Advertising it
-    // would send browsers into that missing path; without it they fall back to
-    // the h1 WebSocket upgrade, which is implemented here.
+        .initial_connection_window_size(1024 * 1024)
+        // Kestrel always advertises RFC 8441 (`GetNonProtocolDefaults` adds
+        // `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`), and `handle_h2_websocket`
+        // serves the extended CONNECT it enables.
+        .enable_connect_protocol();
     let mut conn = builder
         .handshake(tls)
         .await
@@ -431,12 +429,21 @@ async fn handle_h2_request(
     let (parts, body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
     let is_connect = method == "CONNECT";
+    // RFC 8441's extended CONNECT reaches the application as Kestrel's
+    // `IHttpExtendedConnectFeature`; the h2 library delivers `:protocol` as
+    // this extension and has already reset a stream that puts it on a
+    // non-CONNECT request (`ProtocolRequiresConnect`), and a CONNECT with
+    // `:protocol` but without `:scheme`/`:path` never reaches this handler.
+    let connect_protocol = parts
+        .extensions
+        .get::<h2::ext::Protocol>()
+        .map(|protocol| protocol.as_str().to_string());
     // Kestrel `TryValidatePseudoHeaders`: a CONNECT without `:protocol` must
     // carry neither `:scheme` nor `:path`, and the authority-only form reaches
     // the application, where YARP refuses the method with a 502
-    // (`Unsupported request method 'CONNECT'.`). Extended CONNECT
-    // (`:protocol`) is not advertised, so the h2 library rejects it earlier.
-    if is_connect {
+    // (`Unsupported request method 'CONNECT'.`). An extended CONNECT keeps the
+    // normal scheme/path rules.
+    if is_connect && connect_protocol.is_none() {
         if parts.uri.scheme_str().is_some() || parts.uri.path_and_query().is_some() {
             let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
             return Ok(());
@@ -466,9 +473,9 @@ async fn handle_h2_request(
         });
     let authority = parts.uri.authority().map(|a| a.as_str().to_string());
     // Kestrel's h2 `:path` rules (probe-confirmed): origin-form only, `*` just
-    // for OPTIONS - anything else resets the stream. The CONNECT shape was
-    // checked above.
-    if !is_connect && http1::h2_path_rejected(&method, &path) {
+    // for OPTIONS - anything else resets the stream. A plain CONNECT has no
+    // path; an extended CONNECT's path follows the normal rules.
+    if (!is_connect || connect_protocol.is_some()) && http1::h2_path_rejected(&method, &path) {
         let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
         return Ok(());
     }
@@ -601,6 +608,26 @@ async fn handle_h2_request(
         .and_then(|found| found.alias)
         .unwrap_or_else(|| host.clone())
     };
+    // RFC 8441: a `:protocol` of `websocket` is YARP's `isH2WsRequest`. YARP
+    // tries an outgoing h2 CONNECT first and falls back to the h1 upgrade;
+    // this forwarding leg speaks HTTP/1.1 only, so the upgrade (and its Accept
+    // validation) is the path taken. Other protocols fall through as a plain
+    // CONNECT, which the forwarder refuses with its 502.
+    if connect_protocol
+        .as_deref()
+        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("websocket"))
+    {
+        return handle_h2_websocket(
+            respond,
+            body_stream,
+            &req,
+            &host,
+            request_port,
+            &connect_host,
+            &rt,
+        )
+        .await;
+    }
     rt.send_log(format!("[MITM:h2] {} {host} -> {connect_host}", req.method));
     // Kestrel answers `Expect: 100-continue` for every non-HTTP/1.0 version,
     // h2 included (`ProduceContinueAsync` + `Http2OutputProducer`): the client
@@ -792,6 +819,249 @@ async fn handle_h2_request(
         }
     }
     let _ = task.await;
+    Ok(())
+}
+
+/// One HTTP/2 WebSocket (RFC 8441), the shape YARP's `isH2WsRequest` produces
+/// for an HTTP/1.1 destination: the extended CONNECT becomes an HTTP/1.1 `GET`
+/// with a freshly generated `Sec-WebSocket-Key` (YARP tries an h2 CONNECT
+/// first and falls back to this upgrade, which is the only leg this client
+/// speaks), the origin's `Sec-WebSocket-Accept` must match that key, and the
+/// client's CONNECT is answered 200 (Kestrel sets no `content-length` on a
+/// CONNECT 2xx) before the two streams are piped until either side ends.
+async fn handle_h2_websocket(
+    mut respond: h2::server::SendResponse<bytes::Bytes>,
+    mut body_stream: h2::RecvStream,
+    req: &http1::HttpRequest,
+    host: &str,
+    request_port: u16,
+    connect_host: &str,
+    rt: &MitmRuntime,
+) -> Result<(), String> {
+    let key = fresh_sec_websocket_key();
+    let mut outbound = req.clone();
+    outbound.method = "GET".to_string();
+    outbound.headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("Connection")
+            && !name.eq_ignore_ascii_case("Upgrade")
+            && !name.eq_ignore_ascii_case("Sec-WebSocket-Key")
+    });
+    // `FixupUpgradeRequestHeaders` adds exactly these three for the H2->H1
+    // WebSocket request; `Sec-WebSocket-Version` is not synthesized.
+    outbound
+        .headers
+        .push(("Connection".to_string(), "Upgrade".to_string()));
+    outbound
+        .headers
+        .push(("Upgrade".to_string(), "websocket".to_string()));
+    outbound
+        .headers
+        .push(("Sec-WebSocket-Key".to_string(), key.clone()));
+    let (mut response_reader, response_writer) = tokio::io::duplex(64 * 1024);
+    let task_rt = rt.clone();
+    let task_req = outbound;
+    let task_host = host.to_string();
+    let task_connect = connect_host.to_string();
+    let task = tokio::spawn(async move {
+        let mut response_writer = response_writer;
+        let pool = upstream_pool();
+        forward_one(
+            &mut response_writer,
+            &task_req,
+            &task_host,
+            &task_connect,
+            request_port,
+            &task_rt,
+            &pool,
+            BodySource::Buffered,
+            false,
+            false,
+            false,
+            false,
+        )
+        .await
+    });
+    let head = match http1::read_response_head(&mut response_reader, H2_HEAD_WAIT).await {
+        Some(head) => head,
+        None => {
+            task.abort();
+            return send_h2_error(respond, 502).await;
+        }
+    };
+    if head.status == 101 {
+        // `FixupUpgradeResponseHeaders` compares the origin's value with the
+        // one derived from the key the proxy sent upstream.
+        let accept = head
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("Sec-WebSocket-Accept"))
+            .map(|(_, value)| value.trim())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if accept != sec_websocket_accept(&key) {
+            task.abort();
+            let response = http::Response::builder()
+                .status(502)
+                .header("date", http1::http_date_now())
+                .body(())
+                .map_err(|e| e.to_string())?;
+            if let Ok(mut send) = respond.send_response(response, false) {
+                let _ = send.send_data(
+                    bytes::Bytes::from_static(
+                        b"ResponseHeaders:The Sec-WebSocket-Accept header does not match the expected value.",
+                    ),
+                    true,
+                );
+            }
+            return Ok(());
+        }
+        let response = http::Response::builder()
+            .status(200)
+            .header("date", http1::http_date_now())
+            .body(())
+            .map_err(|e| e.to_string())?;
+        let mut send = match respond.send_response(response, false) {
+            Ok(send) => send,
+            Err(e) => {
+                task.abort();
+                return Err(e.to_string());
+            }
+        };
+        rt.send_log(format!("[MITM:h2] CONNECT {host} upgraded to websocket"));
+        // The origin side is `copy_upgraded` inside `forward_one` (it counts
+        // the bytes); this loop only moves frames between the h2 stream and
+        // the duplex. A client END_STREAM shuts the upstream write side; an
+        // origin EOF ends the h2 stream.
+        let (mut origin_rx, mut origin_tx) = tokio::io::split(response_reader);
+        let mut client_done = false;
+        let mut origin_done = false;
+        let mut buf = vec![0u8; 16 * 1024];
+        while !origin_done {
+            tokio::select! {
+                // The flow-control release rides inside the future, so the
+                // stream is not borrowed again while the other branch's
+                // future is still in scope.
+                data = async {
+                    let data = body_stream.data().await;
+                    if let Some(Ok(chunk)) = &data {
+                        let _ = body_stream.flow_control().release_capacity(chunk.len());
+                    }
+                    data
+                }, if !client_done => match data {
+                    Some(Ok(chunk)) => {
+                        if origin_tx.write_all(&chunk).await.is_err() {
+                            client_done = true;
+                        }
+                    }
+                    Some(Err(_)) | None => {
+                        let _ = origin_tx.shutdown().await;
+                        client_done = true;
+                    }
+                },
+                read = origin_rx.read(&mut buf), if !origin_done => match read {
+                    Ok(0) | Err(_) => origin_done = true,
+                    Ok(n) => {
+                        if send_h2_bytes(&mut send, bytes::Bytes::copy_from_slice(&buf[..n]))
+                            .await
+                            .is_err()
+                        {
+                            origin_done = true;
+                        }
+                    }
+                },
+            }
+        }
+        let _ = send.send_data(bytes::Bytes::new(), true);
+        drop(origin_tx);
+        drop(origin_rx);
+        let _ = task.await;
+        return Ok(());
+    }
+    // The origin declined the upgrade: relay the ordinary response, exactly
+    // like a non-upgrade h2 request.
+    match send_h2_response_head(&mut respond, &head, "GET").await {
+        Ok(Some(send)) => {
+            let mut writer = H2StreamWriter {
+                head_skipped: false,
+                send,
+            };
+            match http1::stream_response_body_decoded_with_trailers(
+                &mut response_reader,
+                &mut writer,
+                &head,
+                "GET",
+            )
+            .await
+            {
+                Ok((_, moved, trailers)) => {
+                    let now = std::time::Instant::now();
+                    let mut stats = rt.stats.lock().unwrap();
+                    stats.on_flow(crate::proxy::FlowType::Write, moved, now);
+                    stats.note_domain(host, moved);
+                    drop(stats);
+                    if trailers.is_empty() {
+                        writer.finish();
+                    } else {
+                        let mut map = http::HeaderMap::new();
+                        for (name, value) in &trailers {
+                            if !h2_trailer_allowed(name) {
+                                continue;
+                            }
+                            if let (Ok(name), Ok(value)) = (
+                                http::header::HeaderName::from_bytes(name.as_bytes()),
+                                http::header::HeaderValue::from_str(value),
+                            ) {
+                                map.append(name, value);
+                            }
+                        }
+                        if let Err(e) = writer.send.send_trailers(map) {
+                            rt.send_log(format!("[MITM:h2] trailers failed for {host}: {e}"));
+                            writer.reset();
+                        }
+                    }
+                }
+                Err(_) => {
+                    rt.send_log(format!("[MITM:h2] body stream failed for {host}"));
+                    writer.reset();
+                }
+            }
+            let _ = task.await;
+            Ok(())
+        }
+        Ok(None) => {
+            task.abort();
+            Ok(())
+        }
+        Err(e) => {
+            task.abort();
+            Err(e)
+        }
+    }
+}
+
+/// Write `data` into an h2 stream, respecting its flow-control window (the
+/// same reserve/capacity loop `H2StreamWriter::poll_write` runs).
+async fn send_h2_bytes(
+    send: &mut h2::SendStream<bytes::Bytes>,
+    data: bytes::Bytes,
+) -> Result<(), String> {
+    let mut offset = 0;
+    while offset < data.len() {
+        send.reserve_capacity(data.len() - offset);
+        let capacity = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+            Some(Ok(capacity)) => capacity,
+            Some(Err(e)) => return Err(e.to_string()),
+            None => return Ok(()),
+        };
+        if capacity == 0 {
+            continue;
+        }
+        let take = capacity.min(data.len() - offset);
+        if let Err(e) = send.send_data(data.slice(offset..offset + take), false) {
+            return Err(e.to_string());
+        }
+        offset += take;
+    }
     Ok(())
 }
 
@@ -4944,6 +5214,79 @@ mod tests {
         assert_eq!(data.as_slice(), b"Wiki");
         let trailers = body.trailers().await.unwrap().unwrap();
         assert_eq!(trailers.get("x-trailer").unwrap(), "yes");
+    }
+
+    /// RFC 8441 WebSocket: the extended CONNECT is proxied as an HTTP/1.1
+    /// upgrade with a key the proxy generates, the CONNECT is answered 200
+    /// without a content-length, and bytes flow both ways afterwards.
+    #[tokio::test]
+    async fn an_h2_websocket_is_proxied_as_an_h1_upgrade() {
+        let server_cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                if tls.read(&mut byte).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            assert!(text.starts_with("GET /ws HTTP/1.1\r\n"), "{text}");
+            let key = text
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap()
+                .trim()
+                .to_string();
+            let accept = sec_websocket_accept(&key);
+            tls.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut buf = [0u8; 16];
+            let n = tls.read(&mut buf).await.unwrap();
+            tls.write_all(&buf[..n]).await.unwrap();
+            tls.flush().await.unwrap();
+            // Stay open until the client half closes.
+            let _ = tls.read(&mut buf).await;
+        });
+        let root = crate::cert::test_root();
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("CONNECT")
+            .uri("https://upstream.test/ws")
+            .extension(h2::ext::Protocol::from_static("websocket"))
+            .body(())
+            .unwrap();
+        let (response, mut body) = send.send_request(request, false).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().get("content-length").is_none());
+        body.send_data(bytes::Bytes::from_static(b"ping"), false)
+            .unwrap();
+        let chunk = body.data().await.unwrap().unwrap();
+        assert_eq!(chunk.as_ref(), b"ping");
+        let _ = body.flow_control().release_capacity(chunk.len());
+        let _ = body.send_data(bytes::Bytes::new(), true);
+        let _ = upstream.await;
     }
 
     /// `Expect: 100-continue` is answered before the body is waited for, the
