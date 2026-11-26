@@ -791,7 +791,16 @@ async fn handle_h2_request(
                 s.on_flow(crate::proxy::FlowType::Write, moved, now);
                 s.note_domain(&host, moved);
                 drop(s);
-                if trailers.is_empty() {
+                // A request body that broke its declared length after the
+                // response had already started is a stream error in Kestrel
+                // (`Http2StreamErrorException`): the stream is reset with
+                // PROTOCOL_ERROR instead of ending cleanly.
+                if violation_rx.try_recv().is_ok() {
+                    rt.send_log(format!(
+                        "[MITM:h2] request body broke its length after the response started for {host}"
+                    ));
+                    writer.send.send_reset(h2::Reason::PROTOCOL_ERROR);
+                } else if trailers.is_empty() {
                     writer.finish();
                 } else {
                     // `HttpTransformer.TransformResponseTrailersAsync` copies the
