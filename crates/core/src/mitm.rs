@@ -4787,6 +4787,40 @@ mod tests {
         );
     }
 
+    /// The origin's trailer section reaches an h2 client as trailing HEADERS:
+    /// `TransformResponseTrailersAsync` copies `proxyResponse.TrailingHeaders`
+    /// into Kestrel's only writable response-trailer feature (`Http2Stream`).
+    #[tokio::test]
+    async fn an_h2_client_receives_the_origin_trailers() {
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\nX-Trailer: yes\r\n\r\n",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/hello")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert_eq!(data.as_slice(), b"Wiki");
+        let trailers = body.trailers().await.unwrap().unwrap();
+        assert_eq!(trailers.get("x-trailer").unwrap(), "yes");
+    }
+
     /// `Expect: 100-continue` is answered before the body is waited for, the
     /// expectation is forwarded (YARP copies it), and the body that follows
     /// still reaches the upstream after the origin's 1 s interim window.
