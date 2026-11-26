@@ -1230,6 +1230,22 @@ pub fn write_request_head_version(
     // `Upgrade` header must reach the origin; without it the 101 handshake can
     // never happen. `Upgrade` alone is not enough - RFC 7230 requires the
     // `Connection` header to nominate it.
+    // `HttpForwarder` only turns an upgrade into an outgoing upgrade for the
+    // two protocols it recognizes (`isH1WsRequest`, `isSpdyRequest`); every
+    // other `Upgrade` value stays excluded, so its Connection/Upgrade headers
+    // never reach the origin. `Headers[Upgrade].ToString()` joins repeated
+    // values with "," and the comparisons run against that joined form.
+    let upgrade_value = req
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("Upgrade"))
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let is_known_upgrade = upgrade_value.eq_ignore_ascii_case("websocket")
+        || upgrade_value
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SPDY/"));
     // `Request.Headers.GetCommaSeparatedValues("Connection")` covers every
     // Connection line; the winning token keeps the client's spelling when it is
     // re-added (YARP copies `connectionUpgradeValue` verbatim).
@@ -1240,11 +1256,11 @@ pub fn write_request_head_version(
         .flat_map(|(_, value)| value.split(','))
         .map(str::trim)
         .find(|token| token.eq_ignore_ascii_case("upgrade"));
-    let upgrade = connection_upgrade_token
-        .and_then(|_| req.header("Upgrade"))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let upgrade = if is_known_upgrade {
+        connection_upgrade_token.map(|_| upgrade_value.clone())
+    } else {
+        None
+    };
     // .NET's `HttpHeaders` merges repeated values on serialization: Cookie
     // with "; ", User-Agent with " ", every other header with ", ". Names are
     // matched case-insensitively and the first spelling (canonical for known
@@ -6619,6 +6635,37 @@ mod tests {
             wire.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZQ==\r\n"),
             "{wire}"
         );
+    }
+
+    /// `HttpForwarder` re-adds Connection/Upgrade only for the two protocols it
+    /// recognizes (`websocket`, `SPDY/*`); any other upgrade protocol is
+    /// forwarded as a plain request with both headers excluded.
+    #[test]
+    fn an_unknown_upgrade_protocol_is_forwarded_without_its_handshake() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/socket".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Connection".to_string(), "upgrade".to_string()),
+                ("Upgrade".to_string(), "h2c".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert!(!wire.contains("Upgrade:"), "{wire}");
+        assert!(!wire.contains("Connection:"), "{wire}");
+        let spdy = HttpRequest {
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Connection".to_string(), "upgrade".to_string()),
+                ("Upgrade".to_string(), "SPDY/3.1".to_string()),
+            ],
+            ..req
+        };
+        let wire = String::from_utf8(write_request(&spdy, "example.com", 443, false)).unwrap();
+        assert!(wire.contains("Upgrade: SPDY/3.1\r\n"), "{wire}");
+        assert!(wire.contains("Connection: upgrade\r\n"), "{wire}");
     }
 
     #[test]
