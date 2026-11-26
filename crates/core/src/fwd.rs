@@ -6058,7 +6058,7 @@ where
     // YARP forwards the URI it rebuilt from Kestrel's decoded path, not the
     // client's raw target; the manifest lookups and logs keep the raw one.
     // This leg only sees absolute-form targets, whose path comes from Uri.
-    let outbound = {
+    let mut outbound = {
         let mut outbound = req2.clone();
         outbound.path = http1::outbound_path_absolute(&req2.path);
         outbound
@@ -6078,6 +6078,19 @@ where
         };
         framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
         prebuffered = Some(bytes);
+        // Kestrel's TE+CL defence keeps the client's length as the custom
+        // `X-Content-Length`; the pre-buffer just replaced the chunked framing,
+        // so the writer's chunked-only derivation would miss it.
+        let client_length = outbound
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+            .map(|(_, value)| value.clone());
+        if let Some(value) = client_length {
+            outbound
+                .headers
+                .push(("X-Content-Length".to_string(), value));
+        }
     }
     let (wire, streamed) = match framing {
         None => (

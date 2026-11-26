@@ -1759,7 +1759,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
     // target the client sent. An absolute-form target goes through `Uri`
     // (`Uri.LocalPath`, escapes decoded), exactly like the plain leg.
-    let outbound = {
+    let mut outbound = {
         let mut outbound = req.clone();
         outbound.path = if http1::is_absolute_target(&req.path) {
             http1::outbound_path_absolute(&http1::absolute_target_path(&req.path))
@@ -1784,6 +1784,19 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         };
         framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
         prebuffered = Some(bytes);
+        // Kestrel's TE+CL defence keeps the client's length as the custom
+        // `X-Content-Length`; the pre-buffer just replaced the chunked framing,
+        // so the writer's chunked-only derivation would miss it.
+        let client_length = outbound
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+            .map(|(_, value)| value.clone());
+        if let Some(value) = client_length {
+            outbound
+                .headers
+                .push(("X-Content-Length".to_string(), value));
+        }
     }
     // `HttpTransformer.TransformRequestAsync` removes the content
     // `Content-Length` when the request also carries `Transfer-Encoding`, and
