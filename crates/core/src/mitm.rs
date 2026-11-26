@@ -1002,7 +1002,14 @@ async fn handle_h2_websocket(
                             client_done = true;
                         }
                     }
-                    Some(Err(_)) | None => {
+                    Some(Err(_)) => {
+                        // The client reset the stream: there is nothing left to
+                        // send it, so the upstream side is retired rather than
+                        // half-closed and drained.
+                        client_done = true;
+                        origin_done = true;
+                    }
+                    None => {
                         let _ = origin_tx.shutdown().await;
                         client_done = true;
                     }
