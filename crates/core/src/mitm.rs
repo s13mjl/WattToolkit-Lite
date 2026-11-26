@@ -862,7 +862,7 @@ async fn handle_h2_request(
 /// CONNECT 2xx) before the two streams are piped until either side ends.
 async fn handle_h2_websocket(
     mut respond: h2::server::SendResponse<bytes::Bytes>,
-    mut body_stream: h2::RecvStream,
+    body_stream: h2::RecvStream,
     req: &http1::HttpRequest,
     host: &str,
     request_port: u16,
