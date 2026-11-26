@@ -919,11 +919,31 @@ async fn handle_h2_websocket(
             }
             return Ok(());
         }
-        let response = http::Response::builder()
-            .status(200)
-            .header("date", http1::http_date_now())
-            .body(())
-            .map_err(|e| e.to_string())?;
+        // `FixupUpgradeResponseHeaders` keeps the origin's 101 headers on the
+        // CONNECT's 200 (the status copy ran first), removing only the
+        // `Sec-WebSocket-Accept` it validated; Kestrel then drops the length
+        // on a CONNECT 2xx and supplies `Date` when the origin did not.
+        let mut builder = http::Response::builder().status(200);
+        let mut has_date = false;
+        for (name, value) in &head.headers {
+            let lower = name.to_ascii_lowercase();
+            if http1::is_excluded_header(&lower)
+                || lower == "sec-websocket-accept"
+                || lower == "content-length"
+            {
+                continue;
+            }
+            if lower == "date" {
+                has_date = true;
+            }
+            if let Ok(value) = http::header::HeaderValue::from_bytes(value.as_bytes()) {
+                builder = builder.header(name.as_str(), value);
+            }
+        }
+        if !has_date {
+            builder = builder.header("date", http1::http_date_now());
+        }
+        let response = builder.body(()).map_err(|e| e.to_string())?;
         let mut send = match respond.send_response(response, false) {
             Ok(send) => send,
             Err(e) => {
