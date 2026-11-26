@@ -3028,6 +3028,7 @@ pub enum ForwarderError {
     /// refusal is reachable.
     RequestCreation,
     ResponseHeaders,
+    ResponseBody,
     RequestTimedOut,
     RequestBodyClient,
     RequestBodyDestination,
@@ -3039,6 +3040,7 @@ impl std::fmt::Display for ForwarderError {
             ForwarderError::Request => "Request",
             ForwarderError::RequestCreation => "RequestCreation",
             ForwarderError::ResponseHeaders => "ResponseHeaders",
+            ForwarderError::ResponseBody => "ResponseBody",
             ForwarderError::RequestTimedOut => "RequestTimedOut",
             ForwarderError::RequestBodyClient => "RequestBodyClient",
             ForwarderError::RequestBodyDestination => "RequestBodyDestination",
@@ -3057,6 +3059,35 @@ pub const REQUEST_TIMED_OUT_MESSAGE: &str = "The operation was canceled.";
 /// Message starts like this (the inner exception texts are OS/locale specific
 /// and are not reproduced here).
 pub const REQUEST_BODY_FAILED_MESSAGE: &str = "One or more errors occurred.";
+
+/// Kestrel `CoreStrings.NonzeroContentLengthNotAllowedOn205`: the
+/// `InvalidOperationException` YARP's response-body copy surfaces as
+/// `ForwarderError.ResponseBody` when a 205 advertises a nonzero length.
+pub const NONZERO_CONTENT_LENGTH_ON_205_MESSAGE: &str =
+    "Responses with status code 205 cannot have a non-zero Content-Length value.";
+
+/// `RejectNonzeroContentLengthOn205Response`: a 205 whose copied
+/// `Content-Length` is nonzero fails in Kestrel's `ProduceStart`. YARP drops the
+/// length when a transfer coding is present, so only a coding-free response can
+/// trip it. HEAD answers keep the metadata-only length and are not rejected
+/// here (their upstream shape - a 500 - is a recorded approximation).
+pub fn nonzero_content_length_on_205(head: &ResponseHead, method: &str) -> bool {
+    if head.status != 205 || method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    if head
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+    {
+        return false;
+    }
+    head.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .is_some_and(|len| len > 0)
+}
 
 /// The answer the original gives when forwarding fails: YARP has already put 502
 /// on the response, and `HttpReverseProxyMiddleware.HandleErrorAsync` (L252-L255)
@@ -4585,6 +4616,24 @@ mod tests {
         let text = String::from_utf8_lossy(&writer);
         assert!(text.contains("\r\nContent-Length: 5\r\n"), "{text}");
         assert!(!text.contains("Connection: close"), "{text}");
+    }
+
+    /// Kestrel's `ProduceStart` rejects a 205 whose copied length is nonzero;
+    /// YARP only lets a coding-free response reach that check.
+    #[test]
+    fn a_nonzero_205_length_is_rejected_like_kestrel() {
+        let zero = response_head(205, &[("Content-Length", "0")]);
+        assert!(!nonzero_content_length_on_205(&zero, "GET"));
+        let five = response_head(205, &[("Content-Length", "5")]);
+        assert!(nonzero_content_length_on_205(&five, "GET"));
+        assert!(!nonzero_content_length_on_205(&five, "HEAD"));
+        let coded = response_head(
+            205,
+            &[("Content-Length", "5"), ("Transfer-Encoding", "gzip")],
+        );
+        assert!(!nonzero_content_length_on_205(&coded, "GET"));
+        let other = response_head(200, &[("Content-Length", "5")]);
+        assert!(!nonzero_content_length_on_205(&other, "GET"));
     }
 
     /// The pooling/framing predicate sees the transform's rule too: any

@@ -3049,6 +3049,35 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         ));
         return keep;
     }
+    // Kestrel rejects a 205 whose copied `Content-Length` is nonzero
+    // (`RejectNonzeroContentLengthOn205Response`); YARP's body copy surfaces
+    // `ForwarderError.ResponseBody` and the middleware writes its 502 text.
+    if http1::nonzero_content_length_on_205(&head, &req.method) {
+        let keep = write_forwarder_error(
+            write_half,
+            http1::ForwarderError::ResponseBody,
+            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
+            crate::fwd::allow_private_network(req),
+            http10,
+            client_close,
+            true,
+            false,
+        )
+        .await;
+        rt.send_log(format!(
+            "{}\n{}",
+            crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                502,
+                started.elapsed(),
+            ),
+            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
+        ));
+        return keep;
+    }
     // A Private-Network-Access preflight is answered on the way through, then
     // forwarded like any other request (`HttpLocalRequestMiddleware` L39-L43).
     crate::fwd::apply_private_network_header(&mut head, crate::fwd::allow_private_network(req));

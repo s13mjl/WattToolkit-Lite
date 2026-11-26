@@ -6316,6 +6316,34 @@ where
             reusable: false,
         });
     }
+    // Kestrel rejects a 205 whose copied `Content-Length` is nonzero
+    // (`RejectNonzeroContentLengthOn205Response`); YARP's body copy surfaces
+    // `ForwarderError.ResponseBody` and the middleware writes its 502 text.
+    if http1::nonzero_content_length_on_205(&head, method) {
+        let keep = send_forwarder_error(
+            tcp,
+            http1::ForwarderError::ResponseBody,
+            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
+            allow_private_network(req2),
+            http10,
+            client_close,
+            true,
+            false,
+        )
+        .await;
+        rt.send_log(request_log_line(
+            method,
+            scheme,
+            req2.header("Host").unwrap_or(host),
+            &req2.path,
+            502,
+            started.elapsed(),
+        ));
+        return Ok(TransmitOutcome::Done {
+            keep,
+            reusable: false,
+        });
+    }
     apply_private_network_header(&mut head, allow_private_network(req2));
     http1::append_server_product(&mut head);
     // The upstream connection can go back to the pool only when the body has a
