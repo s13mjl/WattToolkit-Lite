@@ -5276,7 +5276,7 @@ mod tests {
             let accept = sec_websocket_accept(&key);
             tls.write_all(
                 format!(
-                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -5304,6 +5304,13 @@ mod tests {
         let response = response.await.unwrap();
         assert_eq!(response.status(), 200);
         assert!(response.headers().get("content-length").is_none());
+        // The origin's other 101 headers ride the CONNECT's 200; only the
+        // Accept value the proxy validated is removed.
+        assert_eq!(
+            response.headers().get("sec-websocket-protocol").unwrap(),
+            "chat"
+        );
+        assert!(response.headers().get("sec-websocket-accept").is_none());
         body.send_data(bytes::Bytes::from_static(b"ping"), false)
             .unwrap();
         let chunk = body.data().await.unwrap().unwrap();
@@ -5311,6 +5318,29 @@ mod tests {
         let _ = body.flow_control().release_capacity(chunk.len());
         let _ = body.send_data(bytes::Bytes::new(), true);
         let _ = upstream.await;
+    }
+
+    /// Kestrel treats an empty `:protocol` as absent (`StringValues.
+    /// IsNullOrEmpty`), so a CONNECT that also carries `:scheme`/`:path` is a
+    /// plain CONNECT with forbidden pseudo headers: stream error.
+    #[tokio::test]
+    async fn an_empty_h2_protocol_is_a_plain_connect() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 443).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("CONNECT")
+            .uri("https://upstream.test/ws")
+            .extension(h2::ext::Protocol::from_static(""))
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, false).unwrap();
+        assert!(
+            response.await.is_err(),
+            "the stream must be reset with the protocol error"
+        );
     }
 
     /// `Expect: 100-continue` is answered before the body is waited for, the
