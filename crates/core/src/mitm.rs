@@ -2626,10 +2626,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 if !retry_response || !replayable {
                     // A dead reused connection before the response head is the
                     // same HttpClient failure as any other transport error. A
-                    // streamed body's pump result cannot be told apart here
-                    // (the failure may predate the pump), so the client leg
-                    // closes instead of draining a body that may already be
-                    // consumed - draining again would eat the next request.
+                    // streamed body that carries bytes may or may not have
+                    // been pumped already, so the client leg closes instead of
+                    // draining again - a second drain would eat the next
+                    // request.
                     let keep = write_forwarder_error(
                         write_half,
                         http1::ForwarderError::Request,
@@ -2637,7 +2637,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                         crate::fwd::allow_private_network(req),
                         http10,
                         client_close,
-                        !matches!(&body, BodySource::Streamed(_)),
+                        !matches!(&body, BodySource::Streamed(framing) if http1::framing_has_body(Some(*framing))),
                         req.method.eq_ignore_ascii_case("HEAD"),
                     )
                     .await;
@@ -2851,15 +2851,14 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         Ok(_) => true,
         // These failures come either from before the body pump (origin head
         // write, the Expect window) or after it (final head read) and the two
-        // cannot be told apart here; a streamed body may still be on the
-        // client stream, so the connection closes instead of risking a
-        // desynchronized next request.
+        // cannot be told apart here; a streamed body that carries bytes may
+        // still be on the client stream, so the connection closes instead of
+        // risking a desynchronized next request.
         Err(UpstreamFailure::NoResponse)
         | Err(UpstreamFailure::TooLarge)
-        | Err(UpstreamFailure::TimedOut) => match &body {
-            BodySource::Streamed(_) => false,
-            _ => true,
-        },
+        | Err(UpstreamFailure::TimedOut) => {
+            !matches!(&body, BodySource::Streamed(framing) if http1::framing_has_body(Some(*framing)))
+        }
         // The copy stopped mid-body: the rest is still on the client stream.
         Err(UpstreamFailure::BodyClientTimedOut)
         | Err(UpstreamFailure::BodyUpstreamTimedOut)

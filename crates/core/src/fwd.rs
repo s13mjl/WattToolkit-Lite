@@ -5050,7 +5050,7 @@ async fn handle_http_body(
             without_fragment[slash..].to_string()
         }
         (_, Some(query)) => format!("/{}", &without_fragment[query..]),
-        (None, None) => "/".to_string(),
+        (_, None) => "/".to_string(),
     };
     let mut req2 = req.clone();
     req2.path = path;
