@@ -1183,11 +1183,49 @@ pub fn write_request_head_version(
     // casing never reaches the origin.
     let host_lower = host.to_ascii_lowercase();
     let host = host_lower.as_str();
+    // `HttpForwarder` only turns an upgrade into an outgoing upgrade for the
+    // two protocols it recognizes (`isH1WsRequest`, `isSpdyRequest`); every
+    // other `Upgrade` value stays excluded, so its Connection/Upgrade headers
+    // never reach the origin. `Headers[Upgrade].ToString()` joins repeated
+    // values with "," and the comparisons run against that joined form.
+    let upgrade_value = req
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("Upgrade"))
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let is_known_upgrade = upgrade_value.eq_ignore_ascii_case("websocket")
+        || upgrade_value
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SPDY/"));
+    // `Request.Headers.GetCommaSeparatedValues("Connection")` covers every
+    // Connection line; the winning token keeps the client's spelling when it is
+    // re-added (YARP copies `connectionUpgradeValue` verbatim).
+    let connection_upgrade_token = req
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("Connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .find(|token| token.eq_ignore_ascii_case("upgrade"));
+    let upgrade = if is_known_upgrade {
+        connection_upgrade_token.map(|_| upgrade_value.clone())
+    } else {
+        None
+    };
     // `RequestUtilities.GetHttpMethod` maps the known methods case-insensitively
     // to .NET's static `HttpMethod` instances, whose `ToString()` is the upper
     // case spelling; a custom method keeps the client's spelling. The request
     // line therefore never carries `get` where the original writes `GET`.
-    let method = outbound_method(&req.method);
+    // `HttpForwarder` forces an outgoing upgrade request to GET
+    // (`destinationRequest.Method = HttpMethod.Get` on the `outgoingUpgrade`
+    // branch, which WebSocket and SPDY upgrades all take).
+    let method = if upgrade.is_some() {
+        "GET"
+    } else {
+        outbound_method(&req.method)
+    };
     let mut out = Vec::new();
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
@@ -1231,37 +1269,6 @@ pub fn write_request_head_version(
     // `Upgrade` header must reach the origin; without it the 101 handshake can
     // never happen. `Upgrade` alone is not enough - RFC 7230 requires the
     // `Connection` header to nominate it.
-    // `HttpForwarder` only turns an upgrade into an outgoing upgrade for the
-    // two protocols it recognizes (`isH1WsRequest`, `isSpdyRequest`); every
-    // other `Upgrade` value stays excluded, so its Connection/Upgrade headers
-    // never reach the origin. `Headers[Upgrade].ToString()` joins repeated
-    // values with "," and the comparisons run against that joined form.
-    let upgrade_value = req
-        .headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("Upgrade"))
-        .map(|(_, value)| value.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    let is_known_upgrade = upgrade_value.eq_ignore_ascii_case("websocket")
-        || upgrade_value
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SPDY/"));
-    // `Request.Headers.GetCommaSeparatedValues("Connection")` covers every
-    // Connection line; the winning token keeps the client's spelling when it is
-    // re-added (YARP copies `connectionUpgradeValue` verbatim).
-    let connection_upgrade_token = req
-        .headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("Connection"))
-        .flat_map(|(_, value)| value.split(','))
-        .map(str::trim)
-        .find(|token| token.eq_ignore_ascii_case("upgrade"));
-    let upgrade = if is_known_upgrade {
-        connection_upgrade_token.map(|_| upgrade_value.clone())
-    } else {
-        None
-    };
     // .NET's `HttpHeaders` merges repeated values on serialization: Cookie
     // with "; ", User-Agent with " ", every other header with ", ". Names are
     // matched case-insensitively and the first spelling (canonical for known
@@ -6729,6 +6736,25 @@ mod tests {
             wire.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZQ==\r\n"),
             "{wire}"
         );
+    }
+
+    /// `HttpForwarder` forces the outgoing upgrade request to GET
+    /// (`destinationRequest.Method = HttpMethod.Get`), whatever the client
+    /// spelled.
+    #[test]
+    fn an_upgrade_request_is_forwarded_as_get() {
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/socket".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Connection".to_string(), "upgrade".to_string()),
+                ("Upgrade".to_string(), "websocket".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "example.com", 443, false)).unwrap();
+        assert!(wire.starts_with("GET /socket HTTP/1.1\r\n"), "{wire}");
     }
 
     /// `HttpForwarder` re-adds Connection/Upgrade only for the two protocols it
