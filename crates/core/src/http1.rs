@@ -2586,7 +2586,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             if n == 0 {
                 break;
             }
-            write_body(writer, &buf[..n]).await?;
+            write_body(&mut writer, &buf[..n]).await?;
         }
         return Ok((false, writer.moved));
     }
