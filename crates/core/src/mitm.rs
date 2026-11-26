@@ -1398,7 +1398,23 @@ fn pool_identity_matches(
     if previous_no_sni {
         return no_sni_allowed;
     }
-    sni_list.iter().any(|sni| sni.as_str() == previous_sni)
+    sni_list.iter().any(|sni| sni_matches(sni, previous_sni))
+}
+
+/// A stored SNI matches a dial candidate: exact (ASCII case-insensitive), or -
+/// for an `@ipaddress` template - any per-endpoint expansion of that template.
+fn sni_matches(pattern: &str, stored: &str) -> bool {
+    const TOKEN: &str = "@ipaddress";
+    let lower = pattern.to_ascii_lowercase();
+    let Some(index) = lower.find(TOKEN) else {
+        return pattern.eq_ignore_ascii_case(stored);
+    };
+    let prefix = &pattern.as_bytes()[..index];
+    let suffix = &pattern.as_bytes()[index + TOKEN.len()..];
+    let stored = stored.as_bytes();
+    stored.len() > prefix.len() + suffix.len()
+        && stored[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && stored[stored.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 /// `LifetimeHttpHandlerCleaner` disposes an expired handler at its deadline and
@@ -2109,16 +2125,6 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     }
     Err(UpstreamFailure::Connect)
 }
-/// Forward one request to the upstream and stream the response back.
-///
-/// The endpoint fallback is connect-level, exactly like the original
-/// `ConnectCallback`: an endpoint whose TCP+TLS handshake fails is replaced by the
-/// next one, and everything after a completed handshake belongs to that single
-/// connection. A response head that never arrives therefore ends the request with
-/// a 502 instead of re-sending it to another edge, and a handshake that succeeds
-/// against a certificate Lite rejects is the only reason a second endpoint is
-/// dialled for one request.
-#[allow(clippy::too_many_arguments)]
 /// The original's guard covers every request whose manifest lookup failed and
 /// whose host is domain-like (`IsDomain`), unless `OnlyEnableProxyScript`
 /// suppresses the whole manifest lookup. A host that is not domain-like (IP
@@ -2165,6 +2171,16 @@ fn resolution_stages<'a>(
     }
 }
 
+/// Forward one request to the upstream and stream the response back.
+///
+/// The endpoint fallback is connect-level, exactly like the original
+/// `ConnectCallback`: an endpoint whose TCP+TLS handshake fails is replaced by the
+/// next one, and everything after a completed handshake belongs to that single
+/// connection. A response head that never arrives therefore ends the request with
+/// a 502 instead of re-sending it to another edge, and a handshake that succeeds
+/// against a certificate Lite rejects is the only reason a second endpoint is
+/// dialled for one request.
+#[allow(clippy::too_many_arguments)]
 async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
@@ -3876,6 +3892,17 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.len(), 16);
         assert_ne!(fresh_sec_websocket_key(), fresh_sec_websocket_key());
+    }
+
+    #[test]
+    fn an_ipaddress_template_matches_its_expansion() {
+        assert!(sni_matches("x.@ipaddress", "x.1.2.3"));
+        assert!(sni_matches("X.@IPAddress", "x.1.2.3"));
+        assert!(sni_matches("@ipaddress", "::1"));
+        assert!(!sni_matches("x.@ipaddress", "y.1.2.3"));
+        assert!(!sni_matches("x.@ipaddress", "x."));
+        assert!(sni_matches("Example.COM", "example.com"));
+        assert!(!sni_matches("example.com", "example.org"));
     }
 
     /// The dial order is the original's: the no-SNI handshake (what a manifest
