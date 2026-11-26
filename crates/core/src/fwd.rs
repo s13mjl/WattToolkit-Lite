@@ -6360,8 +6360,9 @@ where
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
             allow_private_network(req2),
             http10,
-            client_close,
-            true,
+            client_close || !body_sent,
+            req2.body.is_empty()
+                && framing.is_none_or(|framing| framing == http1::BodyFraming::None),
             false,
         )
         .await;

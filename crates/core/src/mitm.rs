@@ -3090,8 +3090,8 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
             crate::fwd::allow_private_network(req),
             http10,
-            client_close,
-            true,
+            client_close || !body_sent,
+            bodyless,
             false,
         )
         .await;
