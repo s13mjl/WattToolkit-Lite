@@ -1938,9 +1938,10 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
         return None;
     }
     let status: u16 = std::str::from_utf8(code).ok()?.parse().ok()?;
-    if status < 100 {
-        return None;
-    }
+    // Three digits parse to any 000-999: SocketsHttpHandler treats everything
+    // outside 100-199 as the final response, and Kestrel copies the value
+    // as-is (`StatusCode` has no range check), writing `HTTP/1.1 0 ` for an
+    // origin that sent `HTTP/1.1 000`.
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -6615,6 +6616,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(head.reason, "café  ");
+    }
+
+    /// A three-digit status below 100 is the final response for
+    /// SocketsHttpHandler, and Kestrel writes the copied value without zero
+    /// padding, so it reaches the client as `99`/`0`.
+    #[tokio::test]
+    async fn a_sub_hundred_status_is_forwarded() {
+        let wire: &[u8] = b"HTTP/1.1 099 Weird\r\nContent-Length: 0\r\n\r\n";
+        let mut reader = wire;
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(head.status, 99);
+        let mut writer: Vec<u8> = Vec::new();
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(
+            writer.starts_with(b"HTTP/1.1 99 Weird\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&writer)
+        );
+
+        let wire: &[u8] = b"HTTP/1.1 000\r\nContent-Length: 0\r\n\r\n";
+        let mut reader = wire;
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let mut writer: Vec<u8> = Vec::new();
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(
+            writer.starts_with(b"HTTP/1.1 0 \r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&writer)
+        );
     }
 
     /// Kestrel substitutes `?` for every non-ASCII reason character and falls
