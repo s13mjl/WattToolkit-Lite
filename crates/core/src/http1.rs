@@ -1838,11 +1838,8 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
             let Some((_, value)) = headers.last_mut() else {
                 return None;
             };
-            // The unfolded value goes through the same control-character test
-            // as a normal one; `ParseHeadersCore` validates what it stores.
-            if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
-                return None;
-            }
+            // SocketsHttpHandler stores the unfolded bytes as they are; only
+            // Kestrel's known-header setters validate the value later.
             value.push_str("  ");
             value.push_str(line);
             continue;
@@ -1850,11 +1847,10 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
         let (name, value) = line.split_once(':')?;
         // `AddResponseHeader` trims trailing spaces from the name before the
         // colon (tabs are left in place and fail the token check below).
+        // The value is stored unvalidated; only Kestrel's known-header setters
+        // reject characters, when YARP copies the head.
         let name = name.trim_end_matches(' ');
-        if name.is_empty()
-            || !name.bytes().all(is_token_byte)
-            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
+        if name.is_empty() || !name.bytes().all(is_token_byte) {
             return None;
         }
         // SocketsHttpHandler's parser trims only SP/HTAB, like Kestrel's.
@@ -3753,6 +3749,35 @@ pub fn invalid_content_length(head: &ResponseHead) -> Option<String> {
     Some(format!(
         "Invalid Content-Length: \"{joined}\". Value must be a positive integral number."
     ))
+}
+
+/// The character Kestrel's header-value validation rejects: every C0 control
+/// except HTAB, plus DEL (`_invalidFieldChars` in `HttpCharacters`).
+fn invalid_header_value_char(value: &str) -> Option<char> {
+    value
+        .chars()
+        .find(|c| matches!(*c as u32, 0x00..=0x08 | 0x0a..=0x1f | 0x7f))
+}
+
+/// A known response header whose value carries a character Kestrel would
+/// reject when YARP copies the headers (`ValidateHeaderValueCharacters`;
+/// `InvalidAsciiOrControlChar` reads "Invalid non-ASCII or control
+/// character in header: {character}"). Unknown names are written verbatim
+/// by Kestrel (`CopyExtraHeaders*`), so only names in this program's
+/// canonical table are checked.
+pub fn invalid_known_header_value(head: &ResponseHead) -> Option<String> {
+    for (name, value) in &head.headers {
+        if canonical_header_name(name).is_none() {
+            continue;
+        }
+        if let Some(ch) = invalid_header_value_char(value) {
+            return Some(format!(
+                "Invalid non-ASCII or control character in header: 0x{:04X}",
+                ch as u32
+            ));
+        }
+    }
+    None
 }
 
 /// How long an upstream may take to produce the first response bytes after the
@@ -6853,6 +6878,22 @@ mod tests {
         );
         let same = response_head(200, &[("Content-Length", "5"), ("Content-Length", "5")]);
         assert!(invalid_content_length(&same).is_some());
+    }
+
+    /// A known response header carrying a control character is what Kestrel's
+    /// setter rejects while YARP copies the head; unknown names are written
+    /// verbatim and TAB stays legal.
+    #[test]
+    fn a_known_header_with_a_control_character_is_rejected_like_kestrel() {
+        let bad = response_head(200, &[("Content-Type", "text/plain\u{7}")]);
+        assert_eq!(
+            invalid_known_header_value(&bad).as_deref(),
+            Some("Invalid non-ASCII or control character in header: 0x0007")
+        );
+        let unknown = response_head(200, &[("X-Custom", "text\u{7}")]);
+        assert_eq!(invalid_known_header_value(&unknown), None);
+        let tabbed = response_head(200, &[("Content-Type", "text\tplain")]);
+        assert_eq!(invalid_known_header_value(&tabbed), None);
     }
 
     /// Kestrel sends no interim 100 when there is nothing to read.

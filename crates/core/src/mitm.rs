@@ -3136,7 +3136,9 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             return keep;
         }
     };
-    if let Some(message) = http1::invalid_content_length(&head) {
+    if let Some(message) =
+        http1::invalid_content_length(&head).or_else(|| http1::invalid_known_header_value(&head))
+    {
         // Kestrel's Content-Length setter rejects duplicate or non-numeric
         // values while YARP copies the headers: a 502 before anything starts.
         // An unsent request body also costs the connection: Kestrel closes a
