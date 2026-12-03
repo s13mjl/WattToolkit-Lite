@@ -437,20 +437,40 @@ fn host_supported(host: &str) -> bool {
 }
 
 /// A container (no patterns) belongs to its group and stays; every pattern of a
-/// leaf must point at Steam or GitHub.
+/// leaf must point at Steam or GitHub. A pattern whose host cannot be extracted
+/// (a raw `/regex/` sub-pattern) cannot be proven in scope, so it drops the leaf.
 fn project_supported(proj: &AccelerateProject) -> bool {
     proj.match_domain_names
         .split(';')
         .map(str::trim)
         .filter(|pattern| !pattern.is_empty())
-        .filter_map(pattern_host)
-        .all(|host| host_supported(&host))
+        .map(|pattern| pattern_host(pattern).is_some_and(|host| host_supported(&host)))
+        .all(|supported| supported)
+}
+
+/// `ListenDomainNames` restricted to Steam/GitHub hosts: an out-of-scope listen
+/// host would write a hosts-file line (and be intercepted) for a site this
+/// build must not touch.
+fn scoped_listen(list: &str) -> String {
+    list.split(';')
+        .map(str::trim)
+        .filter(|entry| {
+            let host = match entry.split_once(' ') {
+                Some((_, host)) => host.trim(),
+                None => *entry,
+            };
+            let host = host.strip_prefix("*.").unwrap_or(host);
+            pattern_host(host).is_some_and(|host| host_supported(&host))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn scope_project(mut proj: AccelerateProject) -> Option<AccelerateProject> {
     if !project_supported(&proj) {
         return None;
     }
+    proj.listen_domain_names = scoped_listen(&proj.listen_domain_names);
     proj.items = proj.items.into_iter().filter_map(scope_project).collect();
     Some(proj)
 }

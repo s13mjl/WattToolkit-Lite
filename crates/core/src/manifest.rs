@@ -152,8 +152,9 @@ fn patterns_of(proj: &AccelerateProject) -> Vec<String> {
 
 /// `ListenDomainNames` in the original's shape: each entry is either a bare host
 /// (pinned to the proxy address) or `"{ip} {host}"`, and the first entry for a
-/// host wins (`ToDictionaryIgnoreRepeat`). A `*.` prefix is dropped because a
-/// hosts line cannot contain `*`.
+/// host wins (`ToDictionaryIgnoreRepeat`). A `*.` entry is skipped: the original
+/// writes the hosts file verbatim, where such a line is inert, so broadening it
+/// to the apex would intercept more than the original does.
 fn listen_of(proj: &AccelerateProject, default_ip: &str) -> Vec<(String, String)> {
     let mut seen = Vec::new();
     let mut out = Vec::new();
@@ -166,7 +167,9 @@ fn listen_of(proj: &AccelerateProject, default_ip: &str) -> Vec<(String, String)
             Some((ip, host)) => (host.trim().to_string(), ip.trim().to_string()),
             None => (h, default_ip.to_string()),
         };
-        let host = host.strip_prefix("*.").unwrap_or(&host).to_string();
+        if host.starts_with("*.") {
+            continue;
+        }
         if !host.is_empty() && !seen.contains(&host) {
             seen.push(host.clone());
             out.push((host, ip));
@@ -666,7 +669,8 @@ mod tests {
     }
 
     /// The hosts-file entries follow the original's `host.Split(' ')`: an entry
-    /// may pin its own address, and the first entry for a host wins.
+    /// may pin its own address, the first entry for a host wins, and a `*.` line
+    /// is skipped (the original's verbatim hosts write leaves it inert).
     #[test]
     fn listen_entries_keep_their_pinned_address() {
         let proj = AccelerateProject {
@@ -677,10 +681,7 @@ mod tests {
         let tree = build(&[group(vec![proj])], "127.0.0.1");
         assert_eq!(
             tree[0].listen(),
-            &[
-                ("pinned.example.com".to_string(), "1.2.3.4".to_string()),
-                ("plain.example.com".to_string(), "127.0.0.1".to_string()),
-            ][..]
+            &[("pinned.example.com".to_string(), "1.2.3.4".to_string())][..]
         );
     }
 }

@@ -332,7 +332,9 @@ fn item(value: &Value) -> Result<AccelerateProject, CacheError> {
         _ => return err("manifest item: items is neither nil nor an array"),
     };
     Ok(AccelerateProject {
-        id: text(9)?,
+        // `AccelerateProjectDTO.Id` is a `Guid`; the saved-id set compares the
+        // lowercase hyphenated form (`Id.ToString()`).
+        id: text(9)?.trim().to_lowercase(),
         name: text(0)?,
         order: fields[10].as_int()?.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
         proxy_type: proxy_type(fields[6].as_int()?),
