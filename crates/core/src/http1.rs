@@ -301,7 +301,14 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     }
                 }
             }
-            if line_complete && buf.len() - line_len > MAX_REQUEST_HEADERS_TOTAL_SIZE {
+            // `Http1Connection.OnReset` grants `MaxRequestHeadersTotalSize +
+            // 2` per request and `ParseHeaders` consumes the section through
+            // its terminating empty line, so a header block H is accepted
+            // while H + terminator <= limit + 2. This check runs one byte into
+            // the terminator (the head completes on its final LF before the
+            // next check), which is why the allowance is `+ 1` here: CRLF
+            // gives H + 1 <= limit + 1, a bare LF stops the check at H.
+            if line_complete && buf.len() - line_len > MAX_REQUEST_HEADERS_TOTAL_SIZE + 1 {
                 if reject == HeadReject::ProxyBare {
                     headers_too_large = true;
                 } else {
@@ -7982,6 +7989,37 @@ mod tests {
         assert_reject(&answer, "431 Request Header Fields Too Large");
         assert!(task.await.unwrap().is_none());
     }
+    /// `Http1Connection.OnReset` grants `MaxRequestHeadersTotalSize + 2` and
+    /// `ParseHeaders` consumes the section through its terminating line, so
+    /// the boundary sits just above the plain 32 KiB: a CRLF head of 32768
+    /// header bytes passes and 32769 is a 431; a bare-LF head fits 32769 and
+    /// fails at 32770.
+    #[tokio::test]
+    async fn the_header_size_boundary_matches_kestrels_budget() {
+        async fn accepted(request: String) -> bool {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request(&mut server).await });
+            client.write_all(request.as_bytes()).await.unwrap();
+            task.await.unwrap().is_some()
+        }
+        fn request(terminator: &str, value_len: usize) -> String {
+            let mut s = String::from("GET / HTTP/1.1");
+            s.push_str(terminator);
+            s.push_str("Host: a");
+            s.push_str(terminator);
+            s.push_str("X-L: ");
+            s.push_str(&"v".repeat(value_len));
+            s.push_str(terminator);
+            s.push_str(terminator);
+            s
+        }
+        // Header bytes: CRLF = 16 + value, bare LF = 14 + value.
+        assert!(accepted(request("\r\n", 32752)).await);
+        assert!(!accepted(request("\r\n", 32753)).await);
+        assert!(accepted(request("\n", 32755)).await);
+        assert!(!accepted(request("\n", 32756)).await);
+    }
+
     #[tokio::test]
     async fn a_silent_upstream_is_abandoned_after_the_head_timeout() {
         // An upstream that accepts the connection and then never sends a byte
