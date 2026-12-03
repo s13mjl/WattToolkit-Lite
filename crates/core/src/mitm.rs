@@ -1778,7 +1778,13 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     let mut framing = body.framing();
     let mut prebuffered: Option<Vec<u8>> = None;
     if http10 && matches!(&body, BodySource::Streamed(http1::BodyFraming::Chunked)) {
-        let bytes = match http1::read_chunked_body_checked(client, http1::BODY_IDLE_TIMEOUT).await {
+        let bytes = match http1::read_chunked_body_checked(
+            client,
+            http1::trailer_fields_left(&req.headers),
+            http1::BODY_IDLE_TIMEOUT,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(http1::PumpFailure::ClientTimedOut) => {
                 return Err(AttemptFailure::BodyClientTimedOut)
@@ -1922,6 +1928,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 client,
                 stream,
                 framing,
+                http1::trailer_fields_left(&req.headers),
                 http1::BODY_IDLE_TIMEOUT,
             )
             .await

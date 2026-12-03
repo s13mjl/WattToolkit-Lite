@@ -6067,7 +6067,13 @@ where
     // content and sends it with a Content-Length instead.
     let mut prebuffered: Option<Vec<u8>> = None;
     if http10 && framing == Some(http1::BodyFraming::Chunked) {
-        let bytes = match http1::read_chunked_body_checked(tcp, http1::BODY_IDLE_TIMEOUT).await {
+        let bytes = match http1::read_chunked_body_checked(
+            tcp,
+            http1::trailer_fields_left(&req2.headers),
+            http1::BODY_IDLE_TIMEOUT,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(failure) => {
                 return Ok(answer_pump_failure(
@@ -6198,8 +6204,14 @@ where
             // origin write stall `RequestBodyDestination` (504), other read
             // failures 400 `RequestBodyClient`, other write failures 502
             // `RequestBodyDestination`.
-            match http1::pump_request_body_checked(tcp, upstream, framing, http1::BODY_IDLE_TIMEOUT)
-                .await
+            match http1::pump_request_body_checked(
+                tcp,
+                upstream,
+                framing,
+                http1::trailer_fields_left(&req2.headers),
+                http1::BODY_IDLE_TIMEOUT,
+            )
+            .await
             {
                 Ok(()) => {}
                 Err(failure) => {

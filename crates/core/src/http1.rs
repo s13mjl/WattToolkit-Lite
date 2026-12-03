@@ -217,8 +217,6 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
     // `MaxRequestHeadersTotalSize`: the header section after the request line.
     const MAX_REQUEST_HEADERS_TOTAL_SIZE: usize = 32 * 1024;
-    // `MaxRequestHeaderCount`.
-    const MAX_REQUEST_HEADER_COUNT: usize = 100;
     // `RequestHeadersTimeout`, covering the request line and every header - it
     // starts at the request's first byte, not before.
     const REQUEST_HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -683,6 +681,19 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 struct TrailerBudget {
     bytes: usize,
     fields: usize,
+    field_limit: usize,
+}
+
+/// Kestrel's `MaxRequestHeaderCount`: every request header field counts
+/// against it and the request trailer fields continue the same count
+/// (`HttpProtocol.IncrementRequestHeadersCount`, called from `OnHeader` and
+/// `OnTrailer`).
+pub(crate) const MAX_REQUEST_HEADER_COUNT: usize = 100;
+
+/// The trailer budget left by a request that already carried `headers`: what
+/// remains of `MaxRequestHeaderCount`.
+pub(crate) fn trailer_fields_left(headers: &[(String, String)]) -> usize {
+    MAX_REQUEST_HEADER_COUNT.saturating_sub(headers.len())
 }
 
 impl TrailerBudget {
@@ -690,13 +701,24 @@ impl TrailerBudget {
         TrailerBudget {
             bytes: 0,
             fields: 0,
+            field_limit: MAX_REQUEST_HEADER_COUNT,
+        }
+    }
+
+    /// The section shares the request-header count, so only the remainder is
+    /// left for trailers.
+    fn with_fields(fields_left: usize) -> Self {
+        TrailerBudget {
+            bytes: 0,
+            fields: 0,
+            field_limit: fields_left,
         }
     }
 
     fn accept(&mut self, line_len: usize) -> bool {
         self.bytes += line_len + 2;
         self.fields += 1;
-        self.bytes <= 32 * 1024 && self.fields <= 100
+        self.bytes <= 32 * 1024 && self.fields <= self.field_limit
     }
 }
 
@@ -804,6 +826,7 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
     reader: &mut R,
     writer: &mut W,
     framing: BodyFraming,
+    trailer_fields_left: usize,
     idle: std::time::Duration,
 ) -> Result<(), PumpFailure> {
     match framing {
@@ -835,8 +858,8 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                 if size == 0 {
                     // Trailer section: consumed and dropped (YARP never
                     // forwards request trailers); only the empty line is sent.
-                    // The section is bounded by Kestrel's header limits.
-                    let mut budget = TrailerBudget::new();
+                    // The section continues Kestrel's request-header count.
+                    let mut budget = TrailerBudget::with_fields(trailer_fields_left);
                     loop {
                         let line = pump_read_chunk_line(reader, idle).await?;
                         if line.is_empty() {
@@ -913,6 +936,7 @@ pub async fn read_chunked_body<R: AsyncReadExt + Unpin>(reader: &mut R) -> Resul
 /// `TimedOut`/`ClientFailed`, which the forwarding legs answer as 504/400.
 pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
     reader: &mut R,
+    trailer_fields_left: usize,
     idle: std::time::Duration,
 ) -> Result<Vec<u8>, PumpFailure> {
     let mut body = Vec::new();
@@ -922,8 +946,9 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
         let size = parse_chunk_size_strict(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
         if size == 0 {
             // Consume the trailer section (or its empty terminator) under
-            // Kestrel's header limits.
-            let mut budget = TrailerBudget::new();
+            // Kestrel's header limits; the section continues the request's own
+            // header count.
+            let mut budget = TrailerBudget::with_fields(trailer_fields_left);
             loop {
                 let line = pump_read_chunk_line(reader, idle).await?;
                 if line.is_empty() {
@@ -5249,6 +5274,7 @@ mod tests {
             &mut server,
             &mut sink,
             BodyFraming::Length(5),
+            100,
             std::time::Duration::from_millis(50),
         )
         .await
@@ -5280,6 +5306,7 @@ mod tests {
             &mut server,
             &mut sink,
             BodyFraming::Chunked,
+            100,
             std::time::Duration::from_millis(50),
         )
         .await
@@ -5298,6 +5325,7 @@ mod tests {
             &mut raw,
             &mut sink,
             BodyFraming::Length(5),
+            100,
             std::time::Duration::from_secs(1),
         )
         .await
@@ -5310,6 +5338,7 @@ mod tests {
             &mut raw,
             &mut sink,
             BodyFraming::Chunked,
+            100,
             std::time::Duration::from_secs(1),
         )
         .await
@@ -5336,10 +5365,48 @@ mod tests {
             &mut reader,
             &mut sink,
             BodyFraming::Chunked,
+            100,
             std::time::Duration::from_secs(1),
         )
         .await
         .unwrap_err();
+        assert_eq!(error, PumpFailure::ClientFailed);
+    }
+
+    /// The trailer section continues the request's own header count: with
+    /// `MaxRequestHeaderCount` at 100, N request headers leave 100 - N fields
+    /// for trailers (`HttpProtocol.OnTrailer` shares `OnHeader`'s counter).
+    #[tokio::test]
+    async fn the_trailer_section_shares_the_header_count_budget() {
+        let mut raw: &[u8] = b"0\r\nA: 1\r\nB: 2\r\n\r\n";
+        let mut sink: Vec<u8> = Vec::new();
+        pump_request_body_checked(
+            &mut raw,
+            &mut sink,
+            BodyFraming::Chunked,
+            2,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        let mut raw: &[u8] = b"0\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_request_body_checked(
+            &mut raw,
+            &mut sink,
+            BodyFraming::Chunked,
+            2,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, PumpFailure::ClientFailed);
+        // The same remainder reaches the HTTP/1.0 buffering reader.
+        let mut raw: &[u8] = b"0\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+        let error = read_chunked_body_checked(&mut raw, 2, std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err();
         assert_eq!(error, PumpFailure::ClientFailed);
     }
 
@@ -5354,6 +5421,7 @@ mod tests {
             &mut raw,
             &mut sink,
             BodyFraming::Length(5),
+            100,
             std::time::Duration::from_secs(1),
         )
         .await
@@ -5366,6 +5434,7 @@ mod tests {
             &mut raw,
             &mut sink,
             BodyFraming::Chunked,
+            100,
             std::time::Duration::from_secs(1),
         )
         .await
@@ -5379,6 +5448,7 @@ mod tests {
             &mut raw,
             &mut writer,
             BodyFraming::Length(5),
+            100,
             std::time::Duration::from_secs(1),
         )
         .await
@@ -5391,22 +5461,23 @@ mod tests {
     #[tokio::test]
     async fn the_checked_chunked_buffer_classifies_failures() {
         let mut raw: &[u8] = b"5\r\nhello\r\n0\r\nT: 1\r\n\r\n";
-        let body = read_chunked_body_checked(&mut raw, std::time::Duration::from_secs(1))
+        let body = read_chunked_body_checked(&mut raw, 100, std::time::Duration::from_secs(1))
             .await
             .unwrap();
         assert_eq!(body, b"hello");
 
         let mut raw: &[u8] = b"zz\r\n";
-        let error = read_chunked_body_checked(&mut raw, std::time::Duration::from_secs(1))
+        let error = read_chunked_body_checked(&mut raw, 100, std::time::Duration::from_secs(1))
             .await
             .unwrap_err();
         assert_eq!(error, PumpFailure::ClientFailed);
 
         let (mut client, mut server) = tokio::io::duplex(64);
         client.write_all(b"5\r\nhe").await.unwrap();
-        let error = read_chunked_body_checked(&mut server, std::time::Duration::from_millis(50))
-            .await
-            .unwrap_err();
+        let error =
+            read_chunked_body_checked(&mut server, 100, std::time::Duration::from_millis(50))
+                .await
+                .unwrap_err();
         assert_eq!(error, PumpFailure::ClientTimedOut);
         drop(client);
     }
