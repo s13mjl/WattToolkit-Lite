@@ -1118,8 +1118,74 @@ async fn handle_h2_websocket(
         return Ok(());
     }
     // The origin declined the upgrade: relay the ordinary response, exactly
-    // like a non-upgrade h2 request.
-    match send_h2_response_head(&mut respond, &head, "GET").await {
+    // like a non-upgrade h2 request. The client-facing request method stays
+    // CONNECT, so Kestrel's destination rules see it: the header copy failures
+    // answer 502 with the forwarder text, and a CONNECT 2xx suppresses any
+    // `Content-Length` (a nonzero one is rejected instead of relayed).
+    if let Some(message) = http1::response_head_rejection(&head) {
+        task.abort();
+        rt.send_log(format!(
+            "[MITM:h2] CONNECT {host} response head rejected: {message}"
+        ));
+        let _ = send_h2_forwarder_error(
+            &mut respond,
+            502,
+            http1::ForwarderError::ResponseHeaders,
+            &message,
+            false,
+        )
+        .await;
+        return Ok(());
+    }
+    if http1::nonzero_content_length_on_connect_2xx(&head) {
+        task.abort();
+        let message = http1::header_not_allowed_on_response_message("Content-Length", head.status);
+        rt.send_log(format!(
+            "[MITM:h2] CONNECT {host} response head rejected: {message}"
+        ));
+        let _ = send_h2_forwarder_error(
+            &mut respond,
+            502,
+            http1::ForwarderError::ResponseBody,
+            &message,
+            false,
+        )
+        .await;
+        return Ok(());
+    }
+    if http1::nonzero_content_length_on_205(&head) {
+        task.abort();
+        rt.send_log(format!(
+            "[MITM:h2] CONNECT {host} response head rejected: {0}",
+            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE
+        ));
+        let _ = send_h2_forwarder_error(
+            &mut respond,
+            502,
+            http1::ForwarderError::ResponseBody,
+            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
+            false,
+        )
+        .await;
+        return Ok(());
+    }
+    if http1::nonzero_content_length_on_1xx_or_204(&head) {
+        task.abort();
+        let message = http1::header_not_allowed_on_response_message("Content-Length", head.status);
+        rt.send_log(format!(
+            "[MITM:h2] CONNECT {host} response head rejected: {message}"
+        ));
+        let _ = send_h2_forwarder_error(
+            &mut respond,
+            502,
+            http1::ForwarderError::ResponseBody,
+            &message,
+            false,
+        )
+        .await;
+        return Ok(());
+    }
+    match send_h2_response_head(&mut respond, &head, "CONNECT").await {
         Ok(Some(send)) => {
             let mut writer = H2StreamWriter {
                 head_skipped: false,
@@ -1286,6 +1352,11 @@ async fn send_h2_response_head(
             http::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|e| e.to_string())?;
         builder = builder.header(name.as_str(), value);
     }
+    let head_request = method.eq_ignore_ascii_case("HEAD");
+    // `CanIncludeResponseContentLengthHeader` is false for a CONNECT answer in
+    // the 2xx range: the declined-upgrade relay of the h2 WebSocket flow is the
+    // only caller that can carry such a status here.
+    let connect_2xx = method.eq_ignore_ascii_case("CONNECT") && (200..300).contains(&head.status);
     let mut has_content_length = false;
     if let Some(cl) = content_length {
         // `HttpTransformer`: copy the origin's `Content-Length`, dropping only a
@@ -1295,7 +1366,8 @@ async fn send_h2_response_head(
         // auto-set below re-adds the zero Kestrel requires (HEAD keeps its
         // declared length, as no body follows anyway).
         if !(http1::drops_zero_content_length(head.status) && http1::content_length_is_zero(&cl))
-            && !(head.status == 205 && !method.eq_ignore_ascii_case("HEAD"))
+            && !(head.status == 205 && !head_request)
+            && !connect_2xx
         {
             builder = builder.header("content-length", cl);
             has_content_length = true;
@@ -1304,9 +1376,10 @@ async fn send_h2_response_head(
     // Kestrel's `ProduceStart` auto-sets a zero length for a 205 response that
     // completed without a body and without a length (the transform above just
     // dropped the origin's zero), except for HEAD (`CanAutoSet...` requires a
-    // non-HEAD method). The rule lives in the shared `HttpProtocol`, so it
-    // applies to HTTP/2 exactly as it does to HTTP/1.1.
-    if head.status == 205 && !has_content_length && !method.eq_ignore_ascii_case("HEAD") {
+    // non-HEAD method) and for CONNECT 2xx (`CanInclude...` is false). The rule
+    // lives in the shared `HttpProtocol`, so it applies to HTTP/2 exactly as it
+    // does to HTTP/1.1.
+    if head.status == 205 && !has_content_length && !head_request && !connect_2xx {
         builder = builder.header("content-length", "0");
     }
     if !head

@@ -3912,6 +3912,28 @@ pub fn nonzero_content_length_on_1xx_or_204(head: &ResponseHead) -> bool {
         .is_some_and(|len| len > 0)
 }
 
+/// `CanIncludeResponseContentLengthHeader` also returns false for a CONNECT
+/// answer in the 2xx range (an established tunnel must not advertise a
+/// length). Only the h2 WebSocket declined-upgrade relay can surface such a
+/// status: the upgrade answers (101 / h2 200) never reach it.
+pub fn nonzero_content_length_on_connect_2xx(head: &ResponseHead) -> bool {
+    if !(200..300).contains(&head.status) {
+        return false;
+    }
+    if head
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+    {
+        return false;
+    }
+    head.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .is_some_and(|len| len > 0)
+}
+
 /// `RejectNonzeroContentLengthOn205Response`: a 205 whose copied
 /// `Content-Length` is nonzero fails in Kestrel's `ProduceStart`, whatever the
 /// method. YARP drops the length when a transfer coding is present, so only a
@@ -5901,6 +5923,25 @@ mod tests {
         assert!(!nonzero_content_length_on_205(&coded));
         let other = response_head(200, &[("Content-Length", "5")]);
         assert!(!nonzero_content_length_on_205(&other));
+    }
+
+    /// A CONNECT answer in the 2xx range may not advertise a length at all;
+    /// only the h2 WebSocket declined-upgrade relay can surface one.
+    #[test]
+    fn a_nonzero_connect_2xx_length_is_rejected_like_kestrel() {
+        let five = response_head(204, &[("Content-Length", "5")]);
+        assert!(nonzero_content_length_on_connect_2xx(&five));
+        let zero = response_head(204, &[("Content-Length", "0")]);
+        assert!(!nonzero_content_length_on_connect_2xx(&zero));
+        let coded = response_head(
+            204,
+            &[("Content-Length", "5"), ("Transfer-Encoding", "gzip")],
+        );
+        assert!(!nonzero_content_length_on_connect_2xx(&coded));
+        let declined = response_head(404, &[("Content-Length", "5")]);
+        assert!(!nonzero_content_length_on_connect_2xx(&declined));
+        let upgrade = response_head(101, &[("Content-Length", "5")]);
+        assert!(!nonzero_content_length_on_connect_2xx(&upgrade));
     }
 
     /// Kestrel's other non-body rule: 1xx and 204 cannot include a nonzero
