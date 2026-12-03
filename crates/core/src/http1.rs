@@ -2622,6 +2622,43 @@ fn transfer_coding_has_chunked(headers: &[(String, String)]) -> bool {
         .any(|token| token.eq_ignore_ascii_case("chunked"))
 }
 
+/// The `Content-Length` value SocketsHttpHandler's receive path frames a
+/// response with: `HttpContentHeaders.ContentLength` runs the first raw value
+/// through `Int64NumberHeaderParser`. Only the first value ever parses - the
+/// parser has `supportsMultipleValues: false`, so every later stored value is
+/// an `InvalidValue` - and `GetSingleParsedValue` yields the parsed number only
+/// when that first parse succeeded. The grammar is `GetNumberLength` (an ASCII
+/// digit run of 1..=19 chars), `long.TryParse` with `NumberStyles.None`
+/// (digits only, invariant, no sign or whitespace) and then a trailing run of
+/// spaces/tabs only: a comma or any other trailing character (including
+/// RFC 7230's `5, 5` list form) invalidates the value. An invalid or absent
+/// length leaves the body close-delimited.
+pub(crate) fn receive_content_length(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let len = i - start;
+    if !(1..=19).contains(&len) {
+        return None;
+    }
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    value[start..start + len]
+        .parse::<i64>()
+        .ok()
+        .map(|v| v as u64)
+}
+
 /// Whether the response body carries its own length - `Content-Length`,
 /// chunked, or no body at all - so a relay can know where it ends without the
 /// connection closing. Only such a response may keep the client connection, and
@@ -2898,7 +2935,8 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .and_then(|(_, v)| v.trim().parse().ok());
+        .and_then(|(_, v)| receive_content_length(v))
+        .and_then(|len| usize::try_from(len).ok());
     let chunked = transfer_coding_has_chunked(&head.headers);
     // YARP strips the upstream `Connection` header before the response reaches
     // the client; Kestrel then writes the connection headers from the *client's*
@@ -5851,6 +5889,52 @@ mod tests {
         assert!(response_is_framed(&gzip_last, "GET"));
         let chunked_last = response_head(200, &[("Transfer-Encoding", "gzip, chunked")]);
         assert!(response_is_framed(&chunked_last, "GET"));
+    }
+
+    #[test]
+    fn the_receive_content_length_grammar_is_the_int64_header_parser() {
+        // `GetNumberLength` + `long.TryParse(NumberStyles.None)` + trailing OWS.
+        assert_eq!(receive_content_length("5"), Some(5));
+        assert_eq!(receive_content_length(" 5\t"), Some(5));
+        assert_eq!(receive_content_length("000005"), Some(5));
+        assert_eq!(
+            receive_content_length("9223372036854775807"),
+            Some(i64::MAX as u64)
+        );
+        // A sign is `NumberStyles.None`-invalid, unlike Rust's `i64` parser.
+        assert_eq!(receive_content_length("+5"), None);
+        assert_eq!(receive_content_length("-5"), None);
+        // The 19-character prefix cap rejects any 20-digit run, even zeros.
+        assert_eq!(receive_content_length("00000000000000000005"), None);
+        assert_eq!(receive_content_length("99999999999999999999"), None);
+        assert_eq!(receive_content_length("9223372036854775808"), None);
+        // `supportsMultipleValues: false`: a comma or interior text is invalid.
+        assert_eq!(receive_content_length("5, 5"), None);
+        assert_eq!(receive_content_length("5 5"), None);
+        assert_eq!(receive_content_length("5a"), None);
+        assert_eq!(receive_content_length(""), None);
+        assert_eq!(receive_content_length(" \t"), None);
+        // Only the first stored value is ever parsed; the second one is
+        // recorded as an `InvalidValue` and contributes nothing either way.
+        let first_valid = response_head(200, &[("Content-Length", "5"), ("Content-Length", "6")]);
+        assert_eq!(
+            first_valid
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+                .and_then(|(_, v)| receive_content_length(v)),
+            Some(5)
+        );
+        let first_invalid =
+            response_head(200, &[("Content-Length", "abc"), ("Content-Length", "6")]);
+        assert_eq!(
+            first_invalid
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+                .and_then(|(_, v)| receive_content_length(v)),
+            None
+        );
     }
 
     /// An origin `Connection: close` keeps its connection out of the pool even
