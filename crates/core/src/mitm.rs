@@ -7421,6 +7421,42 @@ mod tests {
         );
     }
 
+    /// A truncated origin body on an h2 stream cannot change the started
+    /// status either: the arrived bytes and `HandleErrorAsync`'s text ride the
+    /// DATA stream, which then ends normally (no reset).
+    #[tokio::test]
+    async fn an_h2_truncated_body_gets_the_responsebody_text_as_data() {
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/x")
+            .body(())
+            .unwrap();
+        let (response_fut, _body_send) = send.send_request(request, true).unwrap();
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&received),
+            "helloResponseBody:The response ended prematurely."
+        );
+        assert!(body.trailers().await.unwrap().is_none());
+    }
+
     /// The destination header copy rejects Kestrel's non-body lengths before
     /// the h2 stream sees them: a nonzero `Content-Length` on 1xx/204 and on
     /// 205 answers 502 with `HandleErrorAsync`'s text (500, bodyless, for a
