@@ -3642,6 +3642,7 @@ mod tests {
         task.await.unwrap().unwrap();
         upstream_task.await.unwrap();
     }
+
     /// `CreateRequestMessageAsync`'s header copy rejects a non-token header
     /// name before any dial: `RequestCreation` carrying FormatException's text.
     #[tokio::test]
