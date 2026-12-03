@@ -1861,9 +1861,18 @@ pub fn reason_phrase(reason: &str, status: u16) -> String {
     } else {
         reason
     };
+    // `Encoding.ASCII` replaces every UTF-16 code unit above 0x7F with '?', so
+    // an astral character becomes two question marks; the substitution runs
+    // over `encode_utf16`, not Unicode scalars.
     reason
-        .chars()
-        .map(|c| if c.is_ascii() { c } else { '?' })
+        .encode_utf16()
+        .map(|unit| {
+            if unit <= 0x7f {
+                unit as u8 as char
+            } else {
+                '?'
+            }
+        })
         .collect()
 }
 
@@ -5839,6 +5848,7 @@ mod tests {
         assert_eq!(reason_phrase("Very Custom", 200), "Very Custom");
         assert_eq!(reason_phrase("café", 200), "caf?");
         assert_eq!(reason_phrase("中", 200), "?");
+        assert_eq!(reason_phrase("😀", 200), "??");
     }
 
     #[tokio::test]
