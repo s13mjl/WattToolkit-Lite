@@ -476,6 +476,24 @@ async fn handle_h2_request(
         let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
         headers.push((name.as_str().to_string(), value));
     }
+    // `ValidateHeaderContent` (the h2 header enumerator): a connection-specific
+    // field - `connection`, or `te` with any value other than the exact bytes
+    // `trailers` - is a *connection* error, as is an uppercase name byte; the
+    // accept loop turns the report into GOAWAY(PROTOCOL_ERROR).
+    for (name, value) in &headers {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            let _ = fail_tx.try_send(());
+            return Ok(());
+        }
+        if name == "connection" {
+            let _ = fail_tx.try_send(());
+            return Ok(());
+        }
+        if name == "te" && value.as_bytes() != b"trailers" {
+            let _ = fail_tx.try_send(());
+            return Ok(());
+        }
+    }
     // Every decoded header goes through Kestrel's `HttpRequestHeaders.Append`,
     // so a malformed or duplicated `Content-Length` aborts the header block
     // before any routing happens: the exception surfaces as a connection error
@@ -7476,6 +7494,58 @@ mod tests {
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.contains("5\r\nhello\r\n"), "{text}");
         assert!(text.ends_with(&expected), "{text}");
+    }
+
+    /// Kestrel's h2 `ValidateHeaderContent`: a `connection` header or a `te`
+    /// value other than the exact bytes `trailers` is a connection error
+    /// (GOAWAY), not a stream reset; `te: trailers` stays allowed.
+    #[tokio::test]
+    async fn connection_specific_h2_request_headers_close_the_connection() {
+        for (name, value) in [("connection", "keep-alive"), ("te", "gzip")] {
+            let root = crate::cert::test_root();
+            let agent = test_agent(None).await;
+            let (rt, _log_rx) =
+                test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+            let addr = test_mitm_listener(rt, 443).await;
+            let (mut send, _driver) = test_h2_client(&root, addr).await;
+            let request = http::Request::builder()
+                .method("GET")
+                .uri("https://upstream.test/x")
+                .header(name, value)
+                .body(())
+                .unwrap();
+            let (response, _) = send.send_request(request, true).unwrap();
+            assert!(
+                response.await.is_err(),
+                "the connection must close for {name}: {value}"
+            );
+        }
+
+        // `te: trailers` is the one allowed value and keeps the request going.
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/x")
+            .header("te", "trailers")
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(received.as_slice(), b"ok");
     }
 
     /// A truncated origin body on an h2 stream cannot change the started
