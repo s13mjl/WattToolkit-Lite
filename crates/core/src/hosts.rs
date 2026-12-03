@@ -708,7 +708,7 @@ mod tests {
     #[test]
     fn a_tab_separated_mapping_is_left_untouched() {
         let path = temp_hosts();
-        let tabbed = "1.2.3.4" + "\t" + "example.com";
+        let tabbed = "1.2.3.4\texample.com";
         write_hosts_at(&path, &format!("{tabbed}\r\n")).unwrap();
         update_hosts_at(
             &path,
@@ -733,7 +733,10 @@ mod tests {
         )
         .unwrap();
         let updated = read_hosts_at(&path).unwrap();
-        assert!(updated.contains("Microsoft HOSTS file"), "{updated}");
+        assert!(
+            updated.contains("HOSTS file used by Microsoft"),
+            "{updated}"
+        );
         assert!(updated.contains(MARK_START), "{updated}");
         let _ = std::fs::remove_file(&path);
     }
