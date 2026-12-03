@@ -6248,8 +6248,10 @@ where
     // `Expect: 100-continue` is forwarded like YARP does, and the upstream leg
     // waits as long as `SocketsHttpHandler.Expect100ContinueTimeout` (1 s) for
     // the origin's interim reply before it starts the body. A final response
-    // that arrives first means the origin rejected the request without reading
-    // it: the body stays unsent and both connections are closed.
+    // that arrives first follows `HttpConnection.ProcessResponse`: the body
+    // is still sent unless the status is >= 300 for a body whose size is
+    // unknown or above 1024 bytes (a 401 NTLM/Negotiate challenge excepted),
+    // in which case it stays unsent and both connections are closed.
     // YARP's `ActivityTimeout` runs from `SendAsync`: a copied body resets it,
     // so the head keeps the full window; a bodyless request has spent its dial
     // time against the same 100 s.
@@ -6264,6 +6266,13 @@ where
     // 100 Continue and any skipped informational response - are spent before
     // the final head and its trailers.
     let mut gate_charged = 0usize;
+    // A final response that the payload still goes out with: status < 300, a
+    // known length within the 1024-byte threshold, or a session challenge.
+    let mut early_final_send = false;
+    let known_length = match framing {
+        Some(http1::BodyFraming::Length(n)) => Some(n),
+        _ => None,
+    };
     if http1::expects_continue(&outbound) && http1::framing_has_body(framing) {
         let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
         loop {
@@ -6301,13 +6310,14 @@ where
                     }
                     let mut head = head;
                     head.wire_len = gate_charged;
+                    early_final_send = http1::early_final_send_body(&head, known_length);
                     early_head = Some(head);
                     break;
                 }
             }
         }
     }
-    let body_sent = early_head.is_none() && early_error.is_none();
+    let body_sent = early_error.is_none() && (early_head.is_none() || early_final_send);
     // Kestrel writes the interim reply when the application starts reading the
     // body, i.e. after the origin's 100 or the 1 s window; an early final
     // response (handled above) never gets one.

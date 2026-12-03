@@ -1904,8 +1904,10 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // `Expect: 100-continue` is forwarded like YARP does, and the upstream leg
     // waits as long as `SocketsHttpHandler.Expect100ContinueTimeout` (1 s) for
     // the origin's interim reply before it starts the body. A final response
-    // that arrives first means the origin rejected the request without reading
-    // it: the body stays unsent and the caller closes both connections.
+    // that arrives first follows `HttpConnection.ProcessResponse`: the body
+    // is still sent unless the status is >= 300 for a body whose size is
+    // unknown or above 1024 bytes (a 401 NTLM/Negotiate challenge excepted),
+    // in which case it stays unsent and the caller closes both connections.
     // A head that was split by the window's timeout is resumed from these
     // carried bytes instead of being restarted mid-line.
     let mut head_carry: Vec<u8> = Vec::new();
@@ -1913,6 +1915,14 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // 100 Continue and any skipped informational response - are spent before
     // the final head and its trailers.
     let mut gate_charged = 0usize;
+    // Set when the gate saw a final response that the payload still goes out
+    // with (status < 300, a known length within 1024 bytes, or a session
+    // challenge); the body is pumped and this head answers.
+    let mut early_head: Option<http1::ResponseHead> = None;
+    let known_length = match framing {
+        Some(http1::BodyFraming::Length(n)) => Some(n),
+        _ => None,
+    };
     if http1::expects_continue(req) && http1::framing_has_body(framing) {
         let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
         loop {
@@ -1949,6 +1959,10 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                     }
                     let mut head = head;
                     head.wire_len = gate_charged;
+                    if http1::early_final_send_body(&head, known_length) {
+                        early_head = Some(head);
+                        break;
+                    }
                     return Ok((head, false));
                 }
             }
@@ -1956,8 +1970,8 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     }
     // Kestrel sends the client's interim reply when the application starts
     // reading the request body: YARP reads it only after the origin answered
-    // 100 or the 1 s window expired (an early final response returned above,
-    // and then no 100 is sent).
+    // 100 or the 1 s window expired. A final response that cancelled the
+    // payload returned above and never reaches this point.
     if client_continue {
         let interim = async {
             client
@@ -2051,6 +2065,9 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         });
     }
     let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
+    if let Some(head) = early_head {
+        return Ok((head, true));
+    }
     match http1::read_response_head_checked_into_after(
         stream,
         head_budget,
@@ -5681,12 +5698,12 @@ mod tests {
         );
         assert_eq!(&body, b"hello");
     }
-    /// A final response inside the expect window is relayed with the body left
-    /// unsent: `SocketsHttpHandler` starts the content only after the origin's
-    /// interim reply or its 1 s wait, and both connections close because the
-    /// client body was never consumed.
+    /// A final response inside the expect window still receives the payload
+    /// when `HttpConnection.ProcessResponse` would send it - here a 401 with a
+    /// 5-byte request body, below the 1024-byte threshold - so the origin reads
+    /// the content and the client sees the interim reply before the answer.
     #[tokio::test]
-    async fn an_early_final_response_skips_the_expect_body() {
+    async fn an_early_final_response_keeps_a_small_expect_body() {
         let root = crate::cert::test_root();
         let cfg = test_tls_server_config();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5705,13 +5722,11 @@ mod tests {
                     break;
                 }
             }
-            // Reject without reading the content, like an origin that checks
+            // Answer before reading the content, like an origin that checks
             // the request line and headers first.
-            tls.write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
+            tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
             let mut body = [0u8; 5];
             let read =
                 tokio::time::timeout(std::time::Duration::from_millis(500), tls.read(&mut body))
@@ -5731,7 +5746,64 @@ mod tests {
         .unwrap();
         let answer = read_until(&mut tls, None).await;
         let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("HTTP/1.1 100 Continue\r\n"), "{text}");
         assert!(text.contains("HTTP/1.1 401 Unauthorized\r\n"), "{text}");
+        assert!(!text.contains("Connection: close"), "{text}");
+        let (head, body_read) = seen.await.unwrap();
+        assert!(
+            head.to_lowercase().contains("expect: 100-continue"),
+            "{head}"
+        );
+        assert!(
+            matches!(body_read, Ok(Ok(5))),
+            "the small body must be sent: {body_read:?}"
+        );
+    }
+
+    /// An unknown-size body is cancelled when the early final response is an
+    /// error: nothing is sent, the client sees the answer, and the connection
+    /// closes because the request body was never consumed.
+    #[tokio::test]
+    async fn an_early_final_error_cancels_an_unknown_length_expect_body() {
+        let root = crate::cert::test_root();
+        let cfg = test_tls_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(cfg)
+                .accept(sock)
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            tls.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let mut body = [0u8; 5];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_millis(500), tls.read(&mut body))
+                    .await;
+            (String::from_utf8_lossy(&head).to_string(), read)
+        });
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let connector = test_client(&root);
+
+        let mut tls = connect_test_client(&connector, addr).await;
+        let request = "POST /upload HTTP/1.1\r\nHost: upstream.test\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.contains("HTTP/1.1 403 Forbidden\r\n"), "{text}");
+        assert!(!text.contains("100 Continue"), "{text}");
         assert!(text.contains("Connection: close"), "{text}");
         let (head, body_read) = seen.await.unwrap();
         assert!(

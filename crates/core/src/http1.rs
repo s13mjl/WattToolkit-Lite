@@ -1870,6 +1870,42 @@ pub(crate) fn expects_continue(req: &HttpRequest) -> bool {
         .is_some_and(|(_, value)| value.eq_ignore_ascii_case("100-continue"))
 }
 
+/// `HttpConnection.ProcessResponse`'s rule for a final response that arrives
+/// inside the `Expect: 100-continue` window: the payload still goes out -
+/// whatever the status below 300, a request whose known length fits the
+/// 1024-byte threshold, or a 401 session challenge - and only a `>= 300`
+/// answer to an unknown or larger body cancels it.
+pub fn early_final_send_body(head: &ResponseHead, content_length: Option<u64>) -> bool {
+    if head.status < 300 {
+        return true;
+    }
+    if is_session_authentication_challenge(head) {
+        return true;
+    }
+    matches!(content_length, Some(len) if len <= 1024)
+}
+
+/// `AuthenticationHelper.IsSessionAuthenticationChallenge`: a 401 whose
+/// `WWW-Authenticate` offers the NTLM or Negotiate scheme.
+fn is_session_authentication_challenge(head: &ResponseHead) -> bool {
+    if head.status != 401 {
+        return false;
+    }
+    head.headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("WWW-Authenticate"))
+        .any(|(_, value)| {
+            value.split(',').any(|challenge| {
+                let scheme = challenge
+                    .trim_start()
+                    .split(|c: char| c == ' ' || c == '\t')
+                    .next()
+                    .unwrap_or("");
+                scheme.eq_ignore_ascii_case("NTLM") || scheme.eq_ignore_ascii_case("Negotiate")
+            })
+        })
+}
+
 /// `FormatException` text .NET raises for a header name that is not an RFC
 /// token, when YARP copies the request headers onto the outgoing message.
 pub const INVALID_HEADER_NAME_MESSAGE: &str = "The header name format is invalid.";
@@ -5086,6 +5122,31 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error, HeadError::TooLarge);
+    }
+
+    /// `HttpConnection.ProcessResponse` keeps sending the payload for a final
+    /// response below 300, a known length within the 1024-byte threshold, or a
+    /// 401 NTLM/Negotiate challenge; only a >= 300 answer to an unknown or
+    /// larger body cancels it.
+    #[test]
+    fn an_early_final_response_keeps_the_payload_by_the_httpclient_rule() {
+        assert!(early_final_send_body(&response_head(200, &[]), None));
+        assert!(early_final_send_body(&response_head(301, &[]), Some(1024)));
+        assert!(!early_final_send_body(&response_head(301, &[]), Some(1025)));
+        assert!(!early_final_send_body(&response_head(301, &[]), None));
+        assert!(!early_final_send_body(&response_head(401, &[]), None));
+        assert!(early_final_send_body(
+            &response_head(401, &[("WWW-Authenticate", "NTLM")]),
+            None
+        ));
+        assert!(early_final_send_body(
+            &response_head(401, &[("WWW-Authenticate", "Basic realm=\"a\", Negotiate")]),
+            None
+        ));
+        assert!(!early_final_send_body(
+            &response_head(407, &[("Proxy-Authenticate", "Negotiate")]),
+            None
+        ));
     }
 
     /// A plain `Content-Length` body is copied byte for byte.
