@@ -2939,12 +2939,17 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // close-delimits it (TE stripped, connection closes).
     let chunked_for_10 = client.is_some() && http10 && chunked;
     let chunk_unframed = client.is_some() && !framed && !http10 && !discard_205;
+    // A zero length behind a non-chunked coding finishes as `Content-Length: 0`
+    // (Kestrel never starts chunking an empty body), which also keeps an
+    // HTTP/1.0 answer alive when the client asked to stay.
+    let zero_length_coding =
+        transfer_encoding && !chunked && content_length == Some(0) && !bodyless && !discard_205;
     let keep_alive = if discard_205 {
         false
     } else {
         match client {
             Some(_) if client_close => false,
-            Some(_) => (framed && !chunked_for_10) || chunk_unframed,
+            Some(_) => (framed && !chunked_for_10) || chunk_unframed || zero_length_coding,
             None => framed,
         }
     };
@@ -2988,13 +2993,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // A zero length behind a (non-chunked) transfer coding: Kestrel never
     // starts chunking an empty body - it appends `Content-Length: 0` when the
     // response completes without a byte.
-    if keep_content_length.is_none()
-        && !bodyless
-        && !discard_205
-        && transfer_encoding
-        && !chunked
-        && content_length == Some(0)
-    {
+    if keep_content_length.is_none() && zero_length_coding {
         keep_content_length = Some("0");
     }
     if let Some(value) = keep_content_length {
@@ -3020,8 +3019,6 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             // Kestrel writes its own canonical coding; the origin's header is
             // excluded from the copy (YARP's `_headersToExclude`).
             let chunk_framed = chunk_unframed || (chunked && !bodyless && !chunked_for_10);
-            let zero_length_coding =
-                transfer_encoding && !chunked && content_length == Some(0) && !bodyless;
             if chunk_framed && !zero_length_coding {
                 out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
             }
@@ -5919,6 +5916,30 @@ mod tests {
         let text = String::from_utf8_lossy(&writer);
         assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
         assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+
+        // HTTP/1.0: the same `Content-Length: 0` answer keeps the connection
+        // when the client asked to stay, exactly like Kestrel's own output.
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &zero, "GET", true, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(text.contains("\r\nConnection: keep-alive\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &zero, "GET", true, true)
+                .await
+                .unwrap();
+        assert!(!keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
     }
 
     /// A bodyless status never carries chunk framing, even if the origin sent a
