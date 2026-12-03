@@ -1579,6 +1579,29 @@ mod tests {
         let both = vec!["githubusercontent.com;*.githubusercontent.com".to_string()];
         assert!(is_accelerated("avatars.githubusercontent.com", &both));
     }
+    /// An absolute target's authority follows `Uri`: the scheme's default port
+    /// fills in when none is written, and a bracketed IPv6 literal lands as the
+    /// bare host.
+    #[test]
+    fn absolute_targets_take_the_scheme_default_port() {
+        assert_eq!(
+            absolute_host_port("example.com", 80),
+            Some(("example.com".to_string(), 80))
+        );
+        assert_eq!(
+            absolute_host_port("example.com:8080", 80),
+            Some(("example.com".to_string(), 8080))
+        );
+        assert_eq!(
+            absolute_host_port("[::1]", 443),
+            Some(("::1".to_string(), 443))
+        );
+        assert_eq!(
+            absolute_host_port("[::1]:8443", 443),
+            Some(("::1".to_string(), 8443))
+        );
+    }
+
     /// `TunnelMiddleware` reads the CONNECT authority back out of the
     /// `HostString` the proxy middleware stored: `Host` is `GetParts`' host
     /// half (brackets kept, a bare multi-colon value wrapped whole) and `Port`
@@ -5240,6 +5263,32 @@ fn connect_authority_port(port: &str) -> Option<u32> {
         .map(|value| value as u32)
 }
 
+/// Split an absolute target's `host[:port]` component, falling back to
+/// `default_port` when no port is present. The scheme decides the default - an
+/// `http://host/path` request without an explicit port must reach port 80, not
+/// 443. IPv6 literals are accepted in their bracketed URL form (`[::1]:8080`)
+/// and land without the brackets, which is `Uri.Host`.
+fn absolute_host_port(target: &str, default_port: u16) -> Option<(String, u16)> {
+    let t = target.trim().trim_end_matches('/');
+    if let Some(rest) = t.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = rest[..end].to_string();
+        let after = &rest[end + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.trim().parse().ok()?,
+            None if after.is_empty() => default_port,
+            None => return None,
+        };
+        return Some((host, port));
+    }
+    match t.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            Some((host.to_string(), port.parse().ok()?))
+        }
+        _ => Some((t.to_string(), default_port)),
+    }
+}
+
 /// Serve the PAC file.
 ///
 /// The PROXY host in the PAC mirrors the original
@@ -5384,7 +5433,7 @@ async fn handle_http_body(
     // https:// absolute target is port 443. The old default of 443 made every
     // portless plain-HTTP proxy request dial the TLS port and fail.
     let default_port = if is_plain_http(uri) { 80 } else { 443 };
-    let (mut host, mut port) = parse_host_port_default(&hostpart, default_port)
+    let (mut host, mut port) = absolute_host_port(&hostpart, default_port)
         .unwrap_or_else(|| (hostpart.clone(), default_port));
     // `Uri.LocalPath` is "/" when the URL has no path, but its raw query span
     // still follows it: `http://host?x=1` forwards as `/?x=1`. The fragment is
