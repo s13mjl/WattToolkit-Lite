@@ -983,15 +983,26 @@ pub(crate) fn allow_private_network(req: &http1::HttpRequest) -> bool {
             .any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Request-Private-Network"))
 }
 
-/// `context.Response.Headers[...] = "true"`: replace whatever the origin answered
-/// with the one value the browser needs, and leave every other header alone.
+/// `context.Response.Headers[...] = "true"` presets the value *before* the
+/// forwarder runs; YARP's header copy then concatenates the origin's own
+/// values after it (`RequestUtilities.Concat(existing, incoming)`), and
+/// Kestrel writes every value on its own line. The wire therefore carries the
+/// preset `true` first, followed by whatever the origin answered.
 pub(crate) fn apply_private_network_header(head: &mut http1::ResponseHead, allowed: bool) {
     if !allowed {
         return;
     }
     const NAME: &str = "Access-Control-Allow-Private-Network";
-    head.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(NAME));
-    head.headers.push((NAME.to_string(), "true".to_string()));
+    if let Some(pos) = head
+        .headers
+        .iter()
+        .position(|(k, _)| k.eq_ignore_ascii_case(NAME))
+    {
+        head.headers
+            .insert(pos, (NAME.to_string(), "true".to_string()));
+    } else {
+        head.headers.push((NAME.to_string(), "true".to_string()));
+    }
 }
 
 /// True when the manifest accelerates this host.
@@ -2320,6 +2331,44 @@ mod tests {
             ),
             "GET http://h/b/c responded 302 in 0 ms"
         );
+    }
+
+    /// The middleware presets `true` before YARP's concatenating copy: the
+    /// preset line comes first and the origin's own value(s) follow.
+    #[test]
+    fn the_pna_preset_precedes_the_origin_values() {
+        let mut head = http1::ResponseHead {
+            status: 200,
+            reason: "OK".to_string(),
+            headers: vec![(
+                "Access-Control-Allow-Private-Network".to_string(),
+                "origin".to_string(),
+            )],
+            http10: false,
+            wire_len: 0,
+        };
+        apply_private_network_header(&mut head, true);
+        let values: Vec<&str> = head
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Private-Network"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(values, vec!["true", "origin"]);
+
+        // Without the preflight nothing is preset, and the origin value stays.
+        let mut head = http1::ResponseHead {
+            status: 200,
+            reason: "OK".to_string(),
+            headers: vec![(
+                "Access-Control-Allow-Private-Network".to_string(),
+                "origin".to_string(),
+            )],
+            http10: false,
+            wire_len: 0,
+        };
+        apply_private_network_header(&mut head, false);
+        assert_eq!(head.headers.len(), 1);
     }
 
     #[tokio::test]
