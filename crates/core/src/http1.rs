@@ -3559,21 +3559,29 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R, max: usize) -> Resul
 /// line ends at `\n` (an optional preceding `\r` is stripped) and is limited
 /// to 16 KiB.
 async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
+    // `TryReadNextChunkedLine`: the bytes through the terminating LF may not
+    // exceed 16384, and a buffer that reaches the limit without an LF is
+    // already too large (`net_http_chunk_too_large`).
     const MAX_CHUNK_LINE: usize = 16 * 1024;
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
+    let mut consumed = 0usize;
     loop {
         if read_body(reader, &mut byte).await? == 0 {
             return Err(());
         }
+        consumed += 1;
         if byte[0] == b'\n' {
+            if consumed > MAX_CHUNK_LINE {
+                return Err(());
+            }
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
             return Ok(line);
         }
         line.push(byte[0]);
-        if line.len() > MAX_CHUNK_LINE {
+        if consumed >= MAX_CHUNK_LINE {
             return Err(());
         }
     }
@@ -7034,6 +7042,36 @@ mod tests {
                 .find(|(k, _)| k.eq_ignore_ascii_case("X-A"))
                 .map(|(_, v)| v.as_str()),
             Some("one   two\x7f")
+        );
+    }
+
+    /// `TryReadNextChunkedLine` counts the terminating LF against the 16384
+    /// limit: 16384 bytes through the LF pass and one more fails, while a
+    /// buffer that reaches the limit without an LF fails just the same.
+    #[tokio::test]
+    async fn the_response_chunk_line_limit_counts_the_terminator() {
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        // CRLF size line: "1;" + fills, content 16382 + CRLF = 16384 bytes.
+        let mut body = Vec::new();
+        body.extend_from_slice(b"1;");
+        body.extend(std::iter::repeat(b'a').take(16380));
+        body.extend_from_slice(b"\r\nX\r\n0\r\n\r\n");
+        let mut reader = body.as_slice();
+        let mut out = Vec::new();
+        stream_response_body_decoded(&mut reader, &mut out, &head, "GET")
+            .await
+            .unwrap();
+        assert_eq!(&out, b"X");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"1;");
+        body.extend(std::iter::repeat(b'a').take(16381));
+        body.extend_from_slice(b"\r\nX\r\n0\r\n\r\n");
+        let mut reader = body.as_slice();
+        assert!(
+            stream_response_body_decoded(&mut reader, &mut Vec::new(), &head, "GET")
+                .await
+                .is_err()
         );
     }
 
