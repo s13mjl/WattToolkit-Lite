@@ -3441,9 +3441,14 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
         write_body(writer, format!("{size:x}\r\n").as_bytes())
             .await
             .map_err(|_| BodyRelayFailure::Canceled)?;
+        // Chunk data that ends early is the generic premature end; a canceled
+        // copy stays canceled (no text is appended to a dead connection).
         stream_exact_classified(reader, writer, size)
             .await
-            .map_err(|_| BodyRelayFailure::PrematureEof)?;
+            .map_err(|failure| match failure {
+                BodyRelayFailure::LengthShortfall(_) => BodyRelayFailure::PrematureEof,
+                other => other,
+            })?;
         let terminator = read_chunk_line_classified(reader).await?;
         if !terminator.is_empty() {
             return Err(BodyRelayFailure::ChunkTerminatorInvalid(
@@ -3499,9 +3504,14 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
             }
             return Ok(());
         }
+        // Chunk data that ends early is the generic premature end; a canceled
+        // copy stays canceled (no text is appended to a dead connection).
         stream_exact_classified(reader, writer, size)
             .await
-            .map_err(|_| BodyRelayFailure::PrematureEof)?;
+            .map_err(|failure| match failure {
+                BodyRelayFailure::LengthShortfall(_) => BodyRelayFailure::PrematureEof,
+                other => other,
+            })?;
         let terminator = read_chunk_line_classified(reader).await?;
         if !terminator.is_empty() {
             return Err(BodyRelayFailure::ChunkTerminatorInvalid(
