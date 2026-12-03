@@ -503,12 +503,35 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
         }
     }
-    // The accelerator's `HttpProxyMiddleware` parses CONNECT itself, ignores every
-    // header and hands the tunnel over without Kestrel's request pipeline, so an
-    // invalid Content-Length/Transfer-Encoding on a CONNECT is never validated
-    // there - the bytes after the head belong to the tunnel. Every other request
-    // is parsed by Kestrel, which rejects these shapes.
-    let framing = if method == "CONNECT" {
+    // Kestrel's pipeline rules for a CONNECT that reaches it
+    // (`EnsureHostHeaderExists` + `ValidateNonOriginHostHeader`): the Host is
+    // required on non-1.0, must be single, must equal the authority-form
+    // target verbatim, and must itself be well formed.
+    if is_connect && reject != HeadReject::ProxyBare {
+        if hosts > 1 || (hosts == 0 && !http10) {
+            write_reject(stream, "400 Bad Request").await;
+            return None;
+        }
+        if let Some((_, host_value)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
+        {
+            let target_text = String::from_utf8_lossy(target);
+            if host_value.as_str() != target_text.as_ref() || !is_valid_host_header(host_value) {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
+        }
+    }
+    // The accelerator's `HttpProxyMiddleware` parses the proxy port's *first*
+    // request itself and hands a CONNECT tunnel over without Kestrel's request
+    // pipeline, so on that path (`ProxyBare`) an invalid
+    // Content-Length/Transfer-Encoding on a CONNECT is never validated and the
+    // bytes after the head belong to the tunnel. Every other CONNECT - a later
+    // request on the same proxy connection, and every decrypted-leg request -
+    // is parsed by Kestrel like any other request: its framing headers are
+    // validated and a declared body is read (and drained after YARP's 502).
+    let framing = if is_connect && reject == HeadReject::ProxyBare {
         BodyFraming::None
     } else {
         match body_framing(&headers) {
@@ -6029,7 +6052,7 @@ mod tests {
     #[tokio::test]
     async fn a_connect_head_skips_the_host_pipeline_rules() {
         let (mut client, mut server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
         client
             .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
             .await
@@ -6040,7 +6063,7 @@ mod tests {
         assert_eq!(framing, BodyFraming::None);
 
         let (mut client, mut server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
         client
             .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
             .await
@@ -6808,14 +6831,14 @@ mod tests {
             "CONNECT foo:443 HTTP/1.1\r\nHost: other\r\n\r\n",
         ] {
             let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
             client.write_all(wire.as_bytes()).await.unwrap();
             let (req, _, _) = task.await.unwrap().unwrap();
             assert_eq!(req.path, "foo:443", "{wire:?}");
         }
 
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
         client
             .write_all(b"CONNECT foo:443 HTTP/1.0\r\n\r\n")
             .await
@@ -6829,7 +6852,7 @@ mod tests {
     #[tokio::test]
     async fn connect_ignores_invalid_framing_headers() {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
         client
             .write_all(b"CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nContent-Length: abc\r\n\r\n")
             .await
@@ -6838,6 +6861,43 @@ mod tests {
         assert_eq!(req.path, "foo:443");
 
         expect_400("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n").await;
+    }
+
+    /// A CONNECT that reaches Kestrel's pipeline (the decrypted leg and any
+    /// request after the connection's first) is parsed like any other request:
+    /// the Host rules and framing validation apply. Only the middleware path
+    /// (`read_proxy_request_head`) skips both for the tunnel.
+    #[tokio::test]
+    async fn a_kestrel_parsed_connect_follows_the_pipeline_rules() {
+        for wire in [
+            "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\n\r\n",
+            "CONNECT foo:443 HTTP/1.0\r\n\r\n",
+            "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client.write_all(wire.as_bytes()).await.unwrap();
+            assert!(task.await.unwrap().is_some(), "{wire:?}");
+        }
+        for wire in [
+            "CONNECT foo:443 HTTP/1.1\r\n\r\n",
+            "CONNECT foo:443 HTTP/1.1\r\nHost: other\r\n\r\n",
+            "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nHost: foo:443\r\n\r\n",
+            "CONNECT foo:bar HTTP/1.1\r\nHost: foo:bar\r\n\r\n",
+            "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nContent-Length: abc\r\n\r\n",
+            "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nTransfer-Encoding: gzip\r\n\r\n",
+        ] {
+            expect_400(wire).await;
+        }
+        // A declared body is framed for the drain after YARP's 502.
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let (_, framing, _) = task.await.unwrap().unwrap();
+        assert_eq!(framing, BodyFraming::Chunked);
     }
 
     /// HttpClient rejects a response head over 64 KiB with its own message.
