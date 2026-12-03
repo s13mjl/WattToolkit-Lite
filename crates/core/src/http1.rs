@@ -4687,6 +4687,23 @@ mod tests {
         }
     }
 
+    /// `ParseHeaders` charges the bytes it consumed: a bare LF costs one byte,
+    /// a CRLF two. The same trailer section fits or not depending on the
+    /// terminator style.
+    #[tokio::test]
+    async fn bare_lf_trailer_lines_cost_one_byte_each() {
+        // "A: 1" + LF = 5 bytes, the blank LF = 1: 6 in total.
+        for (left, ok) in [(6usize, true), (5, false)] {
+            let body: &[u8] = b"0\nA: 1\n\n";
+            let mut head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+            head.wire_len = MAX_RESPONSE_HEADERS_LENGTH - left;
+            let mut reader = body;
+            let mut writer: Vec<u8> = Vec::new();
+            let result = stream_response_body(&mut reader, &mut writer, &head, "GET").await;
+            assert_eq!(result.is_ok(), ok, "remaining {left}");
+        }
+    }
+
     /// Chunk size lines are handled by `ChunkedEncodingReadStream`'s own state
     /// machine, not by `ParseHeaders`, so their extensions never spend the
     /// header budget.
