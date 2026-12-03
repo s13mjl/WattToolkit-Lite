@@ -2737,7 +2737,9 @@ pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Un
     head: &ResponseHead,
     request_method: &str,
 ) -> Result<(bool, u64), ()> {
-    stream_response_body_inner(reader, writer, head, request_method, false, None, None).await
+    stream_response_body_inner(reader, writer, head, request_method, false, None, None)
+        .await
+        .map(|(keep, moved, _origin_clean)| (keep, moved))
 }
 
 /// Like `stream_response_body`, but for a request whose client-connection
@@ -2752,7 +2754,7 @@ pub async fn stream_response_body_for_client<R: AsyncReadExt + Unpin, W: AsyncWr
     request_method: &str,
     http10: bool,
     client_close: bool,
-) -> Result<(bool, u64), ()> {
+) -> Result<(bool, u64, bool), ()> {
     stream_response_body_inner(
         reader,
         writer,
@@ -2782,7 +2784,7 @@ pub async fn stream_response_body_for_h2_downstream<
     request_method: &str,
     http10: bool,
     client_close: bool,
-) -> Result<(bool, u64), ()> {
+) -> Result<(bool, u64, bool), ()> {
     let mut trailers: Vec<(String, String)> = Vec::new();
     stream_response_body_inner(
         reader,
@@ -2809,7 +2811,9 @@ pub async fn stream_response_body_decoded<R: AsyncReadExt + Unpin, W: AsyncWrite
     head: &ResponseHead,
     request_method: &str,
 ) -> Result<(bool, u64), ()> {
-    stream_response_body_inner(reader, writer, head, request_method, true, None, None).await
+    stream_response_body_inner(reader, writer, head, request_method, true, None, None)
+        .await
+        .map(|(keep, moved, _origin_clean)| (keep, moved))
 }
 
 /// Like `stream_response_body_decoded`, but also returns the chunked trailer
@@ -2825,7 +2829,7 @@ pub async fn stream_response_body_decoded_with_trailers<
     request_method: &str,
 ) -> Result<(bool, u64, Vec<(String, String)>), ()> {
     let mut trailers = Vec::new();
-    let (keep, moved) = stream_response_body_inner(
+    let (keep, moved, _origin_clean) = stream_response_body_inner(
         reader,
         writer,
         head,
@@ -2833,6 +2837,34 @@ pub async fn stream_response_body_decoded_with_trailers<
         true,
         Some(&mut trailers),
         None,
+    )
+    .await?;
+    Ok((keep, moved, trailers))
+}
+
+/// Like [`stream_response_body_decoded_with_trailers`], but for an h2 client
+/// stream: the client-connection semantics are known, so a mid-body origin
+/// failure appends `HandleErrorAsync`'s text as DATA frames and the stream ends
+/// normally instead of being reset.
+#[allow(clippy::result_unit_err)]
+pub async fn stream_response_body_decoded_with_trailers_for_h2<
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+>(
+    reader: &mut R,
+    writer: &mut W,
+    head: &ResponseHead,
+    request_method: &str,
+) -> Result<(bool, u64, Vec<(String, String)>), ()> {
+    let mut trailers = Vec::new();
+    let (keep, moved, _origin_clean) = stream_response_body_inner(
+        reader,
+        writer,
+        head,
+        request_method,
+        true,
+        Some(&mut trailers),
+        Some((false, false)),
     )
     .await?;
     Ok((keep, moved, trailers))
@@ -2896,6 +2928,9 @@ pub(crate) fn append_header_values(
     found
 }
 
+/// Returns `(keep_client, moved, origin_clean)`: `origin_clean` is false when
+/// the origin body broke mid-stream (the appended `ResponseBody` text ends the
+/// client response cleanly, but the upstream connection must not be pooled).
 async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     mut reader: &mut R,
     writer: &mut W,
@@ -2904,7 +2939,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     decode_chunked: bool,
     mut trailers: Option<&mut Vec<(String, String)>>,
     client: Option<(bool, bool)>,
-) -> Result<(bool, u64), ()> {
+) -> Result<(bool, u64, bool), ()> {
     // Every byte this function hands to the client is traffic, exactly what the
     // original's `FlowAnalyzeStream` counts on the connection; the counter is the
     // wrapper, so nothing below has to remember to add up what it wrote.
@@ -3083,12 +3118,12 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             while matches!(read_body(&mut reader, &mut buf).await, Ok(n) if n > 0) {}
         }
         writer.flush().await.map_err(|_| ())?;
-        return Ok((false, writer.moved));
+        return Ok((false, writer.moved, true));
     }
 
     if bodyless {
         writer.flush().await.map_err(|_| ())?;
-        return Ok((keep_alive, writer.moved));
+        return Ok((keep_alive, writer.moved, true));
     }
 
     if chunked {
@@ -3119,7 +3154,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             let chunked_output = !decode_chunked && !chunked_for_10;
             append_body_failure_text(&mut writer, &failure, chunked_output).await?;
             let keep = if http10 { false } else { keep_alive };
-            return Ok((keep, writer.moved));
+            return Ok((keep, writer.moved, false));
         }
     } else if let Some(len) = content_length {
         if len > 0 {
@@ -3132,7 +3167,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                     Err(BodyRelayFailure::Canceled) => return Err(()),
                     Err(failure) => {
                         append_body_failure_text(&mut writer, &failure, true).await?;
-                        return Ok((keep_alive, writer.moved));
+                        return Ok((keep_alive, writer.moved, false));
                     }
                 }
             } else {
@@ -3151,10 +3186,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             }
             write_body(&mut writer, &buf[..n]).await?;
         }
-        return Ok((false, writer.moved));
+        return Ok((false, writer.moved, true));
     }
     writer.flush().await.map_err(|_| ())?;
-    Ok((keep_alive, writer.moved))
+    Ok((keep_alive, writer.moved, true))
 }
 
 /// A write sink that counts the bytes it accepts - the counterpart of the
@@ -5304,7 +5339,7 @@ mod tests {
         let mut reader = body;
         let mut writer: Vec<u8> = Vec::new();
         let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
-        let (keep, moved) = stream_response_body_for_h2_downstream(
+        let (keep, moved, _origin_clean) = stream_response_body_for_h2_downstream(
             &mut reader,
             &mut writer,
             &head,

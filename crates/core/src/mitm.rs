@@ -878,7 +878,7 @@ async fn handle_h2_request(
             head_skipped: false,
             send,
         };
-        match http1::stream_response_body_decoded_with_trailers(
+        match http1::stream_response_body_decoded_with_trailers_for_h2(
             &mut response_reader,
             &mut writer,
             &head,
@@ -1191,7 +1191,7 @@ async fn handle_h2_websocket(
                 head_skipped: false,
                 send,
             };
-            match http1::stream_response_body_decoded_with_trailers(
+            match http1::stream_response_body_decoded_with_trailers_for_h2(
                 &mut response_reader,
                 &mut writer,
                 &head,
@@ -3623,7 +3623,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         .await
     };
     match pumped {
-        Ok((keep, moved)) => {
+        Ok((keep, moved, origin_clean)) => {
             // An unsent request body also retires the upstream connection:
             // SocketsHttpHandler never reuses a connection whose request
             // content was not written.
@@ -3644,8 +3644,11 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             // The upstream connection may return to the pool when its request
             // body finished, the response ended on a length of its own and the
             // origin did not ask to close - independently of whether the
-            // *client* connection stays open (HttpClient's reuse test).
+            // *client* connection stays open (HttpClient's reuse test). A
+            // mid-body origin failure leaves the stream off a message boundary,
+            // so it can never be pooled.
             if body_sent
+                && origin_clean
                 && http1::response_is_framed(&head, &req.method)
                 && !http1::origin_wants_close(&head)
             {

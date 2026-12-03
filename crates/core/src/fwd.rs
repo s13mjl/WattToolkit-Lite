@@ -7077,7 +7077,7 @@ where
     )
     .await
     {
-        Ok((keep, moved)) => {
+        Ok((keep, moved, origin_clean)) => {
             // Both directions on the client connection, like the original's
             // `FlowAnalyzeStream`: the request line plus headers we relayed
             // upstream is the upload, everything written back is the download.
@@ -7085,6 +7085,11 @@ where
             let mut s = rt.stats.lock().unwrap();
             s.on_flow(crate::proxy::FlowType::Write, moved, now);
             s.note_domain(host, moved);
+            // A mid-body origin failure leaves the upstream stream off a
+            // message boundary: never reusable, whatever the head promised.
+            if !origin_clean {
+                reusable = false;
+            }
             keep
         }
         Err(()) => {
