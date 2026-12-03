@@ -2287,8 +2287,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unmatched_host_is_not_redirected() {
-        // Only accelerated hosts are redirected (deviation from the original
-        // middleware, which redirects every domain-like host). The target is a
+        // A dotless name is outside the original's default-config scope
+        // (`IsDomain` needs a dot), so no redirect applies. The target is a
         // local port with nothing listening, so the unmatched request takes the
         // dial-by-name branch (P2-9b) and is answered offline: the dial is refused
         // and the answer is the 502. `localhost` is resolved by the system
@@ -2299,6 +2299,50 @@ mod tests {
             "unexpected answer: {answer}"
         );
         assert!(!answer.contains("Location:"), "unexpected answer: {answer}");
+    }
+
+    /// The original's default config covers every domain-like host (`IsDomain`
+    /// needs a dot): once the guard has passed, a plain-http request is
+    /// redirected exactly like a manifested one.
+    #[tokio::test]
+    async fn an_unmatched_clean_domain_is_redirected_when_http_proxy_to_https_is_on() {
+        let doh = doh_stub("192.0.2.9").await;
+        let cfg = ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        };
+        let answer = handle_http_answer(cfg, "http://clean.example./a?x=1").await;
+        assert!(
+            answer.starts_with("HTTP/1.1 302 Found\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(
+            answer.contains("\r\nLocation: https://clean.example./a?x=1\r\n"),
+            "unexpected answer: {answer}"
+        );
+    }
+
+    /// `Request.Scheme` is the *connection's* scheme, so an absolute `https://`
+    /// target on the plain proxy is redirected too - the original answers it a
+    /// 302 to the very same URL.
+    #[tokio::test]
+    async fn an_absolute_https_target_on_the_plain_proxy_is_redirected_too() {
+        let doh = doh_stub("192.0.2.9").await;
+        let cfg = ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        };
+        let answer = handle_http_answer(cfg, "https://clean.example./x").await;
+        assert!(
+            answer.starts_with("HTTP/1.1 302 Found\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(
+            answer.contains("\r\nLocation: https://clean.example./x\r\n"),
+            "unexpected answer: {answer}"
+        );
     }
 
     #[tokio::test]
@@ -2338,6 +2382,9 @@ mod tests {
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
+            // The plain-http -> https redirect defaults on and would answer a
+            // clean domain-like target with 302 before any dial.
+            enable_http_proxy_to_https: false,
             ..Default::default()
         };
         let answer = handle_http_answer(cfg, "http://probe.example.:1/foo").await;
@@ -2364,6 +2411,7 @@ mod tests {
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
+            enable_http_proxy_to_https: false,
             ..agent_enabled(agent_addr)
         };
         let answer = handle_http_answer(cfg, &format!("http://{name}.:8080/foo")).await;
@@ -2399,6 +2447,7 @@ mod tests {
             ProxySettings {
                 use_doh: true,
                 custom_doh_address: doh,
+                enable_http_proxy_to_https: false,
                 ..Default::default()
             },
             Vec::new(),
@@ -2474,13 +2523,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_configured_address_keeps_the_guard_out_of_the_way() {
-        // The guard's second gate factor (`addrs.is_empty()`): a name the manifest
-        // does configure yields a candidate address, so the guard does not apply.
-        // The name is `localhost.` - the very target the 500 case above refuses,
-        // because its system answer is loopback - so a guard that applied anyway
-        // would answer 500 here rather than reach the configured origin. No lookup
-        // happens on this path at all (`!accelerated` keeps B's DoH chain out, and
-        // the configured address is the whole candidate sequence).
+        // The guard's gate is the manifest lookup: a name the manifest does
+        // configure is the original's configured config, not its default one,
+        // so the guard does not apply. The name is `localhost.` - the very
+        // target the 500 case above refuses, because its system answer is
+        // loopback - so a guard that applied anyway would answer 500 here
+        // rather than reach the configured origin. No lookup happens on this
+        // path at all (`!accelerated` keeps B's DoH chain out, and the
+        // configured address is the whole candidate sequence). The redirect is
+        // switched off: a manifested plain-http target would otherwise be
+        // answered 302 before any dial, exactly like the original.
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = upstream.local_addr().unwrap().port();
         let fake = tokio::spawn(async move {
@@ -2497,7 +2549,10 @@ mod tests {
         });
         let configured = ip_tree("localhost.", IpAddr::from([127, 0, 0, 1]));
         let answer = handle_http_with(
-            ProxySettings::default(),
+            ProxySettings {
+                enable_http_proxy_to_https: false,
+                ..Default::default()
+            },
             Vec::new(),
             configured,
             &format!("http://localhost.:{port}/foo"),
@@ -2619,7 +2674,12 @@ mod tests {
             ..Default::default()
         }]);
         let answer = handle_http_full(
-            ProxySettings::default(),
+            ProxySettings {
+                // The plain-http -> https redirect would answer the manifested
+                // target with 302 before the destination is ever consulted.
+                enable_http_proxy_to_https: false,
+                ..Default::default()
+            },
             Vec::new(),
             tree,
             "http://src.test/foo",
@@ -2720,8 +2780,15 @@ mod tests {
             port,
             ..Default::default()
         }]);
-        let (answer, flow) =
-            handle_http_and_flow(ProxySettings::default(), tree, "http://src.test/foo").await;
+        let (answer, flow) = handle_http_and_flow(
+            ProxySettings {
+                enable_http_proxy_to_https: false,
+                ..Default::default()
+            },
+            tree,
+            "http://src.test/foo",
+        )
+        .await;
         assert!(answer.contains("hello"), "unexpected answer: {answer}");
         assert_eq!(
             flow.total_write,
@@ -5313,166 +5380,23 @@ async fn handle_http_body(
     // Kestrel's decoded path and the raw query (`Request.GetDisplayUrl`).
     let subject = url_subject(&req_host, port, &crate::http1::redirect_raw_path(&req.path));
 
-    // Plain-HTTP requests are answered with a redirect before any upstream work,
-    // mirroring the original `HttpReverseProxyMiddleware` L118-L121: for an http
-    // request to a proxied host it replies
-    // `Redirect("https://" + Request.Host.Host + RawUrl())`, i.e. the scheme is
-    // swapped, the port is dropped and the path + query are preserved - and it
-    // uses the *request* host, not any destination the config might rewrite to.
-    // The scope here is narrowed to accelerated hosts (the original redirects every
-    // domain-like host, matched or not) - deviation note in the review report
-    // (P1-7). The predicate itself is a second deviation, recorded there as P2-9:
-    // the original tests `Request.Scheme == Uri.UriSchemeHttp`, and that is the
-    // *connection* scheme - Kestrel drops the `https://` of an absolute request
-    // line (`HttpProtocol.cs` L402-L408) - so the original redirects an
-    // `https://` absolute target on a plain connection too, while B reads the
-    // target's own scheme and forwards it. The deviation direction favours B: the
-    // original would 302 an absolute-form `https://` target to the very same URL,
-    // and a client that keeps using absolute form over the plain proxy would loop
-    // there; no real client sends that shape (browsers CONNECT for https).
-    if cfg.enable_http_proxy_to_https && is_plain_http(uri) && accelerated {
-        // `Redirect("https://" + Request.Host.Host + RawUrl())`: the Location
-        // carries the decoded path and the raw query span, not the raw target.
-        // `Response.Redirect` feeds that value to Kestrel's header validation,
-        // which throws on a control byte - the connection then aborts without
-        // a response instead of emitting a split head.
-        let raw_url = crate::http1::redirect_raw_path(&req.path);
-        if raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Ok(false);
-        }
-        let location = format!("https://{req_host}{raw_url}");
-        let pna = if allow_private_network(&req2) {
-            "Access-Control-Allow-Private-Network: true\r\n"
-        } else {
-            ""
-        };
-        let connection = http1::connection_header(http10, client_close)
-            .map(|value| format!("Connection: {value}\r\n"))
-            .unwrap_or_default();
-        // `Response.Redirect` sets Location and completes with no body, so
-        // Kestrel writes `Content-Length: 0`; Location is a known header and the
-        // PNA header (unknown) follows the known block.
-        let head = format!(
-            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\nLocation: {location}\r\n{pna}\r\n",
-            http1::http_date_now()
-        );
-        tcp.write_all(head.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        rt.send_log(request_log_line(
-            &req.method,
-            "http",
-            req2.header("Host").unwrap_or(req_host.as_str()),
-            &req2.path,
-            302,
-            started.elapsed(),
-        ));
-        // The redirect did not read the request body; drain it for keep-alive.
-        if !client_close
-            && http1::drain_request_body(tcp, framing, trailers)
-                .await
-                .is_err()
-        {
-            return Ok(false);
-        }
-        return Ok(true);
-    }
-
-    // The one entry the original would forward with. `UserAgent`, the Redirect
-    // destination, the configured addresses and the certificate rule are all read
-    // from it, under the same `OnlyEnableProxyScript` gate that hides the whole
-    // manifest.
+    // The one entry the original would forward with. `TryGetDomainConfig` is
+    // consulted before the guard and the redirect, so the selection moves up
+    // with them; `UserAgent`, the Redirect destination, the configured
+    // addresses and the certificate rule are all read from it under the same
+    // `OnlyEnableProxyScript` gate that hides the whole manifest.
     let selection = select_manifest(&cfg, &rt.manifest.read().unwrap(), &subject, Some("http"));
-    if let Some(template) = selection
-        .as_ref()
-        .and_then(|entry| entry.user_agent.as_deref())
-    {
-        apply_fake_user_agent(&mut req2, template);
-    }
-
-    // `ProxyType::Redirect`: the original rewrites the forward target to
-    // `destinationPrefix` (GetDestinationPrefix L232-L243) and the upstream
-    // handler then sets `Host` to the destination authority
-    // (ReverseProxyHttpClientHandler.cs L38) - resolution, dial and Host all
-    // follow the destination, the path/query do not change.
-    let mut redirect_https = false;
-    if let Some((dest_host, dest_port, https)) = selection
-        .as_ref()
-        .and_then(|entry| entry.destination.clone())
-    {
-        host = dest_host;
-        port = dest_port;
-        redirect_https = https;
-    }
-    // The transport follows the destination's scheme, which the original gives
-    // https only for port 443 (`UriBuilder` in `AccelerateProjectDTO`). Without a
-    // destination the prefix is built from the *connection* scheme - Kestrel
-    // reports http for a plain proxy connection even when the request line is
-    // absolute (`HttpProtocol.cs` L402-L408) - so an absolute-form `https://`
-    // target is still forwarded in the clear here, exactly like the original.
-    let upstream_tls = redirect_https;
-
-    let preferred: Vec<IpAddr> = selection
-        .as_ref()
-        .map(|entry| entry.ips.clone())
-        .unwrap_or_default();
-    // `GetIPEndPointsAsync` dials a matched target through the entry's
-    // `ForwardDestination` alias before the requested host: the manifest
-    // addresses, then the alias answers, then - only after every alias endpoint
-    // failed - the host's own answers. `Selection.alias` only carries a
-    // `ProxyType::Normal` alias, so the Redirect destination merged into `host`
-    // above is never overridden.
-    let alias = selection.as_ref().and_then(|entry| entry.alias.clone());
-    let connect_host = alias.as_deref().unwrap_or(host.as_str());
-    // Only an accelerated host is resolved through B's own DoH-first chain. Every
-    // other host is dialled by name below (P2-9b), the same way the CONNECT path
-    // answers an unmatched host, so the two paths finally agree.
-    // Whether that first resolution is answered entirely from the cache decides
-    // whether the dial layer still owes the original's lazy live query.
-    let initial_served = if accelerated {
-        dns::resolve_a_from_cache(
-            connect_host,
-            &cfg.proxy_master_dns,
-            cfg.use_doh,
-            &cfg.custom_doh_address,
-        )
-        .await
-    } else {
-        false
-    };
-    let mut resolution_aborted = false;
-    let ips = if accelerated {
-        let resolved = dns::resolve_a_checked(
-            connect_host,
-            &cfg.proxy_master_dns,
-            cfg.use_doh,
-            &cfg.custom_doh_address,
-        )
-        .await;
-        resolution_aborted = resolved.aborted;
-        resolved.ips
-    } else {
-        Vec::new()
-    };
-    rt.send_log(format!("[MITM] {connect_host}:{port} resolved to {ips:?}"));
-    let addrs = http1::candidate_endpoints(&preferred, port, &ips);
-    let mut tried_ips: Vec<IpAddr> = preferred.clone();
-    for addr in &addrs {
-        if !tried_ips.contains(&addr.ip()) {
-            tried_ips.push(addr.ip());
-        }
-    }
-    // The original refuses a domain-like host the manifest does not know when its
-    // own DNS analysis answers nothing or a loopback address
+    // The original refuses a domain-like host the manifest does not know when
+    // its own DNS analysis answers nothing or a loopback address
     // (`HttpReverseProxyMiddleware` L100-L111: `ip == null ||
     // IPAddress.IsLoopback(ip)` -> 500, the shape an ISP-poisoned name takes -
-    // it points back at the machine). The guard reuses the manifest-miss
-    // condition ("nothing accelerated, no configured address") and is skipped
-    // while `OnlyEnableProxyScript` is on, which is the original's own second
-    // half of that condition. It runs before any dial, so a second-level agent
-    // does not make a poisoned name reachable either - the original reaches the
-    // guard for a domain-like host whatever its agent setting is, because only a
-    // non-domain host takes its agent branch.
+    // it points back at the machine). The guard runs when the manifest lookup
+    // missed (the original's `defaultDomainConfig` path) and is skipped while
+    // `OnlyEnableProxyScript` is on, which is the original's own second half of
+    // that condition. It runs before any dial and before the redirect, so a
+    // second-level agent does not make a poisoned name reachable either - the
+    // original reaches the guard for a domain-like host whatever its agent
+    // setting is, because only a non-domain host takes its agent branch.
     //
     // The guard asks the original's own analysis chain
     // (`DnsAnalysisServiceSwitchImpl`): with `UseDoh` the DoH endpoint answers
@@ -5483,7 +5407,8 @@ async fn handle_http_body(
     // pair stays a registered deviation. The system list is fetched after the
     // guard and is what the dial leg spends.
     let mut system_ips: Vec<IpAddr> = Vec::new();
-    if !accelerated && addrs.is_empty() && is_domain_form(&host) && !cfg.only_enable_proxy_script {
+    if !accelerated && selection.is_none() && is_domain_form(&host) && !cfg.only_enable_proxy_script
+    {
         let guard = dns::resolve_a_checked(
             &host,
             dns::DNSPOD_SERVERS,
@@ -5584,6 +5509,146 @@ async fn handle_http_body(
         )
         .await
         .ips;
+    }
+    // Plain-HTTP requests are answered with a redirect before any upstream work,
+    // mirroring the original `HttpReverseProxyMiddleware` L118-L121: for an http
+    // request to a known host it replies
+    // `Redirect("https://" + Request.Host.Host + RawUrl())`, i.e. the scheme is
+    // swapped, the port is dropped and the path + query are preserved - and it
+    // uses the *request* host, not any destination the config might rewrite to.
+    // The scope is the original's: any manifested host (the selection above) or
+    // any domain-like host (the default config, which had to pass the guard).
+    // The predicate is the *connection* scheme - Kestrel drops the `https://` of
+    // an absolute request line (`HttpProtocol.cs` L402-L408) - so an absolute
+    // `https://` target on this plain listener is redirected too, which is
+    // exactly what the original does (a client that keeps using absolute form
+    // over the plain proxy would loop there; no real client sends that shape).
+    if cfg.enable_http_proxy_to_https && (selection.is_some() || is_domain_form(&host)) {
+        // `Redirect("https://" + Request.Host.Host + RawUrl())`: the Location
+        // carries the decoded path and the raw query span, not the raw target.
+        // `Response.Redirect` feeds that value to Kestrel's header validation,
+        // which throws on a control byte - the connection then aborts without
+        // a response instead of emitting a split head.
+        let raw_url = crate::http1::redirect_raw_path(&req.path);
+        if raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Ok(false);
+        }
+        let location = format!("https://{req_host}{raw_url}");
+        let pna = if allow_private_network(&req2) {
+            "Access-Control-Allow-Private-Network: true\r\n"
+        } else {
+            ""
+        };
+        let connection = http1::connection_header(http10, client_close)
+            .map(|value| format!("Connection: {value}\r\n"))
+            .unwrap_or_default();
+        // `Response.Redirect` sets Location and completes with no body, so
+        // Kestrel writes `Content-Length: 0`; Location is a known header and the
+        // PNA header (unknown) follows the known block.
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\nLocation: {location}\r\n{pna}\r\n",
+            http1::http_date_now()
+        );
+        tcp.write_all(head.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        rt.send_log(request_log_line(
+            &req.method,
+            "http",
+            req2.header("Host").unwrap_or(req_host.as_str()),
+            &req2.path,
+            302,
+            started.elapsed(),
+        ));
+        // The redirect did not read the request body; drain it for keep-alive.
+        if !client_close
+            && http1::drain_request_body(tcp, framing, trailers)
+                .await
+                .is_err()
+        {
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+
+    if let Some(template) = selection
+        .as_ref()
+        .and_then(|entry| entry.user_agent.as_deref())
+    {
+        apply_fake_user_agent(&mut req2, template);
+    }
+
+    // `ProxyType::Redirect`: the original rewrites the forward target to
+    // `destinationPrefix` (GetDestinationPrefix L232-L243) and the upstream
+    // handler then sets `Host` to the destination authority
+    // (ReverseProxyHttpClientHandler.cs L38) - resolution, dial and Host all
+    // follow the destination, the path/query do not change.
+    let mut redirect_https = false;
+    if let Some((dest_host, dest_port, https)) = selection
+        .as_ref()
+        .and_then(|entry| entry.destination.clone())
+    {
+        host = dest_host;
+        port = dest_port;
+        redirect_https = https;
+    }
+    // The transport follows the destination's scheme, which the original gives
+    // https only for port 443 (`UriBuilder` in `AccelerateProjectDTO`). Without a
+    // destination the prefix is built from the *connection* scheme - Kestrel
+    // reports http for a plain proxy connection even when the request line is
+    // absolute (`HttpProtocol.cs` L402-L408) - so an absolute-form `https://`
+    // target is still forwarded in the clear here, exactly like the original.
+    let upstream_tls = redirect_https;
+
+    let preferred: Vec<IpAddr> = selection
+        .as_ref()
+        .map(|entry| entry.ips.clone())
+        .unwrap_or_default();
+    // `GetIPEndPointsAsync` dials a matched target through the entry's
+    // `ForwardDestination` alias before the requested host: the manifest
+    // addresses, then the alias answers, then - only after every alias endpoint
+    // failed - the host's own answers. `Selection.alias` only carries a
+    // `ProxyType::Normal` alias, so the Redirect destination merged into `host`
+    // above is never overridden.
+    let alias = selection.as_ref().and_then(|entry| entry.alias.clone());
+    let connect_host = alias.as_deref().unwrap_or(host.as_str());
+    // Only an accelerated host is resolved through B's own DoH-first chain. Every
+    // other host is dialled by name below (P2-9b), the same way the CONNECT path
+    // answers an unmatched host, so the two paths finally agree.
+    // Whether that first resolution is answered entirely from the cache decides
+    // whether the dial layer still owes the original's lazy live query.
+    let initial_served = if accelerated {
+        dns::resolve_a_from_cache(
+            connect_host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await
+    } else {
+        false
+    };
+    let mut resolution_aborted = false;
+    let ips = if accelerated {
+        let resolved = dns::resolve_a_checked(
+            connect_host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
+        resolution_aborted = resolved.aborted;
+        resolved.ips
+    } else {
+        Vec::new()
+    };
+    rt.send_log(format!("[MITM] {connect_host}:{port} resolved to {ips:?}"));
+    let addrs = http1::candidate_endpoints(&preferred, port, &ips);
+    let mut tried_ips: Vec<IpAddr> = preferred.clone();
+    for addr in &addrs {
+        if !tried_ips.contains(&addr.ip()) {
+            tried_ips.push(addr.ip());
+        }
     }
     // `CreateRequestMessageAsync` copies the headers onto the
     // `HttpRequestMessage` before any dial: a name that is not an RFC token
