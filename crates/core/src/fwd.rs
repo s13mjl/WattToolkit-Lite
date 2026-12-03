@@ -1225,23 +1225,6 @@ pub(crate) async fn dial_upstream(
     }
 }
 
-/// Resolve `host` through the OS resolver - the same source `dial_by_name` dials
-/// through, and therefore the source `handle_http`'s pollution guard has to judge.
-///
-/// The guard's question is "which address would this request reach?", so it must
-/// read the answer the dial itself would get; asking a different resolver would
-/// let the guard refuse an address nobody was going to dial. Only this unmatched
-/// leg moves: an accelerated host is resolved through B's DoH-first chain before
-/// and after, and that source is untouched. A name the OS cannot answer - or no
-/// resolver at all - yields an empty list, which `is_dns_poisoned` counts as
-/// poisoned.
-pub(crate) async fn system_addrs(host: &str, port: u16) -> Vec<IpAddr> {
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 /// Dial a host the manifest does not cover through the system resolver.
 ///
 /// Mirrors the original `TunnelMiddleware` branch that hands an unmatched
@@ -1250,14 +1233,12 @@ pub(crate) async fn system_addrs(host: &str, port: u16) -> Vec<IpAddr> {
 /// without a lookup, covering the `IPEndPoint` branch too. One `CONNECT_TIMEOUT`
 /// bounds the connect, like every other dial on this path.
 ///
-/// `handle_http`'s unmatched leg only falls back to this dial when the name has
-/// no system answer in hand: `system_addrs` hands the guard the addresses, and
-/// the leg then dials exactly those (`connect_upstream`) instead of asking the OS
-/// a second time - the second answer could differ, and the guard would have
-/// judged an address that is not the one dialled. What is left here is the cases
-/// the guard never resolves: an IP literal or a dotless name (`is_domain_form`
-/// keeps those out of it) and `OnlyEnableProxyScript`, which skips it. Same
-/// source either way - both dial through the OS resolver.
+/// `handle_http`'s unmatched leg dials the addresses the DomainResolver chain
+/// produced; it only falls back to this name dial when that list is empty - the
+/// guard never resolved the name (an IP literal or a dotless name,
+/// `is_domain_form` keeps those out of it, and `OnlyEnableProxyScript` skips it),
+/// or its chain answered nothing. The tunnel path has no other source:
+/// `TunnelMiddleware` hands an unmatched `ConnectHost` to `DnsEndPoint`.
 ///
 /// Deliberately used only for hosts the manifest does not know (see the gate in
 /// `handle_connect`): resolving an accelerated host through the system resolver
@@ -1797,11 +1778,9 @@ mod tests {
         assert!(!is_domain_form("127.0.0.1"));
         assert!(!is_domain_form("::1"));
         assert!(!is_domain_form("localhost"));
-        // The guard's offline fixtures (C-3) are names the OS resolver answers
-        // without a network: `localhost.` (the hosts file, so loopback) and the
-        // machine's own name (the adapter addresses, so public). Both carry a dot
-        // and neither parses as an IP, which is what puts them in front of the
-        // guard.
+        // The guard's offline fixtures are dotted names the DoH stubs decide;
+        // carrying a dot and not parsing as an IP is what puts them in front of
+        // the guard.
         assert!(is_domain_form("localhost."));
         // `ip == null || IPAddress.IsLoopback(ip)`: an empty answer is poisoned
         // (the chain could not resolve, or every endpoint failed).
@@ -5881,17 +5860,18 @@ async fn dial_forward_upstream(
         // is the one in `handle_connect` - so an unmatched host is dialled by name
         // rather than answered with 502 (P2-9b).
         if system_ips.is_empty() {
-            // No system answer in hand: an IP literal or a dotless name, which the
-            // guard never resolves, and `OnlyEnableProxyScript`, which skips it.
+            // The analysis chain had no answer - an IP literal or a dotless name,
+            // which the guard never resolves, `OnlyEnableProxyScript` which skips
+            // it, or a chain that came back empty.
             rt.send_log(format!(
                 "[HTTP] {host}:{port} is not in the manifest, dialling it by name"
             ));
             upstream = dial_by_name(host, port).await;
         } else {
-            // The guard already resolved this name through the OS resolver, so the
-            // very addresses it judged are the ones dialled: asking the OS again
-            // could yield a different answer, and a name that passed the guard
-            // would then be dialled somewhere the guard never saw.
+            // The guard and this dial share the DomainResolver chain, so the
+            // addresses the guard judged are the ones dialled: asking again could
+            // yield a different answer, and a name that passed the guard would be
+            // dialled somewhere the guard never saw.
             rt.send_log(format!(
                 "[HTTP] {host}:{port} is not in the manifest, dialling the system answer {system_ips:?}"
             ));
