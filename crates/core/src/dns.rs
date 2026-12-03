@@ -791,6 +791,12 @@ pub async fn resolve_a_from_cache(
     .is_some()
 }
 
+/// `IDnsAnalysisService.DNS_Dnspods`: the two DNSPod resolvers
+/// (`PrimaryDNS_Dnspod`/`SecondaryDNS_Dnspod`), used verbatim by the DNS
+/// pollution guard (`HttpReverseProxyMiddleware` L104) and by the resolver in
+/// hosts/DNS-intercept modes.
+pub const DNSPOD_SERVERS: &str = "119.29.29.29,182.254.116.116";
+
 /// Whether the settings string denotes at least one DNS server, using the same
 /// parse `resolve_a` applies (a list is configured too, not just one IP).
 pub fn has_configured_servers(dns: &str) -> bool {

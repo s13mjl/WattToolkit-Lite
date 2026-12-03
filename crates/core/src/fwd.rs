@@ -2279,25 +2279,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unmatched_domain_answered_with_loopback_is_refused_with_500() {
-        // The pollution guard (P2-9b's second deviation is dropped here): a
-        // domain-like host the manifest does not know and whose analysis answers a
-        // loopback address is refused with 500 before anything is dialled, exactly
-        // as `HttpReverseProxyMiddleware` L100-L111 does. The target is a name, not
-        // an IP literal, so `is_domain_form` applies - the trailing dot keeps
-        // `localhost` out of `Ipv4Addr::from_str` while the OS resolver still
-        // answers it from the hosts file (`::1`, `127.0.0.1`), so the guard's answer
-        // stays offline. The DoH endpoint is a decoy answering a public TEST-NET-3
-        // address: the guard now reads the OS resolver, the very source the
-        // unmatched dial uses (C-3), so the 500 proves it judged that answer rather
-        // than the DoH one.
-        let doh = doh_stub("203.0.113.7").await;
+    async fn an_unmatched_domain_with_a_loopback_doh_answer_is_refused_with_500() {
+        // `HttpReverseProxyMiddleware` L100-L111 runs the guard through
+        // `DnsAnalysisServiceSwitchImpl`: with `UseDoh` the DoH endpoint answers
+        // and the server list is ignored, so a loopback (or empty) DoH answer is
+        // the polluted shape and gets the 500 before anything is dialled.
+        let doh = doh_stub("127.0.0.1").await;
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
             ..Default::default()
         };
-        let answer = handle_http_answer(cfg, "http://localhost./foo").await;
+        let answer = handle_http_answer(cfg, "http://blocked.example./foo").await;
         assert!(
             answer.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
             "unexpected answer: {answer}"
@@ -2314,25 +2307,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unmatched_domain_judges_the_doh_answer_and_dials_by_name() {
+        // The decoy answers a public TEST-NET-3 address, so the guard passes and
+        // the unmatched dial below still runs through the OS resolver
+        // (`localhost.` -> loopback from the hosts file), which is refused on the
+        // unbound port and answered 502 - the source split the original has
+        // between the analysis chain and `DomainResolver`.
+        let doh = doh_stub("203.0.113.7").await;
+        let cfg = ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        };
+        let answer = handle_http_answer(cfg, "http://localhost./foo").await;
+        assert!(
+            answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(!answer.contains("DNS 污染"), "unexpected answer: {answer}");
+    }
+
+    #[tokio::test]
     async fn an_unmatched_domain_answered_with_a_public_address_is_not_guard_refused() {
         // The guard must not over-block: a domain-like host outside the manifest
-        // whose first answer is public passes it and is forwarded as usual. The
-        // target is the machine's own name with a trailing dot: the OS resolver
-        // answers it offline, with the local adapter addresses and nothing loopback,
-        // while the dot keeps it out of `Ipv4Addr::from_str` - so it is domain-like
-        // *and* resolvable, the only way to drive the guard through the OS resolver
-        // (C-3) without a network. (The fixture needs the machine to have a
-        // non-loopback address, which is the normal case; any adapter address
-        // counts.) The second-level agent is what makes the forwarding observable
-        // offline: it is handed the name and relays to the loopback marker upstream,
-        // so nothing is dialled at the machine's own addresses. The DoH endpoint is
-        // a decoy answering `127.0.0.1`, which the guard's old source would have
-        // refused.
+        // whose DoH answer is public passes it and is forwarded as usual. The
+        // target is the machine's own name with a trailing dot, so the name is
+        // domain-like. The second-level agent makes the forwarding observable
+        // offline: it is handed the name and relays to the loopback marker
+        // upstream, so nothing is dialled at the machine's own addresses.
         let name = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .expect("no machine name in the environment");
         let (agent_addr, _captured) = fake_http_agent(marker_upstream().await).await;
-        let doh = doh_stub("127.0.0.1").await;
+        let doh = doh_stub("203.0.113.7").await;
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
@@ -2348,19 +2355,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_unmatched_domain_the_system_answers_is_forwarded() {
-        // P2-9b ①, and the case the offline suite could not reach until C-3: a host
-        // the manifest does not know that *is* domain-like (so it stands in front of
-        // the pollution guard) and whose system answer is a real, non-loopback
-        // address is forwarded to that origin instead of being refused with 500 or
-        // answered 502. The target is the machine's own name with a trailing dot:
-        // the OS answers it offline, with the local adapter addresses, while the dot
-        // keeps it out of `Ipv4Addr::from_str` (the same shape the guard cases use,
-        // except those want the loopback answer). The stand-in origin listens on
-        // `0.0.0.0:{port}`, so whichever of the addresses the OS yields is reachable
-        // accepts - the dial here is the unmatched leg itself, with no second-level
-        // agent to intercept it. The budget is 20s: the dial spends one connect
-        // attempt per endpoint, and the unreachable link-local ones cost ~2s each,
-        // which puts the measured ~4s uncomfortably close to the usual five.
+        // A host the manifest does not know that *is* domain-like and whose DoH
+        // answer is public passes the guard, and the unmatched leg then dials the
+        // machine's own name through the OS resolver: the trailing dot keeps it
+        // out of `Ipv4Addr::from_str` while the hosts resolver still answers it
+        // offline with the local adapter addresses. The stand-in origin listens on
+        // `0.0.0.0:{port}`, so whichever of the addresses the OS yields is
+        // reachable, and no second-level agent intercepts the dial. The budget is
+        // 20s: the dial spends one connect attempt per endpoint, and the
+        // unreachable link-local ones cost ~2s each, which puts the measured ~4s
+        // uncomfortably close to the usual five.
         let name = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .expect("no machine name in the environment");
@@ -2378,8 +2382,13 @@ mod tests {
                 let _ = sock.flush().await;
             }
         });
+        let doh = doh_stub("203.0.113.7").await;
         let answer = handle_http_with(
-            ProxySettings::default(),
+            ProxySettings {
+                use_doh: true,
+                custom_doh_address: doh,
+                ..Default::default()
+            },
             Vec::new(),
             Vec::new(),
             &format!("http://{name}.:{port}/foo"),
@@ -5303,20 +5312,27 @@ async fn handle_http_body(
     // guard for a domain-like host whatever its agent setting is, because only a
     // non-domain host takes its agent branch.
     //
-    // The answer it judges is the one the unmatched dial below would reach:
-    // `system_addrs` is the OS resolver, i.e. exactly the source `dial_by_name`
-    // dials through (C-3). The original resolves this leg through its own
-    // `DomainResolver` instead, so this stays a deliberate deviation - B's
-    // de-pollution is scoped to the manifest-covered hosts, and an unmatched name
-    // takes the OS answer, which is also what the CONNECT path already does
-    // (P2-9b). The resolved list is kept: the dial leg below spends it rather
-    // than letting the OS answer a second time.
+    // The guard asks the original's own analysis chain
+    // (`DnsAnalysisServiceSwitchImpl`): with `UseDoh` the DoH endpoint answers
+    // and the server list is ignored, otherwise the plain DnsClient query runs
+    // against `DNS_Dnspods`. The unmatched dial below still takes the OS
+    // resolver (`dial_by_name`, P2-9b), which is `DomainResolver`'s system
+    // branch; with `UseDoh` on the original's dial would read DoH too, so that
+    // pair stays a registered deviation. The system list is fetched after the
+    // guard and is what the dial leg spends.
     let mut system_ips: Vec<IpAddr> = Vec::new();
     if !accelerated && addrs.is_empty() && is_domain_form(&host) && !cfg.only_enable_proxy_script {
-        system_ips = system_addrs(&host, port).await;
-        if is_dns_poisoned(&system_ips) {
+        let guard = dns::resolve_a_checked(
+            &host,
+            dns::DNSPOD_SERVERS,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
+        if is_dns_poisoned(&guard.ips) {
             rt.send_log(format!(
-                "[HTTP] {host}:{port} resolved to {system_ips:?}, answering 500 (DNS pollution guard)"
+                "[HTTP] {host}:{port} resolved to {:?}, answering 500 (DNS pollution guard)",
+                guard.ips
             ));
             // Same message (and same UTF-8 body) the original writes.
             let body =
@@ -5382,6 +5398,7 @@ async fn handle_http_body(
             }
             return Ok(!close_after);
         }
+        system_ips = system_addrs(&host, port).await;
     }
     // `CreateRequestMessageAsync` copies the headers onto the
     // `HttpRequestMessage` before any dial: a name that is not an RFC token

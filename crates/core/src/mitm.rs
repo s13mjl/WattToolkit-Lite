@@ -2396,10 +2396,20 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         cfg.only_enable_proxy_script,
         host,
     ) {
-        let system_ips = crate::fwd::system_addrs(host, port).await;
-        if crate::fwd::is_dns_poisoned(&system_ips) {
+        // `DnsAnalysisServiceSwitchImpl`: with `UseDoh` the DoH endpoint answers
+        // and the server list is ignored; otherwise the plain query runs
+        // against `DNS_Dnspods`.
+        let guard = crate::dns::resolve_a_checked(
+            host,
+            crate::dns::DNSPOD_SERVERS,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await;
+        if crate::fwd::is_dns_poisoned(&guard.ips) {
             rt.send_log(format!(
-                "[MITM] {host}:{port} resolved to {system_ips:?}, answering 500 (DNS pollution guard)"
+                "[MITM] {host}:{port} resolved to {:?}, answering 500 (DNS pollution guard)",
+                guard.ips
             ));
             let refusal =
                 format!("域名 {host} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。");
