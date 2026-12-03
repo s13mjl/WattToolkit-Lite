@@ -5901,6 +5901,13 @@ mod tests {
                 None,
                 b"ResponseBody:Setting the header Content-Length is not allowed on responses with status code 204.",
             ),
+            // The header copy itself fails first for a malformed value.
+            (
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: abc\r\nConnection: close\r\n\r\n" as &[u8],
+                502,
+                None,
+                b"ResponseHeaders:Invalid Content-Length: \"abc\". Value must be a positive integral number.",
+            ),
         ] {
             let root = crate::cert::test_root();
             let (up_addr, _seen) = test_tls_upstream_raw(raw).await;
@@ -7378,6 +7385,40 @@ mod tests {
         assert!(body.data().await.is_none());
         let head = seen.await.unwrap();
         assert!(head.to_ascii_lowercase().contains("get /data"), "{head}");
+    }
+
+    /// The destination header copy fails for a malformed `Content-Length`
+    /// before any response byte reaches the h2 client: YARP's
+    /// `ForwarderError.ResponseHeaders` 502 with the header-setter text.
+    #[tokio::test]
+    async fn an_h2_client_gets_the_responseheaders_502_for_an_invalid_length() {
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/x")
+            .body(())
+            .unwrap();
+        let (response_fut, _body_send) = send.send_request(request, true).unwrap();
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 502);
+        assert!(response.headers().get("content-length").is_none());
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&received),
+            "ResponseHeaders:Invalid Content-Length: \"abc\". Value must be a positive integral number."
+        );
     }
 
     /// The destination header copy rejects Kestrel's non-body lengths before
