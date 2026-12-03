@@ -82,11 +82,10 @@ pub(crate) fn request_forces_close(req: &HttpRequest, http10: bool) -> bool {
             .flat_map(|(_, v)| v.split(','))
             .map(|token| token.trim().to_ascii_lowercase())
     };
-    if http10 {
-        !tokens().any(|token| token == "keep-alive")
-    } else {
-        tokens().any(|token| token == "close")
-    }
+    // `MessageBody.For`: keep-alive is `(http/1.1 or the token) and not the
+    // close token`, so `close` wins even beside `keep-alive` on 1.0.
+    tokens().any(|token| token == "close")
+        || (http10 && !tokens().any(|token| token == "keep-alive"))
 }
 
 /// RFC 7230 `tchar`, the only bytes Kestrel accepts in a method or header name.
@@ -418,21 +417,17 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
     let version = std::str::from_utf8(&rest[version_start..]).unwrap_or("");
     if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        // A syntactically valid but unsupported version is Kestrel's 505; a
-        // malformed version token stays a 400 (both confirmed with a probe).
-        // `HttpParser` rejects either while parsing, so the proxy port's bare
-        // 400 replaces both there.
-        let well_formed = version.strip_prefix("HTTP/").is_some_and(|rest| {
-            let mut parts = rest.split('.');
-            matches!(
-                (parts.next(), parts.next(), parts.next()),
-                (Some(major), Some(minor), None)
-                    if !major.is_empty()
-                        && major.bytes().all(|b| b.is_ascii_digit())
-                        && !minor.is_empty()
-                        && minor.bytes().all(|b| b.is_ascii_digit())
-            )
-        });
+        // Kestrel's parser reads a fixed 8-byte version span; any other width is
+        // a syntax error (400). An 8-byte `HTTP/d.d` token that is not 1.0/1.1
+        // reaches `RejectUnknownVersion`, which answers 505. `HttpParser`
+        // rejects the width case while parsing, so the proxy port's bare 400
+        // replaces it there.
+        let bytes = version.as_bytes();
+        let well_formed = bytes.len() == 8
+            && bytes.starts_with(b"HTTP/")
+            && bytes[5].is_ascii_digit()
+            && bytes[6] == b'.'
+            && bytes[7].is_ascii_digit();
         reject_parse(
             stream,
             reject,
@@ -509,6 +504,19 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
+    // Kestrel's `IsHostHeaderValid` applies to every form; the other forms are
+    // handled at their own sites below (`ValidateNonOriginHostHeader`).
+    if !is_connect && target == b"*" {
+        if let Some((_, host_value)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
+        {
+            if !is_valid_host_header(host_value) {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
+        }
+    }
     // Kestrel's `IsHostHeaderValid` applies to an origin-form request that
     // carries a Host header (`ValidateNonOriginHostHeader` handles the other
     // forms, and `AllowEmptyHosts` makes the empty value valid).
@@ -556,6 +564,10 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             let spelled_default = absolute_target_is_default_port(&target_text, default_port)
                 && host_value == &format!("{authority}:{default_port}");
             if host_value != &authority && !spelled_default {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
+            if !is_valid_host_header(host_value) {
                 write_reject(stream, "400 Bad Request").await;
                 return None;
             }
@@ -608,6 +620,16 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
         }
     };
+    // `MessageBody.For`: an HTTP/1.0 POST or PUT without a length or transfer
+    // coding is `LengthRequiredHttp10` (400) before the app can read anything.
+    if http10
+        && !is_connect
+        && matches!(framing, BodyFraming::None)
+        && matches!(method.as_str(), "POST" | "PUT")
+    {
+        write_reject(stream, "400 Bad Request").await;
+        return None;
+    }
     // Answer the interim expectation before touching the body. The header is
     // not forwarded upstream (see `write_request`): the body is already in
     // hand by then, so a second exchange would only confuse the response read.
@@ -4705,6 +4727,9 @@ mod tests {
         assert!(request_forces_close(&req(Some("close")), true));
         assert!(!request_forces_close(&req(Some("Keep-Alive")), true));
         assert!(!request_forces_close(&req(Some("keep-alive, foo")), true));
+        // `close` wins even beside `keep-alive` (`MessageBody.For`):
+        // keep-alive is (1.1 or the token) and not the close token.
+        assert!(request_forces_close(&req(Some("keep-alive, close")), true));
         // Kestrel's TE+CL defence ends the connection whatever the client
         // asked for; transfer coding alone leaves keep-alive intact.
         let with_te = |add_length: bool| {
@@ -7522,6 +7547,63 @@ mod tests {
         let mut answer = Vec::new();
         client.read_to_end(&mut answer).await.unwrap();
         assert_reject(&answer, "505 HTTP Version Not Supported");
+        assert!(task.await.unwrap().is_none());
+    }
+
+    /// Kestrel's parser reads a fixed 8-byte version span: a longer token is a
+    /// syntax error (400), not the 505 an 8-byte unsupported version earns.
+    #[tokio::test]
+    async fn a_version_token_of_another_width_is_a_syntax_error() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.10\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_reject(&answer, "400 Bad Request");
+        assert!(task.await.unwrap().is_none());
+    }
+
+    /// `MessageBody.For`'s `LengthRequiredHttp10`: a 1.0 POST or PUT without a
+    /// length or transfer coding is a 400; a 1.0 GET stays bodyless.
+    #[tokio::test]
+    async fn an_http10_post_without_framing_is_length_required() {
+        for wire in [
+            "POST / HTTP/1.0\r\nHost: example.com\r\n\r\n",
+            "PUT / HTTP/1.0\r\nHost: example.com\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request(&mut server).await });
+            client.write_all(wire.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            assert_reject(&answer, "400 Bad Request");
+            assert!(task.await.unwrap().is_none(), "{wire:?}");
+        }
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(task.await.unwrap().is_some());
+    }
+
+    /// `ValidateNonOriginHostHeader` checks the Host grammar on asterisk-form
+    /// requests as well.
+    #[tokio::test]
+    async fn an_asterisk_request_validates_its_host_header() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"OPTIONS * HTTP/1.1\r\nHost: a b\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_reject(&answer, "400 Bad Request");
         assert!(task.await.unwrap().is_none());
     }
 
