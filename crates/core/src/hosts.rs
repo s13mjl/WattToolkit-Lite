@@ -17,6 +17,8 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const MARK_START: &str = "# Steam++ Start";
 const MARK_END: &str = "# Steam++ End";
@@ -112,6 +114,13 @@ fn is_mark(line: &str, mark: &str) -> bool {
     normalized.eq_ignore_ascii_case(mark)
 }
 
+/// `Split(' ', RemoveEmptyEntries)`: the original splits a hosts line on the
+/// single space only, so a tab-separated `{ip}{TAB}{host}` line stays one
+/// (malformed) token and is written back untouched.
+fn space_tokens(line: &str) -> Vec<&str> {
+    line.split(' ').filter(|token| !token.is_empty()).collect()
+}
+
 /// How the original's `HandleLineV2` classifies one hosts line.
 enum HostsLine<'a> {
     /// Written back untouched: blanks, comments, malformed entries and lines
@@ -127,7 +136,7 @@ enum HostsLine<'a> {
 }
 
 fn classify_hosts_line(line: &str) -> HostsLine<'_> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let tokens = space_tokens(line);
     if tokens.len() < 2 || tokens[0].starts_with('#') {
         return HostsLine::Keep;
     }
@@ -143,7 +152,7 @@ fn classify_hosts_line(line: &str) -> HostsLine<'_> {
 /// A backup-block entry in the original's format: `#{line_number} {line_value}`;
 /// the value is every token after the number joined by single spaces.
 fn parse_backup_line(line: &str) -> Option<(usize, String)> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let tokens = space_tokens(line);
     if tokens.len() < 3 {
         return None;
     }
@@ -164,7 +173,7 @@ fn drop_trailing_blank(lines: &mut Vec<String>) {
 
 /// `insert_mark_datas[domain] = ip`: a later duplicate replaces the earlier one.
 fn block_kept_record(kept: &mut Vec<(String, String)>, domain: &str, text: &str) {
-    let ip = text.split_whitespace().next().unwrap_or_default();
+    let ip = space_tokens(text).first().copied().unwrap_or_default();
     if let Some(slot) = kept.iter_mut().find(|(seen, _)| seen == domain) {
         slot.1 = ip.to_string();
     } else {
@@ -330,7 +339,7 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
     if read_hosts_at(path).is_some_and(|content| has_duplicate_markers(&content)) {
         recover_duplicate_markers(path)?;
     }
-    let content = read_hosts_at(path).unwrap_or_default();
+    let content = read_hosts_at(path).unwrap_or_else(|| DEFAULT_HOSTS.to_string());
     // The original's dictionary is ordinal: matching is case-sensitive.
     let managed: HashSet<String> = entries
         .iter()
@@ -485,11 +494,13 @@ pub fn update_hosts(entries: &[(String, String)]) -> Result<(), String> {
     update_hosts_at(&hosts_file_path(), entries)
 }
 
-/// Whether the file still carries our block with every expected entry.
+/// Whether the file still carries our block with every expected entry and no
+/// managed mapping outside it.
 ///
-/// The original runs a `FileSystemWatcher` while Hosts acceleration is active and
-/// re-applies the block whenever another program rewrites the file; this is the
-/// condition that check answers.
+/// The original runs a `FileSystemWatcher` while Hosts acceleration is active
+/// and re-merges the file on every external change; a mapping for a managed
+/// host outside the block (say, `github.com` added by hand) is exactly what
+/// that re-merge moves into the backup block, so it breaks "intact" here too.
 pub fn block_is_intact(entries: &[(String, String)]) -> bool {
     block_is_intact_at(&hosts_file_path(), entries)
 }
@@ -499,14 +510,40 @@ fn block_is_intact_at(path: &Path, entries: &[(String, String)]) -> bool {
         return false;
     };
     let text = String::from_utf8_lossy(&bytes);
-    if !text.contains(MARK_START) && !text.contains(LEGACY_MARK_START) {
-        return false;
-    }
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    entries.iter().all(|(host, ip)| {
-        lines
+    let Some(start) = lines
+        .iter()
+        .position(|line| is_mark(line, MARK_START) || is_mark(line, LEGACY_MARK_START))
+    else {
+        return false;
+    };
+    let Some(end_offset) = lines[start + 1..]
+        .iter()
+        .position(|line| is_mark(line, MARK_END) || is_mark(line, LEGACY_MARK_END))
+    else {
+        return false;
+    };
+    let end = start + 1 + end_offset;
+    let block = &lines[start..=end];
+    let all_present = entries.iter().all(|(host, ip)| {
+        block
             .iter()
             .any(|line| line.eq_ignore_ascii_case(&format!("{ip} {host}")))
+    });
+    if !all_present {
+        return false;
+    }
+    // The original's merge matches managed domains ordinally, so an exact
+    // second-token hit outside the block is a mapping it would move.
+    lines.iter().enumerate().all(|(index, line)| {
+        if index >= start && index <= end {
+            return true;
+        }
+        let tokens = space_tokens(line);
+        if tokens.len() < 2 || tokens[0].starts_with('#') {
+            return true;
+        }
+        !entries.iter().any(|(host, _)| tokens[1] == host)
     })
 }
 
@@ -514,7 +551,7 @@ fn remove_hosts_at(path: &Path) -> Result<(), String> {
     if read_hosts_at(path).is_some_and(|content| has_duplicate_markers(&content)) {
         recover_duplicate_markers(path)?;
     }
-    let content = read_hosts_at(path).unwrap_or_default();
+    let content = read_hosts_at(path).unwrap_or_else(|| DEFAULT_HOSTS.to_string());
     let mut main_lines: Vec<String> = Vec::new();
     let mut carried: Vec<(Option<usize>, String)> = Vec::new();
     let mut phase = Phase::Main;
@@ -598,13 +635,38 @@ const DEFAULT_HOSTS: &str = "\
 #\t::1             localhost
 ";
 
+/// Held by the Hosts-mode watcher while it checks and rewrites the file, and by
+/// `reset_file` while it clears it: the original's `ResetFile` disposes its
+/// `FileSystemWatcher` first, so a reset can never be undone by an in-flight
+/// re-apply.
+static HOSTS_WATCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Set by `reset_file`; the watcher stops re-applying the block when it sees
+/// this, and the next Hosts start clears it before writing again.
+static RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn watch_lock() -> &'static Mutex<()> {
+    &HOSTS_WATCH_LOCK
+}
+
+pub(crate) fn reset_requested() -> bool {
+    RESET_REQUESTED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn clear_reset_requested() {
+    RESET_REQUESTED.store(false, Ordering::Relaxed);
+}
+
 /// Reset the hosts file to the Windows default sample (mirrors ResetFile).
 pub fn reset_file() -> Result<(), String> {
+    let _guard = watch_lock().lock().unwrap();
+    RESET_REQUESTED.store(true, Ordering::Relaxed);
     write_hosts_at(&hosts_file_path(), DEFAULT_HOSTS)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     /// The watcher condition: the block and all entries must still be present.
     #[test]
     fn an_overwritten_hosts_file_is_detected() {
@@ -638,6 +700,65 @@ mod tests {
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    /// A tab between IP and host is not the original's single-space separator:
+    /// the line stays malformed and is written back untouched, not treated as a
+    /// mapping to move into the backup block.
+    #[test]
+    fn a_tab_separated_mapping_is_left_untouched() {
+        let path = temp_hosts();
+        let tabbed = "1.2.3.4" + "\t" + "example.com";
+        write_hosts_at(&path, &format!("{tabbed}\r\n")).unwrap();
+        update_hosts_at(
+            &path,
+            &[("example.com".to_string(), "127.0.0.1".to_string())],
+        )
+        .unwrap();
+        let updated = read_hosts_at(&path).unwrap();
+        assert!(updated.contains(tabbed), "{updated}");
+        assert!(updated.contains("127.0.0.1 example.com"), "{updated}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A missing hosts file is created from the Windows sample before the merge
+    /// (the original's read path), not from an empty string.
+    #[test]
+    fn a_missing_hosts_file_starts_from_the_windows_sample() {
+        let path = temp_hosts();
+        let _ = std::fs::remove_file(&path);
+        update_hosts_at(
+            &path,
+            &[("example.com".to_string(), "127.0.0.1".to_string())],
+        )
+        .unwrap();
+        let updated = read_hosts_at(&path).unwrap();
+        assert!(updated.contains("Microsoft HOSTS file"), "{updated}");
+        assert!(updated.contains(MARK_START), "{updated}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A managed mapping outside the block is what the original's watcher
+    /// re-merges, so the file no longer counts as intact.
+    #[test]
+    fn a_managed_mapping_outside_the_block_breaks_intactness() {
+        let path = temp_hosts();
+        let entries = vec![("example.com".to_string(), "127.0.0.1".to_string())];
+        write_hosts_at(
+            &path,
+            &format!(
+                "5.6.7.8 example.com\r\n# Steam++ Start\r\n127.0.0.1 example.com\r\n# Steam++ End\r\n"
+            ),
+        )
+        .unwrap();
+        assert!(!block_is_intact_at(&path, &entries));
+        write_hosts_at(
+            &path,
+            &format!("# Steam++ Start\r\n127.0.0.1 example.com\r\n# Steam++ End\r\n"),
+        )
+        .unwrap();
+        assert!(block_is_intact_at(&path, &entries));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

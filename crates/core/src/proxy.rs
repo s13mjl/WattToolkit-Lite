@@ -414,11 +414,10 @@ struct Inner {
     tasks: Vec<JoinHandle<()>>,
     windivert_stop: Option<DnsStopHandle>,
     /// Stop flag of the Hosts-mode re-apply poller (`HostsFileServiceImpl`'s
-    /// `FileSystemWatcher` equivalent).
+    /// `FileSystemWatcher` equivalent). The lock it shares with `stop`, the
+    /// reset action and the poller lives in `hosts` so a reset can dispose it
+    /// like the original's `ResetFile` does.
     hosts_watch_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Serialises the poller's re-apply with `stop`'s block removal, so the
-    /// poller cannot write the block back between the removal and its own stop.
-    hosts_watch_lock: Arc<Mutex<()>>,
     /// One stop flag per running loopback port rewrite (`TcpInterceptHostedService`
     /// runs one interceptor per port pair, and they stop with the proxy).
     tcp_redirect_stop: Vec<TcpStopHandle>,
@@ -527,7 +526,6 @@ impl ProxyManager {
                 tasks: Vec::new(),
                 windivert_stop: None,
                 hosts_watch_stop: None,
-                hosts_watch_lock: Arc::new(Mutex::new(())),
                 tcp_redirect_stop: Vec::new(),
                 log_tx: None,
                 stats,
@@ -868,6 +866,9 @@ impl ProxyManager {
                 })?;
                 // 2. Write hosts entries.
                 if !hosts_entries.is_empty() {
+                    // A previous run's ResetFile holds the watcher off; this
+                    // start is an explicit write, so the hold is lifted.
+                    hosts::clear_reset_requested();
                     if let Err(e) = hosts::update_hosts(&hosts_entries) {
                         self.stop_inner();
                         return Err(format!("update hosts failed: {e}"));
@@ -881,7 +882,7 @@ impl ProxyManager {
                     let watch_lock = {
                         let mut g = self.inner.lock().unwrap();
                         g.hosts_watch_stop = Some(stop.clone());
-                        g.hosts_watch_lock.clone()
+                        hosts::watch_lock()
                     };
                     let entries = hosts_entries.clone();
                     std::thread::spawn(move || {
@@ -893,6 +894,13 @@ impl ProxyManager {
                             // written back afterwards.
                             let _guard = watch_lock.lock().unwrap();
                             if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // `ResetFile` disposed the watcher before writing
+                            // its default content; the reset action asks for
+                            // the same here, so the block is not re-applied
+                            // behind the user's back.
+                            if hosts::reset_requested() {
                                 break;
                             }
                             if !hosts::block_is_intact(&entries) {
@@ -924,8 +932,7 @@ impl ProxyManager {
                         // re-apply must finish before the block is removed or it
                         // could write the block back. Same serialisation as
                         // `stop`.
-                        let watch_lock = self.inner.lock().unwrap().hosts_watch_lock.clone();
-                        let _guard = watch_lock.lock().unwrap();
+                        let _guard = hosts::watch_lock().lock().unwrap();
                         let _ = hosts::remove_by_tag();
                         return Err(format!("443 起无可用端口（可能需要管理员权限）: {e}"));
                     }
@@ -1378,7 +1385,7 @@ impl ProxyManager {
                     if let Some(flag) = g.hosts_watch_stop.take() {
                         flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    g.hosts_watch_lock.clone()
+                    hosts::watch_lock()
                 };
                 let _guard = watch_lock.lock().unwrap();
                 if hosts::contains_by_tag() {
