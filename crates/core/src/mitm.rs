@@ -752,6 +752,7 @@ async fn handle_h2_request(
     let task_rt = rt.clone();
     let task_host = host.clone();
     let task_connect = connect_host.clone();
+    let task_fail = fail_tx.clone();
     let mut task = Some(tokio::spawn(async move {
         let mut response_writer = response_writer;
         let pool = upstream_pool();
@@ -771,7 +772,7 @@ async fn handle_h2_request(
             },
             None => BodySource::Buffered,
         };
-        forward_one(
+        let result = forward_one(
             &mut response_writer,
             &task_req,
             &task_host,
@@ -786,7 +787,24 @@ async fn handle_h2_request(
             true,
             None,
         )
-        .await
+        .await;
+        // Kestrel's header enumerator validates trailing fields like any other
+        // header: `connection`, or `te` other than the exact bytes `trailers`,
+        // is a *connection* error even after the response started. The check
+        // runs only when the stream already ended, so it cannot hang a request
+        // whose body was abandoned mid-flight.
+        if h2_body.recv.is_end_stream() {
+            if let Ok(Some(trailers)) = h2_body.recv.trailers().await {
+                let violation = trailers.iter().any(|(name, value)| {
+                    let name = name.as_str();
+                    name == "connection" || (name == "te" && value.as_bytes() != b"trailers")
+                });
+                if violation {
+                    let _ = task_fail.try_send(());
+                }
+            }
+        }
+        result
     }));
 
     let mut head = tokio::select! {
