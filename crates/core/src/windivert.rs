@@ -1032,7 +1032,7 @@ mod tests {
         packet[41] = 0; // header length: 8 bytes
         packet[6] = 0; // IPv6 next header: hop-by-hop options
         let total = total + 8;
-        packet[4..6].copy_from_slice(&((total as u16 - 40) as u16));
+        packet[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
         let mut len = total;
         assert_eq!(
             windivert_modify_dns_packet(&mut packet, &mut len, &mut addr, &domains).as_deref(),

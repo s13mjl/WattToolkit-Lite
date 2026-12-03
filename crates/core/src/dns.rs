@@ -6,8 +6,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::IpAddr;
-#[cfg(windows)]
-use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
