@@ -5860,9 +5860,14 @@ async fn dial_forward_upstream(
         // is the one in `handle_connect` - so an unmatched host is dialled by name
         // rather than answered with 502 (P2-9b).
         if system_ips.is_empty() {
-            // The analysis chain had no answer - an IP literal or a dotless name,
-            // which the guard never resolves, `OnlyEnableProxyScript` which skips
-            // it, or a chain that came back empty.
+            // A domain-like, guarded name whose analysis chain came back empty:
+            // the original's ConnectCallback enumeration throws
+            // (`AggregateException` -> `Request` 502), so no name dial happens.
+            // Only names the guard never runs for - an IP literal, a dotless
+            // host, or `OnlyEnableProxyScript` - fall back to a name dial.
+            if is_domain_form(host) && !cfg.only_enable_proxy_script {
+                return None;
+            }
             rt.send_log(format!(
                 "[HTTP] {host}:{port} is not in the manifest, dialling it by name"
             ));
