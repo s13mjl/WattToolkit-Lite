@@ -1298,6 +1298,9 @@ const H2_HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(130);
 enum UpstreamFailure {
     Connect,
     NoResponse,
+    /// A request header name is not an RFC token: the `HttpRequestMessage`
+    /// header copy throws, reported as `RequestCreation`.
+    BadHeaderName,
     TooLarge,
     TimedOut,
     /// The activity window elapsed while reading the client body; YARP blames
@@ -2473,6 +2476,50 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         ));
         return keep;
     }
+    // The header copy onto the outgoing `HttpRequestMessage` runs after
+    // `GetHttpMethod` and before any dial: a non-token name is
+    // `RequestCreation` with `FormatException`'s text as the body.
+    if !http1::header_names_are_tokens(&req.headers) {
+        let keep = !http10 && !client_close;
+        let _ = write_half
+            .write_all(&http1::forwarder_error_with_status(
+                502,
+                "Bad Gateway",
+                http1::ForwarderError::RequestCreation,
+                http1::INVALID_HEADER_NAME_MESSAGE,
+                crate::fwd::allow_private_network(req),
+                http10,
+                client_close,
+                false,
+            ))
+            .await;
+        // The forwarder never read the body; Kestrel drains it after the
+        // response so the connection can serve the next request.
+        if keep {
+            if let BodySource::Streamed(framing) = &body {
+                if http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        rt.send_log(format!(
+            "{}
+{}",
+            crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                502,
+                started.elapsed(),
+            ),
+            http1::INVALID_HEADER_NAME_MESSAGE,
+        ));
+        return keep;
+    }
     let agent_on = crate::fwd::agent_config(&cfg).is_some();
     // The original `ConnectCallback` hand-builds the TLS stream and never sets
     // `SslClientAuthenticationOptions.ApplicationProtocols`
@@ -2970,6 +3017,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // still be on the client stream, so the connection closes instead of
         // risking a desynchronized next request.
         Err(UpstreamFailure::NoResponse)
+        | Err(UpstreamFailure::BadHeaderName)
         | Err(UpstreamFailure::TooLarge)
         | Err(UpstreamFailure::TimedOut) => {
             !matches!(&body, BodySource::Streamed(framing) if http1::framing_has_body(Some(*framing)))
@@ -3091,6 +3139,11 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     502,
                     http1::ForwarderError::Request,
                     "An error occurred while sending the request.".to_string(),
+                ),
+                UpstreamFailure::BadHeaderName => (
+                    502,
+                    http1::ForwarderError::RequestCreation,
+                    http1::INVALID_HEADER_NAME_MESSAGE.to_string(),
                 ),
                 _ => (
                     502,

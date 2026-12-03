@@ -472,12 +472,16 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             reject_parse(stream, reject, "400 Bad Request").await;
             return None;
         };
-        // No whitespace before the colon, no empty or non-token header names
-        // (stricter than Kestrel, which takes any ASCII except SP/TAB/NUL;
-        // registered). The value keeps every byte but NUL - Kestrel decodes
-        // it with `checkForNewlineChars: false` and YARP forwards it
-        // unvalidated.
-        if name.is_empty() || !name.bytes().all(is_token_byte) || value.bytes().any(|b| b == 0) {
+        // Kestrel takes any ASCII header name without SP/TAB/NUL; the RFC-token
+        // grammar only matters when YARP copies the headers (answered 502
+        // there). The value keeps every byte but NUL - Kestrel decodes it with
+        // `checkForNewlineChars: false` and YARP forwards it unvalidated.
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| b == 0 || b > 0x7f || b == b' ' || b == b'\t')
+            || value.bytes().any(|b| b == 0)
+        {
             reject_parse(stream, reject, "400 Bad Request").await;
             return None;
         }
@@ -1718,6 +1722,18 @@ pub(crate) const EXPECT_100_TIMEOUT: std::time::Duration = std::time::Duration::
 /// `ProduceContinueAsync` compares only the first `Expect` value, exactly
 /// `100-continue`; the header is still forwarded to the origin, whose reply
 /// decides whether the body is sent at all.
+/// `FormatException` text .NET raises for a header name that is not an RFC
+/// token, when YARP copies the request headers onto the outgoing message.
+pub const INVALID_HEADER_NAME_MESSAGE: &str = "The header name format is invalid.";
+
+/// Whether every request header name is an RFC token - the grammar .NET's
+/// `HttpHeaders` enforces when YARP creates the outgoing request.
+pub fn header_names_are_tokens(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .all(|(name, _)| !name.is_empty() && name.bytes().all(is_token_byte))
+}
+
 pub(crate) fn expects_continue(req: &HttpRequest) -> bool {
     req.headers
         .iter()
@@ -7036,6 +7052,24 @@ mod tests {
         );
         let tabbed = response_head(200, &[("Content-Type", "text\tplain")]);
         assert_eq!(response_head_rejection(&tabbed), None);
+    }
+
+    /// Kestrel's parser takes any ASCII name without SP/TAB/NUL; the token
+    /// grammar belongs to the YARP request copy, not to the parser.
+    #[tokio::test]
+    async fn a_permissive_ascii_header_name_parses() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX(Foo: v\r\n\r\n")
+            .await
+            .unwrap();
+        let req = task.await.unwrap().unwrap();
+        assert!(req
+            .headers
+            .iter()
+            .any(|(name, value)| name == "X(Foo" && value == "v"));
+        assert!(!header_names_are_tokens(&req.headers));
     }
 
     /// A request header value keeps everything but NUL (`GetRequestHeaderString`

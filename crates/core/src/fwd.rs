@@ -5332,6 +5332,32 @@ async fn handle_http_body(
             return Ok(!close_after);
         }
     }
+    // `CreateRequestMessageAsync` copies the headers onto the
+    // `HttpRequestMessage` before any dial: a name that is not an RFC token
+    // throws `FormatException` there, reported as `RequestCreation` with a
+    // 502. The manifest lookup, 302 and guard above ran first, like the
+    // middleware.
+    if !http1::header_names_are_tokens(&req2.headers) {
+        let keep = send_forwarder_error(
+            tcp,
+            http1::ForwarderError::RequestCreation,
+            http1::INVALID_HEADER_NAME_MESSAGE,
+            allow_private_network(&req2),
+            http10,
+            client_close,
+            true,
+            req2.method.eq_ignore_ascii_case("HEAD"),
+        )
+        .await;
+        if keep
+            && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                .await
+                .is_err()
+        {
+            return Ok(false);
+        }
+        return Ok(keep);
+    }
     // Same rule as the CONNECT tunnel: with the agent on, the candidate sequence
     // is bypassed and the agent is asked to reach the target itself.
     if let Some(agent) = agent_config(&cfg) {
