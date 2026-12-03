@@ -465,7 +465,8 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // mismatch is a 400; HTTP/1.0 without a Host has nothing to compare. An
     // absolute target `Uri.TryCreate` cannot parse is rejected on its own.
     if starts_with_http_scheme(target) {
-        let Some(authority) = absolute_target_authority(&String::from_utf8_lossy(target)) else {
+        let target_text = String::from_utf8_lossy(target);
+        let Some(authority) = absolute_target_authority(&target_text) else {
             write_reject(stream, "400 Bad Request").await;
             return None;
         };
@@ -481,7 +482,12 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             } else {
                 443
             };
-            if host_value != &authority && host_value != &format!("{authority}:{default_port}") {
+            // The spelled-out default port is a second accepted form only while
+            // `Uri.IsDefaultPort` holds; a target with a non-default port must
+            // match its authority verbatim.
+            let spelled_default = absolute_target_is_default_port(&target_text, default_port)
+                && host_value == &format!("{authority}:{default_port}");
+            if host_value != &authority && !spelled_default {
                 write_reject(stream, "400 Bad Request").await;
                 return None;
             }
@@ -2064,6 +2070,32 @@ pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
                 Some(format!("{host}:{port}"))
             }
         }
+    }
+}
+
+/// `Uri.IsDefaultPort` for an absolute target: its authority omits the port
+/// or spells out the scheme's default one.
+fn absolute_target_is_default_port(target: &str, default_port: u16) -> bool {
+    let Some(rest) = strip_absolute_scheme(target) else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let port = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.find(']') {
+            Some(close) => authority[close + 2..].strip_prefix(':'),
+            None => None,
+        }
+    } else {
+        authority.rsplit_once(':').map(|(_, port)| port)
+    };
+    match port {
+        None => true,
+        Some(port) => port.parse::<u16>().ok() == Some(default_port),
     }
 }
 
@@ -6234,6 +6266,8 @@ mod tests {
         expect_400("GET http://example.com/x HTTP/1.1\r\nHost: other.com\r\n\r\n").await;
         expect_400("GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
         expect_400("GET http://example.com/x HTTP/1.1\r\nHost: EXAMPLE.com\r\n\r\n").await;
+        expect_400("GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com:8080:80\r\n\r\n")
+            .await;
         expect_400("GET http:// HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
     }
 
