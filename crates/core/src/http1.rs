@@ -1009,8 +1009,7 @@ async fn pump_write<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// [`read_chunk_line`] with the per-read activity window made observable.
-/// [`pump_read_chunk_line`]'s strict counterpart for request chunk framing:
+/// The strict counterpart of `read_chunk_line` for request chunk framing:
 /// the line must end in CRLF with no other CR in it (Kestrel's
 /// `Http1ChunkedEncodingMessageBody` rejects bare-LF framing).
 async fn pump_read_strict_chunk_line<R: AsyncReadExt + Unpin>(
@@ -1081,30 +1080,6 @@ async fn pump_read_request_trailer_line<R: AsyncReadExt + Unpin>(
         }
         line.push(byte[0]);
         if cost >= remaining {
-            return Err(PumpFailure::ClientFailed);
-        }
-    }
-}
-
-async fn pump_read_chunk_line<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-    idle: std::time::Duration,
-) -> Result<Vec<u8>, PumpFailure> {
-    const MAX_CHUNK_LINE: usize = 16 * 1024;
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if pump_read(reader, &mut byte, idle).await? == 0 {
-            return Err(PumpFailure::ClientFailed);
-        }
-        if byte[0] == b'\n' {
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(line);
-        }
-        line.push(byte[0]);
-        if line.len() > MAX_CHUNK_LINE {
             return Err(PumpFailure::ClientFailed);
         }
     }
