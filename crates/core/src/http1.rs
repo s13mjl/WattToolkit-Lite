@@ -4500,7 +4500,11 @@ fn raw_url_parts(target: &str) -> (String, Option<String>) {
             }
             path
         }
-        None => remove_dot_segments(&decode_path(path_part)),
+        // Origin-form: Kestrel's `Path` is the percent-decoded raw target with
+        // **no** dot-segment normalization (the application is expected to
+        // canonicalize); only the absolute-form branch goes through
+        // `Uri.LocalPath`, which collapses dots.
+        None => decode_path(path_part),
     };
     (path, query)
 }

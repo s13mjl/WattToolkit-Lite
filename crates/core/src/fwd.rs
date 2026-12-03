@@ -2331,6 +2331,30 @@ mod tests {
             ),
             "GET http://h/b/c responded 302 in 0 ms"
         );
+        // Origin-form keeps dot segments (`Request.Path` is only decoded);
+        // an absolute target goes through `Uri.LocalPath`, which collapses.
+        assert_eq!(
+            request_log_line(
+                "GET",
+                "http",
+                "h",
+                "/a/../b?x=1",
+                200,
+                std::time::Duration::ZERO
+            ),
+            "GET http://h/a/../b responded 200 in 0 ms"
+        );
+        assert_eq!(
+            request_log_line(
+                "GET",
+                "http",
+                "h",
+                "http://h/a/../b",
+                200,
+                std::time::Duration::ZERO
+            ),
+            "GET http://h/b responded 200 in 0 ms"
+        );
     }
 
     /// The middleware presets `true` before YARP's concatenating copy: the
