@@ -2566,7 +2566,9 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // raw Host header, port included when the client sent one - so a name
         // like `host:8443` has no DNS answer and lands in the 500, exactly like
         // the plain leg.
-        let guard_name = req.header("Host").unwrap_or(host);
+        // `Request.Host.Value` is empty when the client sent no Host header:
+        // the guard still queries that empty name.
+        let guard_name = req.header("Host").unwrap_or("");
         let guard = crate::dns::resolve_a_checked(
             guard_name,
             crate::dns::DNSPOD_SERVERS,

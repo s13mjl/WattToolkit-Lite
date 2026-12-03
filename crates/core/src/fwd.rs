@@ -2484,6 +2484,59 @@ mod tests {
         );
     }
 
+    /// `Request.Host.Value` is empty for an HTTP/1.0 absolute-form request
+    /// without a Host header: the guard queries the empty name, and the empty
+    /// answer is the pollution 500 - there is no fallback to the target host.
+    #[tokio::test]
+    async fn a_guard_without_a_host_header_queries_the_empty_name() {
+        let doh =
+            crate::dns::doh_named_stub("probe.example", std::net::Ipv4Addr::new(192, 0, 2, 9))
+                .await;
+        let cfg = ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        };
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(cfg)),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let req = http1::HttpRequest {
+            method: "GET".to_string(),
+            path: "http://probe.example.:9/x".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let task = tokio::spawn(async move {
+            handle_http(&mut server, req, &rt).await.unwrap();
+        });
+        let mut buf = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut buf),
+        )
+        .await
+        .expect("the guard never answered")
+        .unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("DNS 污染"), "{text}");
+        task.await.unwrap();
+    }
+
     #[tokio::test]
     async fn an_unmatched_domain_is_forwarded_at_the_doh_answer() {
         // The guard and `DomainResolver`'s default branch both read the DoH stub,
@@ -5529,7 +5582,10 @@ async fn handle_http_body(
         // like `host:8080` has no DNS answer and lands in the 500 below, which
         // is the original's own behaviour; only the message uses the bare host
         // (`Request.Host.Host`).
-        let guard_name = req.header("Host").unwrap_or(host.as_str());
+        // `Request.Host.Value` is empty when the client sent no Host header
+        // (HTTP/1.0 absolute form): the guard still queries that empty name -
+        // there is no fallback to the parsed authority.
+        let guard_name = req.header("Host").unwrap_or("");
         let guard = dns::resolve_a_checked(
             guard_name,
             dns::DNSPOD_SERVERS,

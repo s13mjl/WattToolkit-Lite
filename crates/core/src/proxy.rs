@@ -226,7 +226,10 @@ async fn run_http_redirect_on(
                         // `AnalysisDomainIpAsync(Request.Host.Value!, ...)`: the
                         // raw Host header, port included; a name with a port has
                         // no DNS answer and lands in the 500.
-                        let guard_name = req.header("Host").unwrap_or(hostname.as_str());
+                        // `Request.Host.Value` is empty when the client sent no
+                        // Host header (HTTP/1.0); the guard queries that empty
+                        // name - there is no fallback to the parsed authority.
+                        let guard_name = req.header("Host").unwrap_or("");
                         let guard = crate::dns::resolve_a_checked(
                             guard_name,
                             crate::dns::DNSPOD_SERVERS,
