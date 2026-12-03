@@ -3642,6 +3642,54 @@ mod tests {
         task.await.unwrap().unwrap();
         upstream_task.await.unwrap();
     }
+    /// `CreateRequestMessageAsync`'s header copy rejects a non-token header
+    /// name before any dial: `RequestCreation` carrying FormatException's text.
+    #[tokio::test]
+    async fn a_non_token_request_header_name_is_a_requestcreation_502() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX(Bad: v\r\nConnection: close\r\n\r\n",
+                    up_addr.port(),
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(
+            text.contains("RequestCreation:The header name format is invalid."),
+            "{text}"
+        );
+        task.await.unwrap().unwrap();
+        // The request never reached the origin.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), upstream.accept())
+                .await
+                .is_err()
+        );
+    }
 
     /// An HTTP/1.0 client's chunked body cannot be forwarded chunked: .NET
     /// buffers the content and sends it with a Content-Length.
