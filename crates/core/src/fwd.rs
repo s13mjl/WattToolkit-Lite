@@ -5409,8 +5409,14 @@ async fn handle_http_body(
     let mut system_ips: Vec<IpAddr> = Vec::new();
     if !accelerated && selection.is_none() && is_domain_form(&host) && !cfg.only_enable_proxy_script
     {
+        // `AnalysisDomainIpAsync(context.Request.Host.Value!, ...)` is handed
+        // the raw Host header - port included when the client sent one. A name
+        // like `host:8080` has no DNS answer and lands in the 500 below, which
+        // is the original's own behaviour; only the message uses the bare host
+        // (`Request.Host.Host`).
+        let guard_name = req.header("Host").unwrap_or(host.as_str());
         let guard = dns::resolve_a_checked(
-            &host,
+            guard_name,
             dns::DNSPOD_SERVERS,
             cfg.use_doh,
             &cfg.custom_doh_address,

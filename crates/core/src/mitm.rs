@@ -2562,9 +2562,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     ) {
         // `DnsAnalysisServiceSwitchImpl`: with `UseDoh` the DoH endpoint answers
         // and the server list is ignored; otherwise the plain query runs
-        // against `DNS_Dnspods`.
+        // against `DNS_Dnspods`. The name is `context.Request.Host.Value!` - the
+        // raw Host header, port included when the client sent one - so a name
+        // like `host:8443` has no DNS answer and lands in the 500, exactly like
+        // the plain leg.
+        let guard_name = req.header("Host").unwrap_or(host);
         let guard = crate::dns::resolve_a_checked(
-            host,
+            guard_name,
             crate::dns::DNSPOD_SERVERS,
             cfg.use_doh,
             &cfg.custom_doh_address,
