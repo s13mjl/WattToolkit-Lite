@@ -2748,6 +2748,35 @@ fn keep_alive_retires(head: &ResponseHead) -> bool {
     false
 }
 
+/// `Keep-Alive: timeout=N` with `N >= 2` caps how long the origin connection
+/// may idle (`_keepAliveTimeoutSeconds = N - 1`). A later valid `timeout`
+/// overrides an earlier one; `0/1` is the retire case (`keep_alive_retires`),
+/// not a limit.
+pub(crate) fn keep_alive_idle_limit(head: &ResponseHead) -> Option<std::time::Duration> {
+    let mut limit: Option<std::time::Duration> = None;
+    for (k, v) in &head.headers {
+        if !k.eq_ignore_ascii_case("Keep-Alive") {
+            continue;
+        }
+        let Some(items) = parse_name_value_list(v) else {
+            continue;
+        };
+        for (name, value) in items {
+            if !name.eq_ignore_ascii_case("timeout") {
+                continue;
+            }
+            if let Some(raw) = value.as_deref() {
+                if let Some(seconds) = parse_int32_header(raw) {
+                    if seconds >= 2 {
+                        limit = Some(std::time::Duration::from_secs(seconds as u64 - 1));
+                    }
+                }
+            }
+        }
+    }
+    limit
+}
+
 /// `NameValueHeaderValue` list parsing (`GetNameValueListLength`): commas
 /// separate items, empty items are skipped, each item is `token[=token|"quoted"]`
 /// with OWS around the separator and the `=`. `None` when any item is invalid.
@@ -6575,6 +6604,35 @@ mod tests {
         // An unparsable list has no effect at all.
         assert!(!close(&[("Keep-Alive", "bad item")]));
         assert!(!close(&[("Keep-Alive", "timeout=1;")]));
+    }
+
+    /// `timeout >= 2` caps the idle reuse at N-1 seconds (`_keepAliveTimeout
+    /// Seconds`); later valid values win, invalid ones leave the earlier
+    /// value, and the retire values/signs/quotes are not limits.
+    #[test]
+    fn a_keep_alive_timeout_caps_the_idle_reuse() {
+        use std::time::Duration;
+        let limit = |headers: &[(&str, &str)]| keep_alive_idle_limit(&response_head(200, headers));
+        assert_eq!(
+            limit(&[("Keep-Alive", "timeout=5")]),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            limit(&[("Keep-Alive", "timeout=2")]),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(limit(&[("Keep-Alive", "timeout=1")]), None);
+        assert_eq!(limit(&[("Keep-Alive", "timeout=+5")]), None);
+        assert_eq!(limit(&[("Keep-Alive", "timeout=\"5\"")]), None);
+        assert_eq!(
+            limit(&[("Keep-Alive", "timeout=5, timeout=3")]),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            limit(&[("Keep-Alive", "timeout=5, timeout=x")]),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(limit(&[]), None);
     }
 
     /// Any origin `Transfer-Encoding` makes YARP drop the copied

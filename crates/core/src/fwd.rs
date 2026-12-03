@@ -48,7 +48,12 @@ pub struct PlainUpstreamPool {
 struct PlainPoolState {
     entries: std::collections::HashMap<
         (String, u16),
-        Vec<(TcpStream, std::time::Instant, std::time::Instant)>,
+        Vec<(
+            TcpStream,
+            std::time::Instant,
+            std::time::Instant,
+            Option<std::time::Duration>,
+        )>,
     >,
     /// Current handler generation per origin host (see `PLAIN_POOL_FIRST_AGE`).
     /// The original factory keys its handlers by `LifeTimeKey.Domain` =
@@ -85,11 +90,17 @@ const PLAIN_POOL_FIRST_AGE: std::time::Duration = std::time::Duration::from_secs
 fn plain_reusable(
     returned: &std::time::Instant,
     created: &std::time::Instant,
+    idle_limit: Option<std::time::Duration>,
     generation: Option<&PlainGeneration>,
     now: std::time::Instant,
 ) -> bool {
     if returned.elapsed() >= PLAIN_POOL_IDLE {
         return false;
+    }
+    if let Some(limit) = idle_limit {
+        if returned.elapsed() >= limit {
+            return false;
+        }
     }
     match generation {
         Some(gen) => now < gen.deadline && *created >= gen.started,
@@ -179,8 +190,8 @@ impl PlainUpstreamPool {
         }
         let generation = state.generation.get(host).copied();
         let entries = state.entries.get_mut(&key)?;
-        while let Some((stream, returned, created)) = entries.pop() {
-            if plain_reusable(&returned, &created, generation.as_ref(), now)
+        while let Some((stream, returned, created, idle_limit)) = entries.pop() {
+            if plain_reusable(&returned, &created, idle_limit, generation.as_ref(), now)
                 && connection_is_idle(&stream)
             {
                 if entries.is_empty() {
@@ -202,6 +213,7 @@ impl PlainUpstreamPool {
         stream: TcpStream,
         created_at: std::time::Instant,
         first_use_at: std::time::Instant,
+        idle_limit: Option<std::time::Duration>,
     ) {
         let now = std::time::Instant::now();
         let mut state = self.idle.lock().unwrap();
@@ -234,8 +246,8 @@ impl PlainUpstreamPool {
         } = &mut *state;
         entries.retain(|(entry_host, _), list| {
             let gen = generation.get(entry_host).copied();
-            list.retain(|(_, returned, created)| {
-                plain_reusable(returned, created, gen.as_ref(), now)
+            list.retain(|(_, returned, created, limit)| {
+                plain_reusable(returned, created, *limit, gen.as_ref(), now)
             });
             !list.is_empty()
         });
@@ -253,7 +265,7 @@ impl PlainUpstreamPool {
         }
         let list = entries.entry(key).or_default();
         if list.len() < PLAIN_POOL_PER_KEY {
-            list.push((stream, now, created_at));
+            list.push((stream, now, created_at, idle_limit));
         }
     }
 }
@@ -2139,6 +2151,7 @@ mod tests {
             client,
             now - std::time::Duration::from_secs(5),
             now - std::time::Duration::from_secs(15),
+            None,
         );
         assert!(pool.take("generation.test", addr.port()).is_none());
 
@@ -2146,7 +2159,7 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (_server, _) = listener.accept().await.unwrap();
         let fresh = std::time::Instant::now();
-        pool.put("generation.test", addr.port(), client, fresh, fresh);
+        pool.put("generation.test", addr.port(), client, fresh, fresh, None);
         assert!(pool.take("generation.test", addr.port()).is_some());
     }
 
@@ -2200,6 +2213,7 @@ mod tests {
             stale_conn,
             std::time::Instant::now(),
             std::time::Instant::now(),
+            None,
         );
 
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6074,6 +6088,7 @@ async fn handle_http_body(
                                 upstream,
                                 upstream_created_at,
                                 started,
+                                http1::keep_alive_idle_limit(&head),
                             );
                         }
                     }

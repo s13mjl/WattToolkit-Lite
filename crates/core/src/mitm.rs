@@ -1544,6 +1544,10 @@ struct PooledUpstream {
     /// retires a pool (and every connection in it) after 10 s on first use and
     /// 100 s afterwards; this max-age reproduces the steady-state 100 s rule.
     created_at: std::time::Instant,
+    /// `Keep-Alive: timeout=N` (N >= 2) caps the idle reuse at N-1 seconds
+    /// (`HttpConnection._keepAliveTimeoutSeconds`), on top of the pool's own
+    /// minute.
+    idle_limit: Option<std::time::Duration>,
     stream: tokio_rustls::client::TlsStream<TcpStream>,
 }
 
@@ -1600,6 +1604,11 @@ fn still_reusable(
 ) -> bool {
     if p.returned_at.elapsed() >= POOL_IDLE_TIMEOUT {
         return false;
+    }
+    if let Some(limit) = p.idle_limit {
+        if p.returned_at.elapsed() >= limit {
+            return false;
+        }
     }
     match generation.get(&p.host) {
         Some(gen) => now < gen.deadline && p.created_at >= gen.started,
@@ -3663,6 +3672,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                         cert_relaxed,
                         returned_at: std::time::Instant::now(),
                         created_at,
+                        idle_limit: http1::keep_alive_idle_limit(&head),
                         stream,
                     },
                     started,
