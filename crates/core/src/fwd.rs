@@ -327,8 +327,13 @@ pub async fn run_steered_tunnel_on(listener: TcpListener, rt: FwdRuntime) -> Res
     let local = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {e}"))?;
+    let decrypt_enabled = rt.config.read().unwrap().enable_tls_decryption;
     rt.send_log(format!(
-        "443 裸中继监听 {local}（根证书未被系统信任：按 ClientHello 的 SNI 拨号，端到端 TLS）"
+        "443 裸中继监听 {local}（{}）",
+        crate::proxy::local_decryption_fallback_warning(
+            crate::proxy::DecryptionSite::DnsIntercept443,
+            decrypt_enabled,
+        )
     ));
     loop {
         match listener.accept().await {
@@ -452,11 +457,19 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
                 rt.send_log(format!("[TUNNEL] CONNECT {host}:{port} (mitm/tls)"));
                 return crate::mitm::handle_tunnel(tcp, port, (*mitm).clone()).await;
             }
-            // No trusted certificate: decrypting here would hand the browser a
-            // certificate it rejects, so the tunnel stays end to end.
-            None => rt.send_log(format!(
-                "[TUNNEL] CONNECT {host}:{port} (tls, root cert not trusted -> tunnel)"
-            )),
+            // No trusted certificate (or decryption switched off): decrypting
+            // here would hand the browser a certificate it rejects, so the
+            // tunnel stays end to end. The log names the actual reason.
+            None => {
+                let decrypt_enabled = rt.config.read().unwrap().enable_tls_decryption;
+                rt.send_log(format!(
+                    "[TUNNEL] CONNECT {host}:{port} (tls, {})",
+                    crate::proxy::local_decryption_fallback_warning(
+                        crate::proxy::DecryptionSite::SystemOrPacForward,
+                        decrypt_enabled,
+                    )
+                ))
+            }
         }
     }
     rt.send_log(format!("[TUNNEL] CONNECT {host}:{port}"));
@@ -594,8 +607,13 @@ async fn handle_steered_tunnel(tcp: TcpStream, rt: FwdRuntime) -> Result<(), Str
         );
         return Ok(());
     };
+    let decrypt_enabled = rt.config.read().unwrap().enable_tls_decryption;
     rt.send_log(format!(
-        "[TUNNEL] 443 (tls, root cert not trusted -> bare tunnel) sni={host}"
+        "[TUNNEL] 443 (tls, {}) sni={host}",
+        crate::proxy::local_decryption_fallback_warning(
+            crate::proxy::DecryptionSite::DnsIntercept443,
+            decrypt_enabled,
+        )
     ));
     relay_bare(tcp, &host, 443, &rt).await;
     Ok(())

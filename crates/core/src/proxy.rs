@@ -277,7 +277,7 @@ fn cert_relaxed_patterns(nodes: &[crate::manifest::Node]) -> Vec<String> {
 /// Which listener fell back to a bare tunnel. The warning differs per listener,
 /// and, more importantly, per reason - see `local_decryption_fallback_warning`.
 #[derive(Clone, Copy, Debug)]
-enum DecryptionSite {
+pub(crate) enum DecryptionSite {
     /// The forward proxy `System` / `Pac` mode listens with.
     SystemOrPacForward,
     /// The 443 listener of `DnsIntercept` mode.
@@ -329,7 +329,10 @@ fn should_decrypt_locally(mode: ProxyMode, decrypt_enabled: bool, cert_installed
 /// off themselves gets new wording, and must not claim the certificate is
 /// untrusted; both also say that the setting is read at startup, so the user knows
 /// a change needs a restart.
-fn local_decryption_fallback_warning(site: DecryptionSite, decrypt_enabled: bool) -> &'static str {
+pub(crate) fn local_decryption_fallback_warning(
+    site: DecryptionSite,
+    decrypt_enabled: bool,
+) -> &'static str {
     match (site, decrypt_enabled) {
         (DecryptionSite::SystemOrPacForward, true) => {
             "根证书未被系统信任：PAC / 系统代理模式的 TLS 不再本地解密，退回裸隧道（加速域名的 SNI 指定与上游证书校验不可用）。若刚刚安装证书，请重启本程序后生效。"

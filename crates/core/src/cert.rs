@@ -295,7 +295,9 @@ impl CertificateManager {
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
-            self.trusted.store(1, Ordering::Relaxed);
+            // `ICertificateManager.InstallCertificate` re-probes the store after
+            // the install instead of trusting the command's exit code.
+            self.reset_trust();
             Ok("installed".to_string())
         } else {
             Err(format!(
@@ -311,11 +313,15 @@ impl CertificateManager {
     /// generates a fresh key; a certificate still present is a failure.
     pub fn remove(&self) -> Result<String, String> {
         let Some(rc) = self.load() else {
+            // Nothing usable in memory: drop whatever is on disk so the next
+            // setup regenerates, and forget the cached trust verdict.
+            let _ = std::fs::remove_file(cer_path());
+            let _ = std::fs::remove_file(key_path());
             self.trusted.store(2, Ordering::Relaxed);
             return Ok("removed".to_string());
         };
         let ps = format!(
-            r"Get-ChildItem Cert:LocalMachineRoot | Where-Object {{ $_.Subject -like 'CN=*{name}*' }} | ForEach-Object {{ Remove-Item $_.PSPath -Force }}",
+            r"Get-ChildItem Cert:\LocalMachine\Root | Where-Object {{ $_.Subject -like 'CN=*{name}*' }} | ForEach-Object {{ Remove-Item $_.PSPath -Force }}",
             name = ROOT_CERT_NAME
         );
         let out = std::process::Command::new("powershell")
