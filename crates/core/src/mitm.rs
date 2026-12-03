@@ -272,6 +272,17 @@ async fn handle_conn(
     Ok(())
 }
 
+/// Wait for the first body read, or never when the interim reply is not
+/// needed (`ProduceContinueAsync` fires lazily on the first read).
+async fn recv_first_read(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    match rx.take() {
+        Some(receiver) => {
+            let _ = receiver.await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Counts one in-flight h2 stream for the connection's keep-alive timer.
 struct ActiveStreamGuard(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -738,16 +749,13 @@ async fn handle_h2_request(
     // still waits for its END_STREAM has a body to read (and YARP reads it).
     // The END_STREAM form (a Length(0) mode kept only to forward CL: 0) has
     // nothing to read and gets no interim reply.
-    if body_mode.is_some() && !body_stream.is_end_stream() && http1::expects_continue(&req) {
-        let informational = http::Response::builder()
-            .status(100)
-            .body(())
-            .map_err(|e| e.to_string())?;
-        if let Err(e) = respond.send_informational(informational) {
-            rt.send_log(format!("[MITM:h2] 100-continue failed for {host}: {e}"));
-            return Ok(());
-        }
-    }
+    // The interim reply itself is lazy, like `ProduceContinueAsync`: it goes
+    // out when the forwarding task first reads the client body, so an origin
+    // that cannot be reached leaves the client waiting for the final answer
+    // and never sees a 100.
+    let send_100 =
+        body_mode.is_some() && !body_stream.is_end_stream() && http1::expects_continue(&req);
+    let (first_read_tx, mut first_read_rx) = tokio::sync::oneshot::channel::<()>();
     // YARP forwards `TE: trailers` from an HTTP/2+ request to the h1 origin.
     let te_trailers = req.headers.iter().any(|(key, value)| {
         key.eq_ignore_ascii_case("TE")
@@ -777,6 +785,7 @@ async fn handle_h2_request(
                 _ => None,
             },
             violation: Some(violation_tx),
+            first_read: if send_100 { Some(first_read_tx) } else { None },
         };
         let body = match body_mode {
             Some(mode) => BodySource::H2 {
@@ -820,41 +829,56 @@ async fn handle_h2_request(
         result
     }));
 
-    let mut head = tokio::select! {
-        // Only a real report is a violation: the channel closes when the
-        // forwarding task ends (`None`), and that must not reset the stream.
-        Some(()) = violation_rx.recv() => {
-            if let Some(handle) = task.take() {
-                handle.abort();
-            }
-            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-            return Ok(());
-        }
-        head = http1::read_response_head(&mut response_reader, H2_HEAD_WAIT) => match head {
-            Some(head) => {
-                // A violation queued while the error head was being written
-                // wins the race: Kestrel resets the stream instead of
-                // answering it.
-                if violation_rx.try_recv().is_ok() {
-                    if let Some(handle) = task.take() {
-                        handle.abort();
-                    }
-                    let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-                    return Ok(());
-                }
-                head
-            }
-            None => {
+    // The interim reply and the final head race: the 100 goes out the moment
+    // the forwarding task first reads the body, and a head that arrives first
+    // simply ends the wait.
+    let mut head = loop {
+        tokio::select! {
+            // Only a real report is a violation: the channel closes when the
+            // forwarding task ends (`None`), and that must not reset the stream.
+            Some(()) = violation_rx.recv() => {
                 if let Some(handle) = task.take() {
                     handle.abort();
                 }
-                if violation_rx.try_recv().is_ok() {
-                    let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                return Ok(());
+            }
+            _ = recv_first_read(&mut first_read_rx), if send_100 => {
+                let informational = http::Response::builder()
+                    .status(100)
+                    .body(())
+                    .map_err(|e| e.to_string())?;
+                if let Err(e) = respond.send_informational(informational) {
+                    rt.send_log(format!("[MITM:h2] 100-continue failed for {host}: {e}"));
                     return Ok(());
                 }
-                return send_h2_error(respond, 502).await;
             }
-        },
+            head = http1::read_response_head(&mut response_reader, H2_HEAD_WAIT) => match head {
+                Some(head) => {
+                    // A violation queued while the error head was being written
+                    // wins the race: Kestrel resets the stream instead of
+                    // answering it.
+                    if violation_rx.try_recv().is_ok() {
+                        if let Some(handle) = task.take() {
+                            handle.abort();
+                        }
+                        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                        return Ok(());
+                    }
+                    break head;
+                }
+                None => {
+                    if let Some(handle) = task.take() {
+                        handle.abort();
+                    }
+                    if violation_rx.try_recv().is_ok() {
+                        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                        return Ok(());
+                    }
+                    return send_h2_error(respond, 502).await;
+                }
+            },
+        }
     };
     // YARP treats any 101 from the destination as an upgrade. An h2 client has
     // no `IHttpUpgradeFeature`: `FixupUpgradeResponseHeaders` then compares the
@@ -1933,6 +1957,9 @@ struct H2BodyReader {
     /// Fired once when the client violates the declared length; the request
     /// path answers with RST_STREAM instead of forwarding an error response.
     violation: Option<tokio::sync::mpsc::Sender<()>>,
+    /// Signalled on the first read: Kestrel's interim `100 Continue` goes out
+    /// when the application starts reading the body.
+    first_read: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl H2BodyReader {
@@ -1956,6 +1983,9 @@ impl AsyncRead for H2BodyReader {
         // One `DerefMut` for the whole poll: every field access below goes
         // through this single borrow instead of a fresh one per field.
         let this = self.get_mut();
+        if let Some(tx) = this.first_read.take() {
+            let _ = tx.send(());
+        }
         loop {
             if this.pending.is_some() {
                 // Kestrel checks each DATA buffer against `InputRemaining`
