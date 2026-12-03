@@ -1923,21 +1923,6 @@ pub fn reason_phrase(reason: &str, status: u16) -> String {
         .collect()
 }
 
-/// Stream the response (head already read) back to the client.
-///
-/// The body is relayed in Kestrel's own framing: a chunked body is re-chunked
-/// with canonical size lines (chunk extensions and padding are dropped), and
-/// the source trailer section only reaches an HTTP/2 downstream (the
-/// `stream_response_body_for_h2_downstream` wrapper); an HTTP/1.1 client never
-/// receives it. De-chunking while keeping `Transfer-Encoding: chunked` would
-/// tell the client to parse raw entity bytes as chunk headers, so every
-/// chunked response (GitHub's HTML/JSON among them) would be corrupted.
-///
-/// `request_method` only decides whether a body can exist at all: a `HEAD`
-/// answer (and `1xx`/`204`/`304`) carries no body even though it may advertise a
-/// `Content-Length`, and reading one would block until the upstream closes.
-/// Relay the response body, returning whether the connection can be reused and
-/// how many bytes were handed to the client.
 /// The current time as an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37
 /// GMT`), the format Kestrel writes in its `Date` header.
 pub fn http_date_now() -> String {
@@ -2306,10 +2291,6 @@ pub fn append_server_product(head: &mut ResponseHead) {
         .push(("Server".to_string(), PRODUCT.to_string()));
 }
 
-/// Whether the response body carries its own length - `Content-Length`,
-/// chunked, or no body at all - so a relay can know where it ends without the
-/// connection closing. Only such a response may keep the client connection, and
-/// only such an upstream connection may be pooled.
 /// Whether the response is chunk-framed: `HttpHeaders.TransferEncodingChunked`
 /// is true only when the **last** transfer coding is `chunked` (`gzip, chunked`
 /// yes; `chunked, gzip` no - the body then runs to the connection close).
@@ -2324,6 +2305,10 @@ fn transfer_coding_ends_with_chunked(headers: &[(String, String)]) -> bool {
         .is_some_and(|token| token.eq_ignore_ascii_case("chunked"))
 }
 
+/// Whether the response body carries its own length - `Content-Length`,
+/// chunked, or no body at all - so a relay can know where it ends without the
+/// connection closing. Only such a response may keep the client connection, and
+/// only such an upstream connection may be pooled.
 pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
     // `SocketsHttpHandler` keeps only HEAD, 204 and 304 out of the length
     // rules; a 205 still selects a transfer coding or a length (and a 205
@@ -2375,6 +2360,21 @@ pub(crate) fn origin_wants_close(head: &ResponseHead) -> bool {
     close || (head.http10 && !keep_alive)
 }
 
+/// Stream the response (head already read) back to the client.
+///
+/// The body is relayed in Kestrel's own framing: a chunked body is re-chunked
+/// with canonical size lines (chunk extensions and padding are dropped), and
+/// the source trailer section only reaches an HTTP/2 downstream (the
+/// `stream_response_body_for_h2_downstream` wrapper); an HTTP/1.1 client never
+/// receives it. De-chunking while keeping `Transfer-Encoding: chunked` would
+/// tell the client to parse raw entity bytes as chunk headers, so every
+/// chunked response (GitHub's HTML/JSON among them) would be corrupted.
+///
+/// `request_method` only decides whether a body can exist at all: a `HEAD`
+/// answer (and `1xx`/`204`/`304`) carries no body even though it may advertise a
+/// `Content-Length`, and reading one would block until the upstream closes.
+/// Relay the response body, returning whether the connection can be reused and
+/// how many bytes were handed to the client.
 pub async fn stream_response_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
