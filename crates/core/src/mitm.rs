@@ -1909,6 +1909,10 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // A head that was split by the window's timeout is resumed from these
     // carried bytes instead of being restarted mid-line.
     let mut head_carry: Vec<u8> = Vec::new();
+    // The request's single 64 KiB header budget: heads the gate reads - the
+    // 100 Continue and any skipped informational response - are spent before
+    // the final head and its trailers.
+    let mut gate_charged = 0usize;
     if http1::expects_continue(req) && http1::framing_has_body(framing) {
         let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
         loop {
@@ -1922,6 +1926,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                     stream,
                     http1::RESPONSE_HEAD_TIMEOUT,
                     &mut head_carry,
+                    http1::MAX_RESPONSE_HEADERS_LENGTH.saturating_sub(gate_charged),
                 ),
             )
             .await
@@ -1932,6 +1937,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 Ok(Err(http1::HeadError::TimedOut)) => return Err(AttemptFailure::TimedOut),
                 Ok(Err(http1::HeadError::Malformed)) => return Err(AttemptFailure::NoResponse),
                 Ok(Ok(head)) => {
+                    gate_charged += head.wire_len;
                     // The origin is ready for the content.
                     if head.status == 100 {
                         break;
@@ -1941,6 +1947,8 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                     if (100..200).contains(&head.status) && head.status != 101 {
                         continue;
                     }
+                    let mut head = head;
+                    head.wire_len = gate_charged;
                     return Ok((head, false));
                 }
             }
@@ -2043,7 +2051,14 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         });
     }
     let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
-    match http1::read_response_head_checked_into(stream, head_budget, &mut head_carry).await {
+    match http1::read_response_head_checked_into_after(
+        stream,
+        head_budget,
+        &mut head_carry,
+        gate_charged,
+    )
+    .await
+    {
         Ok(head) => Ok((head, true)),
         Err(http1::HeadError::TooLarge) => Err(AttemptFailure::TooLarge),
         Err(http1::HeadError::TimedOut) => Err(AttemptFailure::TimedOut),

@@ -1687,11 +1687,24 @@ pub async fn read_response_head_checked_into<R: AsyncReadExt + Unpin>(
     timeout: std::time::Duration,
     buf: &mut Vec<u8>,
 ) -> Result<ResponseHead, HeadError> {
+    read_response_head_checked_into_after(reader, timeout, buf, 0).await
+}
+
+/// [`read_response_head_checked_into`] with the bytes the Expect gate already
+/// spent on this request: `HttpConnection` keeps one counter for the whole
+/// request, so a 100 Continue (or any skipped informational head) read before
+/// the body leaves less for the final head and its trailers.
+pub async fn read_response_head_checked_into_after<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    timeout: std::time::Duration,
+    buf: &mut Vec<u8>,
+    charged: usize,
+) -> Result<ResponseHead, HeadError> {
     let deadline = tokio::time::Instant::now() + timeout;
     // Every head on the way to the final response - informational ones
     // included - spends the same per-request budget in `HttpConnection`; the
     // reset happens once, before the first status line is parsed.
-    let mut charged = 0usize;
+    let mut charged = charged;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut too_large = false;
@@ -1776,21 +1789,24 @@ pub async fn read_single_response_head<R: AsyncReadExt + Unpin>(
     timeout: std::time::Duration,
 ) -> Result<ResponseHead, HeadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    read_single_response_head_into(reader, timeout, &mut buf).await
+    read_single_response_head_into(reader, timeout, &mut buf, MAX_RESPONSE_HEADERS_LENGTH).await
 }
 
 /// [`read_single_response_head`] with a caller-owned carry buffer: bytes taken
 /// from the origin before the timeout stay in `buf` for the next reader (the
 /// Expect window then resumes from a partial head instead of losing it).
+/// `limit` is what the request's header budget still allows: an Expect gate
+/// that already skipped informational heads keeps shrinking it.
 pub async fn read_single_response_head_into<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     timeout: std::time::Duration,
     buf: &mut Vec<u8>,
+    limit: usize,
 ) -> Result<ResponseHead, HeadError> {
     let mut too_large = false;
     let head = tokio::time::timeout(
         timeout,
-        read_one_response_head_into(reader, &mut too_large, buf, MAX_RESPONSE_HEADERS_LENGTH),
+        read_one_response_head_into(reader, &mut too_large, buf, limit),
     )
     .await
     .ok()
@@ -4777,6 +4793,36 @@ mod tests {
         let error = read_response_head_checked(&mut cursor, std::time::Duration::from_secs(1))
             .await
             .unwrap_err();
+        assert_eq!(error, HeadError::TooLarge);
+    }
+
+    /// The Expect gate's heads spend the same request budget, so the final
+    /// reader resumes from the remainder instead of a fresh 64 KiB.
+    #[tokio::test]
+    async fn the_expect_gate_head_shrinks_the_final_head_budget() {
+        let raw: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+        let mut cursor = raw;
+        let mut buf: Vec<u8> = Vec::new();
+        let head = read_response_head_checked_into_after(
+            &mut cursor,
+            std::time::Duration::from_secs(1),
+            &mut buf,
+            27,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.wire_len, 27 + raw.len());
+
+        let mut cursor = raw;
+        let mut buf: Vec<u8> = Vec::new();
+        let error = read_response_head_checked_into_after(
+            &mut cursor,
+            std::time::Duration::from_secs(1),
+            &mut buf,
+            MAX_RESPONSE_HEADERS_LENGTH - 10,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error, HeadError::TooLarge);
     }
 

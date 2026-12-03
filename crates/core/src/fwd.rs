@@ -6265,6 +6265,10 @@ where
     // A head split by the 1 s Expect window is resumed from these carried
     // bytes instead of being restarted mid-line.
     let mut head_carry: Vec<u8> = Vec::new();
+    // The request's single 64 KiB header budget: heads the gate reads - the
+    // 100 Continue and any skipped informational response - are spent before
+    // the final head and its trailers.
+    let mut gate_charged = 0usize;
     if http1::expects_continue(&outbound) && http1::framing_has_body(framing) {
         let deadline = tokio::time::Instant::now() + http1::EXPECT_100_TIMEOUT;
         loop {
@@ -6274,7 +6278,12 @@ where
             }
             match tokio::time::timeout(
                 left,
-                http1::read_single_response_head_into(upstream, head_budget, &mut head_carry),
+                http1::read_single_response_head_into(
+                    upstream,
+                    head_budget,
+                    &mut head_carry,
+                    http1::MAX_RESPONSE_HEADERS_LENGTH.saturating_sub(gate_charged),
+                ),
             )
             .await
             {
@@ -6285,6 +6294,7 @@ where
                     break;
                 }
                 Ok(Ok(head)) => {
+                    gate_charged += head.wire_len;
                     // The origin is ready for the content.
                     if head.status == 100 {
                         break;
@@ -6294,6 +6304,8 @@ where
                     if (100..200).contains(&head.status) && head.status != 101 {
                         continue;
                     }
+                    let mut head = head;
+                    head.wire_len = gate_charged;
                     early_head = Some(head);
                     break;
                 }
@@ -6381,7 +6393,13 @@ where
         None => match early_error {
             Some(error) => Err(error),
             None => {
-                http1::read_response_head_checked_into(upstream, head_budget, &mut head_carry).await
+                http1::read_response_head_checked_into_after(
+                    upstream,
+                    head_budget,
+                    &mut head_carry,
+                    gate_charged,
+                )
+                .await
             }
         },
     };
