@@ -43,6 +43,19 @@ const FLAG_IMPOSTOR: u8 = 0x08;
 const FLAG_IPV6: u8 = 0x10;
 const ADDR_FLAGS_OFF: usize = 9;
 
+/// `DnsInterceptor.Dispose`: the original starts `sc stop WinDivert1.4` when
+/// the interceptor is disposed (shell execute off, no window), which unloads
+/// the driver once no handle remains. The process is not waited for and its
+/// exit status is ignored, exactly like the original's `using var p`.
+pub fn stop_driver() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("sc")
+        .args(["stop", "WinDivert1.4"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
 #[link(name = "dnsapi")]
 extern "system" {
     fn DnsFlushResolverCache();
@@ -112,42 +125,42 @@ impl DnsInterceptRuntime {
         let _ = self.log_tx.send(msg);
     }
 
-    pub fn run(self: &Arc<Self>) {
+    pub fn run(self: &Arc<Self>) -> bool {
         let lib = match unsafe { Library::new("WinDivert.dll") } {
             Ok(l) => l,
             Err(e) => {
                 self.send_log(format!(
                     "[WinDivert] WinDivert.dll not found: {e}. DNS 拦截不可用。"
                 ));
-                return;
+                return false;
             }
         };
         let open: Symbol<WinDivertOpenFn> = match unsafe { lib.get(b"WinDivertOpen") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertOpen symbol missing: {e}"));
-                return;
+                return false;
             }
         };
         let recv: Symbol<WinDivertRecvFn> = match unsafe { lib.get(b"WinDivertRecv") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertRecv symbol missing: {e}"));
-                return;
+                return false;
             }
         };
         let send: Symbol<WinDivertSendFn> = match unsafe { lib.get(b"WinDivertSend") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertSend symbol missing: {e}"));
-                return;
+                return false;
             }
         };
         let close: Symbol<WinDivertCloseFn> = match unsafe { lib.get(b"WinDivertClose") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertClose symbol missing: {e}"));
-                return;
+                return false;
             }
         };
         let calc_checksums: Symbol<WinDivertCalcChecksumsFn> =
@@ -157,7 +170,7 @@ impl DnsInterceptRuntime {
                     self.send_log(format!(
                         "[WinDivert] WinDivertHelperCalcChecksums symbol missing: {e}"
                     ));
-                    return;
+                    return false;
                 }
             };
 
@@ -173,7 +186,7 @@ impl DnsInterceptRuntime {
 
         let filter = match std::ffi::CString::new(DNS_FILTER) {
             Ok(f) => f,
-            Err(_) => return,
+            Err(_) => return false,
         };
         let handle = unsafe { open(filter.as_ptr(), LAYER_NETWORK, 0, 0) };
         if handle.is_null() || (handle as isize) == -1 {
@@ -181,7 +194,7 @@ impl DnsInterceptRuntime {
             self.send_log(format!(
                 "[WinDivert] WinDivertOpen 失败 GetLastError={err:#x} (需要管理员权限 / WinDivert 驱动未安装)"
             ));
-            return;
+            return false;
         }
         {
             let mut cell = self.handle.lock().unwrap();
@@ -194,6 +207,7 @@ impl DnsInterceptRuntime {
         let mut buf = vec![0u8; 65535];
         let mut addr = vec![0u8; 64];
         let mut len: u32 = 0;
+        let mut failed = false;
 
         while !self.stop.load(Ordering::Relaxed) {
             let ok = unsafe {
@@ -215,6 +229,7 @@ impl DnsInterceptRuntime {
                 self.send_log(format!(
                     "[WinDivert] WinDivertRecv 失败 GetLastError={err:#x}"
                 ));
+                failed = true;
                 break;
             }
             let n = len as usize;
@@ -266,6 +281,7 @@ impl DnsInterceptRuntime {
         }
         unsafe { DnsFlushResolverCache() };
         self.send_log("[WinDivert] DNS 拦截已停止".to_string());
+        !failed
     }
 }
 
@@ -328,9 +344,9 @@ impl TcpRedirectRuntime {
     ///
     /// Returns as soon as the standard port was bound after all - the original's
     /// `if (oldServerPort == newServerPort) return;`.
-    pub fn run(self: &Arc<Self>) {
+    pub fn run(self: &Arc<Self>) -> bool {
         if self.standard_port == self.bound_port {
-            return;
+            return true;
         }
         let lib = match unsafe { Library::new("WinDivert.dll") } {
             Ok(l) => l,
@@ -338,35 +354,35 @@ impl TcpRedirectRuntime {
                 self.send_log(format!(
                     "[WinDivert] WinDivert.dll 不可用，回环端口改写放弃（{e}）"
                 ));
-                return;
+                return false;
             }
         };
         let open: Symbol<WinDivertOpenFn> = match unsafe { lib.get(b"WinDivertOpen") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertOpen 符号缺失: {e}"));
-                return;
+                return false;
             }
         };
         let recv: Symbol<WinDivertRecvFn> = match unsafe { lib.get(b"WinDivertRecv") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertRecv 符号缺失: {e}"));
-                return;
+                return false;
             }
         };
         let send: Symbol<WinDivertSendFn> = match unsafe { lib.get(b"WinDivertSend") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertSend 符号缺失: {e}"));
-                return;
+                return false;
             }
         };
         let close: Symbol<WinDivertCloseFn> = match unsafe { lib.get(b"WinDivertClose") } {
             Ok(s) => s,
             Err(e) => {
                 self.send_log(format!("[WinDivert] WinDivertClose 符号缺失: {e}"));
-                return;
+                return false;
             }
         };
         let calc_checksums: Symbol<WinDivertCalcChecksumsFn> =
@@ -376,7 +392,7 @@ impl TcpRedirectRuntime {
                     self.send_log(format!(
                         "[WinDivert] WinDivertHelperCalcChecksums 符号缺失: {e}"
                     ));
-                    return;
+                    return false;
                 }
             };
 
@@ -389,7 +405,7 @@ impl TcpRedirectRuntime {
         );
         let filter = match std::ffi::CString::new(filter_text) {
             Ok(f) => f,
-            Err(_) => return,
+            Err(_) => return false,
         };
         let handle = unsafe { open(filter.as_ptr(), LAYER_NETWORK, 0, 0) };
         if handle.is_null() || (handle as isize) == -1 {
@@ -397,7 +413,7 @@ impl TcpRedirectRuntime {
             self.send_log(format!(
                 "[WinDivert] WinDivertOpen 失败 GetLastError={err:#x}（回环端口改写不可用：需要管理员权限或 WinDivert 驱动）"
             ));
-            return;
+            return false;
         }
         {
             let mut cell = self.handle.lock().unwrap();
@@ -418,6 +434,7 @@ impl TcpRedirectRuntime {
         let mut buf = vec![0u8; 65535];
         let mut addr = vec![0u8; 64];
         let mut len: u32 = 0;
+        let mut failed = false;
         while !self.stop.load(Ordering::Relaxed) {
             let ok = unsafe {
                 recv(
@@ -436,6 +453,7 @@ impl TcpRedirectRuntime {
                 self.send_log(format!(
                     "[WinDivert] WinDivertRecv 失败 GetLastError={err:#x}"
                 ));
+                failed = true;
                 break;
             }
             if len == 0 || (len as usize) > buf.len() {
@@ -470,6 +488,7 @@ impl TcpRedirectRuntime {
             "[WinDivert] 回环端口改写已停止（{} => {}）",
             self.standard_port, self.bound_port
         ));
+        !failed
     }
 }
 

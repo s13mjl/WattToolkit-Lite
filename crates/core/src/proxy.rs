@@ -11,7 +11,7 @@ use crate::sysproxy;
 use crate::windivert::{DnsInterceptRuntime, DnsStopHandle, TcpStopHandle};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -349,6 +349,49 @@ pub(crate) fn local_decryption_fallback_warning(
     }
 }
 
+/// Gates interceptor threads spawned during `start` on that start's outcome.
+///
+/// The original's interceptor loops are hosted services whose `ExecuteAsync`
+/// begins with `await Task.Yield()`, so they run only once the host is up and a
+/// hook failure always reaches a *running* proxy, where it is answered by
+/// `StopProxyAsync` (`InterceptHostedService`); it never races a start in
+/// flight. A thread spawned here may fail while `start` is still wiring the
+/// manager; waiting on this gate reproduces that ordering, and a start that
+/// fails or a run that is stopped first opens the gate with `false` so the
+/// loser exits silently.
+struct StartSettle {
+    state: Mutex<Option<bool>>,
+    cv: Condvar,
+}
+
+impl StartSettle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Blocks until the start settles; `true` means it succeeded.
+    fn wait(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(ok) = *state {
+                return ok;
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    fn settle(&self, ok: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.is_none() {
+            *state = Some(ok);
+            self.cv.notify_all();
+        }
+    }
+}
+
 /// The proxy manager (mirrors the original ProxyService + ReverseProxy).
 #[derive(Clone)]
 pub struct ProxyManager {
@@ -395,6 +438,9 @@ struct Inner {
     /// Bumped by every `start_blocking`; a certificate-renewal timer captured an
     /// older value does not restart a proxy that has since been restarted.
     start_generation: u64,
+    /// Set while `start` is still wiring the manager; the interceptor threads
+    /// wait on it before treating their own failure as fatal.
+    settle: Option<Arc<StartSettle>>,
 }
 
 /// `IReverseProxyConfig.GetAvailableTcpPort`: the original takes the first TCP
@@ -427,7 +473,7 @@ impl ProxyManager {
         if standard_port == bound_port {
             return;
         }
-        let redirect = {
+        let (redirect, settle, generation) = {
             let mut g = self.inner.lock().unwrap();
             let Some(log_tx) = g.log_tx.clone() else {
                 return;
@@ -438,9 +484,33 @@ impl ProxyManager {
                 log_tx,
             ));
             g.tcp_redirect_stop.push(rt.stop_handle());
-            rt
+            (rt, g.settle.clone(), g.start_generation)
         };
-        tokio::task::spawn_blocking(move || redirect.run());
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if redirect.run() {
+                return;
+            }
+            let Some(settle) = settle else {
+                return;
+            };
+            if !settle.wait() {
+                return;
+            }
+            let current = {
+                let g = this.inner.lock().unwrap();
+                g.running && g.start_generation == generation
+            };
+            if current {
+                // `InterceptHostedService.ExecuteAsync`: a failed interceptor
+                // stops the whole proxy.
+                log::error!(
+                    target: "wtlite_core::proxy",
+                    "InterceptAsync catch: 回环端口改写失败，停止代理"
+                );
+                this.stop();
+            }
+        });
     }
 
     pub fn new() -> Self {
@@ -467,6 +537,7 @@ impl ProxyManager {
                 started_at: None,
                 cert_timer_stop: None,
                 start_generation: 0,
+                settle: None,
             })),
             cert: Arc::new(CertificateManager::new()),
             log_tx,
@@ -533,6 +604,11 @@ impl ProxyManager {
             // Roll back: drop the runtime and its listeners.
             let mut g = self.inner.lock().unwrap();
             g.runtime = None;
+            // An error path may return before the end of `start`; release any
+            // interceptor thread still waiting on the start gate.
+            if let Some(settle) = g.settle.take() {
+                settle.settle(false);
+            }
         } else {
             self.schedule_certificate_renewal(generation, mode, settings, groups);
         }
@@ -718,6 +794,12 @@ impl ProxyManager {
         // Root cert is needed by the MITM path (Hosts + DnsIntercept modes).
         let root_for_mitm = cert.root().ok();
 
+        // The interceptor threads spawned below wait on this gate before they
+        // may report a failure: they run only once this start has settled, the
+        // way the original's hosted services start with `Task.Yield`.
+        let settle = StartSettle::new();
+        g.settle = Some(settle.clone());
+        let generation = g.start_generation;
         g.running = true;
         g.mode = Some(mode);
         g.started_at = Some(SystemTime::now());
@@ -1105,9 +1187,25 @@ impl ProxyManager {
                     log_tx.clone(),
                 ));
                 let stop_handle = wd.stop_handle();
-                tokio::task::spawn_blocking({
-                    let wd = wd.clone();
-                    move || wd.run()
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    if wd.run() {
+                        return;
+                    }
+                    if !settle.wait() {
+                        return;
+                    }
+                    let current = {
+                        let g = this.inner.lock().unwrap();
+                        g.running && g.start_generation == generation
+                    };
+                    if current {
+                        log::error!(
+                            target: "wtlite_core::proxy",
+                            "InterceptAsync catch: DNS 拦截失败，停止代理"
+                        );
+                        this.stop();
+                    }
                 });
                 // DNS answers point at loopback, so the plain-http redirect
                 // listener covers both loopback families (same role as the
@@ -1160,6 +1258,9 @@ impl ProxyManager {
         // reads begin at zero for each run. Reset only once the start has
         // succeeded: a failed start leaves the previous run's last values on
         // screen, like the original's null `GetFlowStatistics`.
+        if let Some(settle) = self.inner.lock().unwrap().settle.take() {
+            settle.settle(true);
+        }
         *self.stats().lock().unwrap() = FlowStats::default();
         Ok(())
     }
@@ -1294,7 +1395,11 @@ impl ProxyManager {
     fn stop_inner(&self) {
         let mut g = self.inner.lock().unwrap();
         g.cert_timer_stop.take();
-        if let Some(handle) = g.windivert_stop.take() {
+        if let Some(settle) = g.settle.take() {
+            settle.settle(false);
+        }
+        let dns_hook = g.windivert_stop.take();
+        if let Some(handle) = &dns_hook {
             handle.stop();
         }
         if let Some(f) = g.hosts_watch_stop.take() {
@@ -1302,6 +1407,12 @@ impl ProxyManager {
         }
         for handle in g.tcp_redirect_stop.drain(..) {
             handle.stop();
+        }
+        // `DnsInterceptor.Dispose`: `sc stop WinDivert1.4` once the handle is
+        // closed. Only the DNS-intercept mode ever registers that interceptor,
+        // so a run without the hook does not touch the driver service.
+        if dns_hook.is_some() {
+            crate::windivert::stop_driver();
         }
         for t in g.tasks.drain(..) {
             t.abort();
