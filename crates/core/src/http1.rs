@@ -3311,12 +3311,14 @@ pub fn is_absolute_target(target: &str) -> bool {
     starts_with_http_scheme(target.as_bytes())
 }
 
-/// The path-and-query span `Uri` keeps for an absolute-form target.
-/// `Uri.LocalPath` is "/" when the URL has no path, but its raw query span
-/// still follows it: `http://host?x=1` forwards as `/?x=1`. The fragment is
-/// never forwarded, and the earliest of `/`/`?` wins - a `/` inside the query
-/// (`http://h?x=/a`) does not start the path.
+/// The path-and-query span `Uri` keeps for an absolute-form target. The target
+/// may arrive as the whole URI or with its scheme already stripped; either
+/// form yields the same span. `Uri.LocalPath` is "/" when the URL has no path,
+/// but its raw query span still follows it: `http://host?x=1` forwards as
+/// `/?x=1`. The fragment is never forwarded, and the earliest of `/`/`?` wins -
+/// a `/` inside the query (`http://h?x=/a`) does not start the path.
 pub fn absolute_target_path(target: &str) -> String {
+    let target = strip_absolute_scheme(target).unwrap_or(target);
     let without_fragment = target.split('#').next().unwrap_or("");
     match (without_fragment.find('/'), without_fragment.find('?')) {
         (Some(slash), query) if query.is_none_or(|query| slash < query) => {
@@ -6244,6 +6246,23 @@ mod tests {
             ("/a/.//b", "/a//b"),
         ] {
             assert_eq!(outbound_path(raw), expected, "raw: {raw:?}");
+        }
+    }
+
+    /// The path-and-query span of an absolute target: the whole URI and its
+    /// scheme-stripped remainder yield the same span, the fragment is dropped
+    /// and a `/` inside the query does not start the path.
+    #[test]
+    fn the_absolute_target_path_is_the_uri_span() {
+        for (target, expected) in [
+            ("https://h/a?b=1", "/a?b=1"),
+            ("HTTP://h/a", "/a"),
+            ("h/a?b=1", "/a?b=1"),
+            ("http://h", "/"),
+            ("h?x=/a", "/?x=/a"),
+            ("https://h/a#f", "/a"),
+        ] {
+            assert_eq!(absolute_target_path(target), expected, "{target}");
         }
     }
 

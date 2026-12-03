@@ -501,9 +501,6 @@ async fn handle_h2_request(
         let _ = fail_tx.try_send(());
         return Ok(());
     }
-    if parsed_fields > 100 {
-        return send_h2_error(respond, 431).await;
-    }
     // Kestrel `TryValidatePseudoHeaders`: a CONNECT without `:protocol` must
     // carry neither `:scheme` nor `:path`, and the authority-only form reaches
     // the application, where YARP refuses the method with a 502
@@ -570,6 +567,14 @@ async fn handle_h2_request(
     if !is_connect && http1::h2_request_line_too_long(&method, &host_text, &path) {
         let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
         return Ok(());
+    }
+    // `Http2Stream.TryParseRequest` reaches its count check only after the
+    // pseudo/host/request-line validation above; a failed validation has
+    // already reset the stream (`ResetAndAbort`), so the 431 is produced only
+    // for a valid stream that carries more than `MaxRequestHeaderCount` (100)
+    // fields.
+    if parsed_fields > 100 {
+        return send_h2_error(respond, 431).await;
     }
     // The body is no longer assembled here: its DATA frames are pumped to the
     // upstream by `pump_stream_body`. A declared length is forwarded as is,
