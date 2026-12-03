@@ -3092,28 +3092,49 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     }
 
     if chunked {
-        if decode_chunked || chunked_for_10 {
+        let relayed = if decode_chunked || chunked_for_10 {
             relay_chunked_decoded(
                 &mut reader,
                 &mut writer,
                 trailers.as_deref_mut(),
                 trailer_budget,
             )
-            .await?;
+            .await
         } else {
             // A sink means the caller can deliver a trailer section (the h2
             // downstream): write it after the empty chunk. Without one the
             // section is dropped, like Kestrel's HTTP/1.1 output, which has no
             // writable response-trailer feature.
             relay_chunked_rechunked(&mut reader, &mut writer, trailers.is_some(), trailer_budget)
-                .await?;
+                .await
+        };
+        if let Err(failure) = relayed {
+            if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
+                return Err(());
+            }
+            // A started response cannot change its status: `HandleErrorAsync`
+            // appends the forwarder text to the body. The chunked output gets
+            // one chunk plus a clean terminator (the connection survives); a
+            // close-delimited or h2 data writer gets raw bytes.
+            let chunked_output = !decode_chunked && !chunked_for_10;
+            append_body_failure_text(&mut writer, &failure, chunked_output).await?;
+            let keep = if http10 { false } else { keep_alive };
+            return Ok((keep, writer.moved));
         }
     } else if let Some(len) = content_length {
         if len > 0 {
             if transfer_encoding && client.is_some() && !http10 {
                 // The copied head lost its length to the coding; Kestrel sees
-                // an unknown-length entity and re-chunks the framed bytes.
-                relay_length_as_chunked(&mut reader, &mut writer, len).await?;
+                // an unknown-length entity and re-chunks the framed bytes. A
+                // shortfall ends the chunked output with the forwarder text.
+                match relay_length_as_chunked(&mut reader, &mut writer, len).await {
+                    Ok(()) => {}
+                    Err(BodyRelayFailure::Canceled) => return Err(()),
+                    Err(failure) => {
+                        append_body_failure_text(&mut writer, &failure, true).await?;
+                        return Ok((keep_alive, writer.moved));
+                    }
+                }
             } else {
                 stream_exact_n(&mut reader, &mut writer, len).await?;
             }
@@ -3378,33 +3399,52 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
     writer: &mut W,
     emit_trailers: bool,
     trailer_budget: usize,
-) -> Result<(), ()> {
+) -> Result<(), BodyRelayFailure> {
     loop {
-        let size_line = read_chunk_line(reader).await?;
-        let size = parse_chunk_size_strict(&size_line)?;
+        let size_line = read_chunk_line_classified(reader).await?;
+        let size = parse_chunk_size_classified(&size_line)?;
         if size == 0 {
             // The trailer section continues the response's header budget; it
             // is always parsed and validated, delivered only when the caller
-            // has a writable trailer feature (the h2 downstream).
-            let fields = read_trailer_section(reader, trailer_budget).await?;
+            // has a writable trailer feature (the h2 downstream). A truncated
+            // or invalid section surfaces as the generic premature end.
+            let fields = read_trailer_section(reader, trailer_budget)
+                .await
+                .map_err(|_| BodyRelayFailure::PrematureEof)?;
             if emit_trailers {
-                write_body(writer, b"0\r\n").await?;
+                write_body(writer, b"0\r\n")
+                    .await
+                    .map_err(|_| BodyRelayFailure::Canceled)?;
                 for (name, value) in &fields {
-                    write_body(writer, format!("{name}: {value}\r\n").as_bytes()).await?;
+                    write_body(writer, format!("{name}: {value}\r\n").as_bytes())
+                        .await
+                        .map_err(|_| BodyRelayFailure::Canceled)?;
                 }
-                write_body(writer, b"\r\n").await?;
+                write_body(writer, b"\r\n")
+                    .await
+                    .map_err(|_| BodyRelayFailure::Canceled)?;
             } else {
-                write_body(writer, b"0\r\n\r\n").await?;
+                write_body(writer, b"0\r\n\r\n")
+                    .await
+                    .map_err(|_| BodyRelayFailure::Canceled)?;
             }
             return Ok(());
         }
-        write_body(writer, format!("{size:x}\r\n").as_bytes()).await?;
-        stream_exact_n(reader, writer, size).await?;
-        let terminator = read_chunk_line(reader).await?;
+        write_body(writer, format!("{size:x}\r\n").as_bytes())
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        stream_exact_classified(reader, writer, size)
+            .await
+            .map_err(|_| BodyRelayFailure::PrematureEof)?;
+        let terminator = read_chunk_line_classified(reader).await?;
         if !terminator.is_empty() {
-            return Err(());
+            return Err(BodyRelayFailure::ChunkTerminatorInvalid(
+                String::from_utf8_lossy(&terminator).to_string(),
+            ));
         }
-        write_body(writer, b"\r\n").await?;
+        write_body(writer, b"\r\n")
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
     }
 }
 
@@ -3436,25 +3476,31 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     writer: &mut W,
     mut trailers: Option<&mut Vec<(String, String)>>,
     trailer_budget: usize,
-) -> Result<(), ()> {
+) -> Result<(), BodyRelayFailure> {
     loop {
-        let size_line = read_chunk_line(reader).await?;
-        let size = parse_chunk_size_strict(&size_line)?;
+        let size_line = read_chunk_line_classified(reader).await?;
+        let size = parse_chunk_size_classified(&size_line)?;
         if size == 0 {
             // Consume the trailer section under the response's remaining
             // header budget; it is validated even when nobody receives it.
             // Values decode through the UTF-8 selector (lossy), names are
             // validated like .NET's trailer parser.
-            let fields = read_trailer_section(reader, trailer_budget).await?;
+            let fields = read_trailer_section(reader, trailer_budget)
+                .await
+                .map_err(|_| BodyRelayFailure::PrematureEof)?;
             if let Some(sink) = trailers.as_deref_mut() {
                 sink.extend(fields);
             }
             return Ok(());
         }
-        stream_exact_n(reader, writer, size).await?;
-        let terminator = read_chunk_line(reader).await?;
+        stream_exact_classified(reader, writer, size)
+            .await
+            .map_err(|_| BodyRelayFailure::PrematureEof)?;
+        let terminator = read_chunk_line_classified(reader).await?;
         if !terminator.is_empty() {
-            return Err(());
+            return Err(BodyRelayFailure::ChunkTerminatorInvalid(
+                String::from_utf8_lossy(&terminator).to_string(),
+            ));
         }
     }
 }
@@ -3593,10 +3639,56 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R, max: usize) -> Resul
     }
 }
 
+/// The failure classes a streamed origin body can end with, named after the
+/// SocketsHttpHandler exception each one carries; YARP appends
+/// `ResponseBody:{message}` to the already started response for every one of
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BodyRelayFailure {
+    /// The origin closed before the body ended (or the read exhausted the
+    /// response's framing). `net_http_invalid_response_premature_eof`.
+    PrematureEof,
+    /// `net_http_chunk_too_large`.
+    ChunkTooLarge,
+    /// A chunk size line `Utf8Parser`/`ValidateChunkExtension` rejected.
+    ChunkHeaderInvalid(String),
+    /// A chunk's data did not end with CRLF.
+    ChunkTerminatorInvalid(String),
+    /// `Content-Length` bytes were still owed when the stream ended
+    /// (`net_http_invalid_response_premature_eof` with the shortfall count).
+    LengthShortfall(u64),
+    /// The copy was canceled (client write failure or the idle timeout); the
+    /// connection is already gone and nothing is appended.
+    Canceled,
+}
+
+impl BodyRelayFailure {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            BodyRelayFailure::PrematureEof => "The response ended prematurely.".to_string(),
+            BodyRelayFailure::ChunkTooLarge => {
+                "The HTTP/1.1 response chunk was too large.".to_string()
+            }
+            BodyRelayFailure::ChunkHeaderInvalid(text) => {
+                format!("Received chunk header length could not be parsed: '{text}'.")
+            }
+            BodyRelayFailure::ChunkTerminatorInvalid(text) => {
+                format!("Received an invalid chunk terminator: '{text}'.")
+            }
+            BodyRelayFailure::LengthShortfall(expected) => format!(
+                "The response ended prematurely, with at least {expected} additional bytes expected."
+            ),
+            BodyRelayFailure::Canceled => String::new(),
+        }
+    }
+}
+
 /// `.NET` reads every response chunk line with `TryReadNextChunkedLine`: the
 /// line ends at `\n` (an optional preceding `\r` is stripped) and is limited
-/// to 16 KiB.
-async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
+/// to 16 KiB; the failure class feeds the `ResponseBody` text.
+async fn read_chunk_line_classified<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, BodyRelayFailure> {
     // `TryReadNextChunkedLine`: the bytes through the terminating LF may not
     // exceed 16384, and a buffer that reaches the limit without an LF is
     // already too large (`net_http_chunk_too_large`).
@@ -3605,13 +3697,17 @@ async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<
     let mut byte = [0u8; 1];
     let mut consumed = 0usize;
     loop {
-        if read_body(reader, &mut byte).await? == 0 {
-            return Err(());
+        if read_body(reader, &mut byte)
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?
+            == 0
+        {
+            return Err(BodyRelayFailure::PrematureEof);
         }
         consumed += 1;
         if byte[0] == b'\n' {
             if consumed > MAX_CHUNK_LINE {
-                return Err(());
+                return Err(BodyRelayFailure::ChunkTooLarge);
             }
             if line.last() == Some(&b'\r') {
                 line.pop();
@@ -3620,9 +3716,39 @@ async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<
         }
         line.push(byte[0]);
         if consumed >= MAX_CHUNK_LINE {
-            return Err(());
+            return Err(BodyRelayFailure::ChunkTooLarge);
         }
     }
+}
+
+fn parse_chunk_size_classified(line: &[u8]) -> Result<usize, BodyRelayFailure> {
+    parse_chunk_size_strict(line).map_err(|_| {
+        BodyRelayFailure::ChunkHeaderInvalid(String::from_utf8_lossy(line).to_string())
+    })
+}
+
+/// Copy exactly `size` entity bytes; a shortfall reports how much was owed.
+async fn stream_exact_classified<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    size: usize,
+) -> Result<(), BodyRelayFailure> {
+    let mut remaining = size;
+    let mut buf = vec![0u8; 16 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        let n = read_body(reader, &mut buf[..want])
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        if n == 0 {
+            return Err(BodyRelayFailure::LengthShortfall(remaining as u64));
+        }
+        write_body(writer, &buf[..n])
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        remaining -= n;
+    }
+    Ok(())
 }
 
 /// One request chunk framing line (size + extension, or the data suffix), the
@@ -3802,20 +3928,51 @@ async fn relay_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
     reader: &mut R,
     writer: &mut W,
     mut n: usize,
-) -> Result<(), ()> {
+) -> Result<(), BodyRelayFailure> {
     let mut buf = vec![0u8; 64 * 1024];
     while n > 0 {
         let to_read = n.min(buf.len());
-        let r = read_body(reader, &mut buf[..to_read]).await?;
+        let r = read_body(reader, &mut buf[..to_read])
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
         if r == 0 {
-            return Err(());
+            return Err(BodyRelayFailure::LengthShortfall(n as u64));
         }
-        write_body(writer, format!("{r:x}\r\n").as_bytes()).await?;
-        write_body(writer, &buf[..r]).await?;
-        write_body(writer, b"\r\n").await?;
+        write_body(writer, format!("{r:x}\r\n").as_bytes())
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        write_body(writer, &buf[..r])
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        write_body(writer, b"\r\n")
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
         n -= r;
     }
-    write_body(writer, b"0\r\n\r\n").await
+    write_body(writer, b"0\r\n\r\n")
+        .await
+        .map_err(|_| BodyRelayFailure::Canceled)
+}
+
+/// `HandleErrorAsync` after the response started: the `{error}:{message}` text
+/// rides the ongoing response - one chunk plus a clean terminator for a
+/// chunked output, raw bytes for a close-delimited or h2 data writer.
+async fn append_body_failure_text<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    failure: &BodyRelayFailure,
+    chunked: bool,
+) -> Result<(), ()> {
+    let text = format!("ResponseBody:{}", failure.message());
+    if chunked {
+        write_body(
+            writer,
+            format!("{:x}\r\n{text}\r\n0\r\n\r\n", text.len()).as_bytes(),
+        )
+        .await?;
+    } else {
+        write_body(writer, text.as_bytes()).await?;
+    }
+    writer.flush().await
 }
 
 /// Per-endpoint connect budget, matching the original `TunnelMiddleware`
@@ -5173,6 +5330,78 @@ mod tests {
                 ("X-Two".to_string(), "2".to_string())
             ]
         );
+    }
+
+    /// A mid-body origin failure cannot change the started status: YARP's
+    /// `HandleErrorAsync` appends `ResponseBody:{message}` to the body. On a
+    /// chunked output that is one more chunk plus a clean terminator, so the
+    /// HTTP/1.1 client connection survives.
+    #[tokio::test]
+    async fn a_truncated_chunked_body_appends_the_responsebody_text() {
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let mut reader: &[u8] = b"5\r\nhello\r\n";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        let suffix = "ResponseBody:The response ended prematurely.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(text.contains("5\r\nhello\r\n"), "{text}");
+        assert!(text.ends_with(&expected), "{text}");
+
+        // An over-long chunk line is the `net_http_chunk_too_large` text.
+        let long_line = vec![b'a'; 16 * 1024];
+        let mut reader: &[u8] = &long_line;
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        let suffix = "ResponseBody:The HTTP/1.1 response chunk was too large.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(text.ends_with(&expected), "{text}");
+
+        // An HTTP/1.0 client gets the text raw and the connection closes.
+        let mut reader: &[u8] = b"5\r\nhello\r\n";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", true, false)
+                .await
+                .unwrap();
+        assert!(!keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(
+            text.ends_with("helloResponseBody:The response ended prematurely."),
+            "{text}"
+        );
+    }
+
+    /// A length behind a dropped transfer coding re-chunks the entity for the
+    /// client; the shortfall carries the owed-byte count.
+    #[tokio::test]
+    async fn a_short_length_body_appends_the_shortfall_text() {
+        let head = response_head(
+            200,
+            &[("Transfer-Encoding", "gzip"), ("Content-Length", "5")],
+        );
+        let mut reader: &[u8] = b"hel";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        let suffix =
+            "ResponseBody:The response ended prematurely, with at least 2 additional bytes expected.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(text.contains("3\r\nhel\r\n"), "{text}");
+        assert!(text.ends_with(&expected), "{text}");
     }
 
     /// `HttpConnection` spends one 64 KiB budget per request: the head's own
