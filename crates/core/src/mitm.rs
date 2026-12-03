@@ -442,6 +442,12 @@ async fn handle_h2_request(
         // (`StringValues.IsNullOrEmpty`), so it follows the plain CONNECT
         // rules (no `:scheme`/`:path`).
         .filter(|protocol| !protocol.is_empty());
+    // Kestrel's mandatory pseudo-header check: a non-CONNECT request without
+    // `:path` is a stream error (PROTOCOL_ERROR), never a root request.
+    if !is_connect && parts.uri.path_and_query().is_none() {
+        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return Ok(());
+    }
     // A `#` in `:path` is kept by Kestrel's path/raw target, but `http::Uri`
     // rejects fragments outright, so such a stream never reaches this handler
     // (registered as a known stack difference).
@@ -562,9 +568,13 @@ async fn handle_h2_request(
         let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
         return Ok(());
     }
-    // Kestrel's request-line budget for h2: a plain CONNECT returns before
-    // this check, every other method is measured with the connection scheme.
-    if !is_connect && http1::h2_request_line_too_long(&method, &host_text, &path) {
+    // Kestrel's request-line budget for h2: a plain CONNECT and `OPTIONS *`
+    // return before this check, every other method is measured with the
+    // connection scheme.
+    if !is_connect
+        && !(method.eq_ignore_ascii_case("OPTIONS") && path == "*")
+        && http1::h2_request_line_too_long(&method, &host_text, &path)
+    {
         let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
         return Ok(());
     }
