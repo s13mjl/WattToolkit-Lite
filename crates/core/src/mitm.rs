@@ -464,8 +464,10 @@ async fn handle_h2_request(
     // RFC 8441's extended CONNECT reaches the application as Kestrel's
     // `IHttpExtendedConnectFeature`; the h2 library delivers `:protocol` as
     // this extension and has already reset a stream that puts it on a
-    // non-CONNECT request (`ProtocolRequiresConnect`), and a CONNECT with
-    // `:protocol` but without `:scheme`/`:path` never reaches this handler.
+    // non-CONNECT request (`ProtocolRequiresConnect`). A protocol-carrying
+    // CONNECT must also carry a non-empty `:scheme` and a `/`-rooted `:path`
+    // (Kestrel's `ConnectRequestsWithProtocolRequireSchemeAndPath` and the
+    // shared path validation); anything else resets the stream.
     let connect_protocol = parts
         .extensions
         .get::<h2::ext::Protocol>()
@@ -474,6 +476,17 @@ async fn handle_h2_request(
         // (`StringValues.IsNullOrEmpty`), so it follows the plain CONNECT
         // rules (no `:scheme`/`:path`).
         .filter(|protocol| !protocol.is_empty());
+    if is_connect && connect_protocol.is_some() {
+        let scheme_present = parts.uri.scheme().is_some();
+        let path_ok = parts
+            .uri
+            .path_and_query()
+            .is_some_and(|target| target.as_str().starts_with('/'));
+        if !scheme_present || !path_ok {
+            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(());
+        }
+    }
     // Kestrel's mandatory pseudo-header check: a non-CONNECT request without
     // `:path` is a stream error (PROTOCOL_ERROR), never a root request.
     if !is_connect && parts.uri.path_and_query().is_none() {
