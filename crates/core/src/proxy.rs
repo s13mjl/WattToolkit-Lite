@@ -167,12 +167,22 @@ fn proxy_bind_ip(configured: &str) -> IpAddr {
 }
 
 /// Serve the original `ListenHttpReverseProxy` role: a plain port-80 listener
-/// that redirects accelerated hosts to https. Without it a user typing
-/// `github.com` (browser defaults to http) lands on `127.0.0.1:80` and gets a
-/// connection refused instead of the original's 302.
+/// that answers the reverse-proxy middleware's pipeline. Without it a user
+/// typing `github.com` (browser defaults to http) lands on `127.0.0.1:80` and
+/// gets a connection refused instead of the original's 302.
+///
+/// The scope is the original's `TryGetDomainConfig`: a manifested host (the
+/// `accelerated` set) or - through `IsDomain` - any dotted name, which is the
+/// default config. The default config first runs the DNS pollution guard
+/// (`AnalysisDomainIpAsync` on the raw Host header, skipped while
+/// `OnlyEnableProxyScript`); a poisoned answer is the original's 500 instead of
+/// a redirect. Only an unmatched non-domain host (an IP literal or a dotless
+/// name) falls through to the 404, unlogged like the original's
+/// `DisableRequestLogging` fall-through.
 async fn run_http_redirect_on(
     listener: tokio::net::TcpListener,
     domains: Arc<RwLock<Vec<String>>>,
+    cfg: Arc<RwLock<ProxySettings>>,
     log_tx: tokio::sync::mpsc::UnboundedSender<String>,
 ) {
     loop {
@@ -181,6 +191,7 @@ async fn run_http_redirect_on(
             Err(_) => break,
         };
         let domains = domains.clone();
+        let cfg = cfg.clone();
         let log_tx = log_tx.clone();
         tokio::spawn(async move {
             loop {
@@ -207,7 +218,27 @@ async fn run_http_redirect_on(
                 // emitting a split head.
                 let raw_path = crate::http1::redirect_raw_path(&req.path);
                 let accelerated = crate::fwd::is_accelerated(&hostname, &domains.read().unwrap());
-                if accelerated && raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                let dotted = crate::fwd::is_domain_form(&hostname);
+                let mut guard_poisoned = false;
+                if !accelerated && dotted {
+                    let settings = cfg.read().unwrap().clone();
+                    if !settings.only_enable_proxy_script {
+                        // `AnalysisDomainIpAsync(Request.Host.Value!, ...)`: the
+                        // raw Host header, port included; a name with a port has
+                        // no DNS answer and lands in the 500.
+                        let guard_name = req.header("Host").unwrap_or(hostname.as_str());
+                        let guard = crate::dns::resolve_a_checked(
+                            guard_name,
+                            crate::dns::DNSPOD_SERVERS,
+                            settings.use_doh,
+                            &settings.custom_doh_address,
+                        )
+                        .await;
+                        guard_poisoned = crate::fwd::is_dns_poisoned(&guard.ips);
+                    }
+                }
+                let redirect = accelerated || dotted;
+                if redirect && raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
                     break;
                 }
                 // `HttpLocalRequestMiddleware`: an OPTIONS carrying
@@ -222,45 +253,91 @@ async fn run_http_redirect_on(
                 } else {
                     ""
                 };
-                // Kestrel's local-answer shape: `Content-Length: 0`, the
-                // connection header, then `Date`, then the known `Location` /
-                // unknown PNA headers.
-                let connection = crate::http1::connection_header(http10, client_close)
-                    .map(|value| format!("Connection: {value}\r\n"))
-                    .unwrap_or_default();
-                let response = if accelerated {
-                    format!(
-                        "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\nLocation: https://{hostname}{raw_path}\r\n{pna}\r\n",
-                        crate::http1::http_date_now()
-                    )
+                let mut status = 404;
+                let response = if guard_poisoned {
+                    // The guard's `WriteAsync` 500: the pollution text, chunked
+                    // on HTTP/1.1, close-delimited on HTTP/1.0, no body for HEAD.
+                    let body = format!(
+                        "域名 {hostname} 可能已经被 DNS 污染，如果域名为本机域名，请解析为非回环 IP。"
+                    );
+                    let bodyless = req.method.eq_ignore_ascii_case("HEAD");
+                    let close_after = !bodyless && http10;
+                    let connection = if close_after {
+                        "Connection: close\r\n".to_string()
+                    } else {
+                        crate::http1::connection_header(http10, client_close)
+                            .map(|value| format!("Connection: {value}\r\n"))
+                            .unwrap_or_default()
+                    };
+                    let framing_header = if bodyless || http10 {
+                        ""
+                    } else {
+                        "Transfer-Encoding: chunked\r\n"
+                    };
+                    status = 500;
+                    if bodyless {
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\n{connection}Date: {}\r\n{framing_header}{pna}\r\n",
+                            crate::http1::http_date_now()
+                        )
+                    } else if http10 {
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\n{connection}Date: {}\r\n{framing_header}{pna}\r\n{body}",
+                            crate::http1::http_date_now()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\n{connection}Date: {}\r\n{framing_header}{pna}\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                            crate::http1::http_date_now(),
+                            body.len()
+                        )
+                    }
                 } else {
-                    format!(
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\n{pna}\r\n",
-                        crate::http1::http_date_now()
-                    )
+                    // Kestrel's local-answer shape: `Content-Length: 0`, the
+                    // connection header, then `Date`, then the known `Location` /
+                    // unknown PNA headers.
+                    let connection = crate::http1::connection_header(http10, client_close)
+                        .map(|value| format!("Connection: {value}\r\n"))
+                        .unwrap_or_default();
+                    if redirect {
+                        status = 302;
+                        format!(
+                            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\nLocation: https://{hostname}{raw_path}\r\n{pna}\r\n",
+                            crate::http1::http_date_now()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{connection}Date: {}\r\n{pna}\r\n",
+                            crate::http1::http_date_now()
+                        )
+                    }
                 };
+                let guard_close_after =
+                    guard_poisoned && !req.method.eq_ignore_ascii_case("HEAD") && http10;
                 if tcp.write_all(response.as_bytes()).await.is_err() {
                     break;
                 }
                 // `RequestLoggingMiddleware` wraps the reverse middleware: the
-                // accelerated 302 is its answer and gets the standard line; the
-                // plain 404 stands in for the pipeline falling through past
-                // `DisableRequestLogging`, so it stays unlogged like the original.
-                if accelerated {
+                // redirect and the guard's 500 are its answers and get the
+                // standard line; the plain 404 stands in for the pipeline
+                // falling through past `DisableRequestLogging`, so it stays
+                // unlogged like the original.
+                if status != 404 {
                     let _ = log_tx.send(crate::fwd::request_log_line(
                         &req.method,
                         "http",
                         req.header("Host").unwrap_or(hostname.as_str()),
                         &req.path,
-                        302,
+                        status,
                         started.elapsed(),
                     ));
                 }
-                if client_close {
+                if guard_close_after || client_close {
                     break;
                 }
-                // The redirect did not read a request body; Kestrel drains it so
-                // the connection can serve the next request.
+                // The answer did not read a request body; Kestrel drains it so
+                // the connection can serve the next request (a close-delimited
+                // 500 on HTTP/1.0 cannot keep it alive).
                 if crate::http1::drain_request_body(
                     &mut tcp,
                     Some(framing),
@@ -977,9 +1054,11 @@ impl ProxyManager {
                         Ok((listener, port)) => {
                             self.start_tcp_redirect(80u16, port);
                             let domains = domains_arc.clone();
+                            let redirect_cfg = config.clone();
                             let redirect_log = log_tx.clone();
                             redirect_task = Some(tokio::spawn(async move {
-                                run_http_redirect_on(listener, domains, redirect_log).await
+                                run_http_redirect_on(listener, domains, redirect_cfg, redirect_log)
+                                    .await
                             }));
                         }
                         Err(e) => log::warn!(
@@ -1250,9 +1329,11 @@ impl ProxyManager {
                         self.start_tcp_redirect(80u16, http_port);
                         if settings.enable_http_proxy_to_https {
                             let domains = domains_arc.clone();
+                            let redirect_cfg = intercept_cfg.clone();
                             let redirect_log = log_tx.clone();
                             redirect_tasks.push(tokio::spawn(async move {
-                                run_http_redirect_on(listener, domains, redirect_log).await
+                                run_http_redirect_on(listener, domains, redirect_cfg, redirect_log)
+                                    .await
                             }));
                             match tokio::net::TcpListener::bind((
                                 std::net::Ipv6Addr::LOCALHOST,
@@ -1262,9 +1343,16 @@ impl ProxyManager {
                             {
                                 Ok(listener) => {
                                     let domains = domains_arc.clone();
+                                    let redirect_cfg = intercept_cfg.clone();
                                     let redirect_log = log_tx.clone();
                                     redirect_tasks.push(tokio::spawn(async move {
-                                        run_http_redirect_on(listener, domains, redirect_log).await
+                                        run_http_redirect_on(
+                                            listener,
+                                            domains,
+                                            redirect_cfg,
+                                            redirect_log,
+                                        )
+                                        .await
                                     }));
                                 }
                                 Err(e) => log::warn!(
@@ -1781,8 +1869,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let domains = Arc::new(RwLock::new(vec!["github.com".to_string()]));
+        let doh = crate::dns::doh_wire_stub(std::net::Ipv4Addr::new(203, 0, 113, 9)).await;
+        let cfg = Arc::new(RwLock::new(crate::settings::ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        }));
         let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(super::run_http_redirect_on(listener, domains, log_tx));
+        let task = tokio::spawn(super::run_http_redirect_on(listener, domains, cfg, log_tx));
 
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         tcp.write_all(b"GET /foo?x=1 HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
@@ -1814,6 +1908,19 @@ mod tests {
             "{text}"
         );
 
+        // An unmatched non-domain host (an IP literal) is the only 404 left:
+        // `TryGetDomainConfig` carries no default config for it.
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+
+        // A dotted name the manifest does not know is the default config: the
+        // guard passed (public stub answer), so it redirects like the original.
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         tcp.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
             .await
@@ -1821,7 +1928,11 @@ mod tests {
         let mut answer = Vec::new();
         tcp.read_to_end(&mut answer).await.unwrap();
         let text = String::from_utf8_lossy(&answer);
-        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 302 Found\r\n"), "{text}");
+        assert!(
+            text.contains("Location: https://example.test/\r\n"),
+            "{text}"
+        );
 
         // Kestrel keeps the connection alive: two requests on one connection
         // (the second asks to close) both get their answer.
@@ -1835,8 +1946,8 @@ mod tests {
         let mut answer = Vec::new();
         tcp.read_to_end(&mut answer).await.unwrap();
         let text = String::from_utf8_lossy(&answer);
-        assert_eq!(text.matches("HTTP/1.1 302 Found").count(), 1, "{text}");
-        assert_eq!(text.matches("HTTP/1.1 404 Not Found").count(), 1, "{text}");
+        assert_eq!(text.matches("HTTP/1.1 302 Found").count(), 2, "{text}");
+        assert_eq!(text.matches("HTTP/1.1 404 Not Found").count(), 0, "{text}");
 
         // Kestrel-level validation applies on this listener: an invalid Host is
         // answered with its 400 shape and the connection closes.
@@ -1860,6 +1971,34 @@ mod tests {
         tcp.read_to_end(&mut answer).await.unwrap();
         assert!(answer.is_empty(), "{answer:?}");
 
+        task.abort();
+
+        // The default config's DNS pollution guard: a loopback answer is the
+        // original's 500 with the warning text, not a redirect.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let doh = crate::dns::doh_wire_stub(std::net::Ipv4Addr::LOCALHOST).await;
+        let cfg = Arc::new(RwLock::new(crate::settings::ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        }));
+        let domains = Arc::new(RwLock::new(vec!["github.com".to_string()]));
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(super::run_http_redirect_on(listener, domains, cfg, log_tx));
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: blocked.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("DNS 污染"), "{text}");
+        assert!(text.contains("Transfer-Encoding: chunked"), "{text}");
         task.abort();
     }
 }
