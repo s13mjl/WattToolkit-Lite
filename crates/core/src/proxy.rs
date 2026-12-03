@@ -1212,15 +1212,18 @@ impl ProxyManager {
                 // DNS answers point at loopback, so the plain-http redirect
                 // listener covers both loopback families (same role as the
                 // original `ListenHttpReverseProxy` when EnableHttpProxyToHttps).
-                // Like the 443 listener, a busy 80 falls back to the first free
-                // port with the loopback rewrite - the original binds `HttpPort`
-                // (`GetAvailableTcpPort(80)`) and its `HttpInterceptor` moves
-                // loopback:80 there.
+                // The original registers `HttpInterceptor(80, HttpPort)` in this
+                // mode regardless of `EnableHttpProxyToHttps` - only the listener
+                // on `HttpPort` is gated by the flag. The loopback:80 rewrite
+                // therefore always exists: with the flag it leads to the 302
+                // listener, without it to a port nobody holds (so a busy 80
+                // refuses instead of reaching whatever local server occupies
+                // it), and a free 80 makes it a no-op (`standard == bound`).
                 let mut redirect_tasks = Vec::new();
-                if settings.enable_http_proxy_to_https {
-                    match bind_available(IpAddr::from([127, 0, 0, 1]), 80u16).await {
-                        Ok((listener, http_port)) => {
-                            self.start_tcp_redirect(80u16, http_port);
+                match bind_available(IpAddr::from([127, 0, 0, 1]), 80u16).await {
+                    Ok((listener, http_port)) => {
+                        self.start_tcp_redirect(80u16, http_port);
+                        if settings.enable_http_proxy_to_https {
                             let domains = domains_arc.clone();
                             redirect_tasks.push(tokio::spawn(async move {
                                 run_http_redirect_on(listener, domains).await
@@ -1242,12 +1245,17 @@ impl ProxyManager {
                                     "IPv6 {http_port} 监听绑定失败（IPv6 http→https 重定向不可用）: {e}"
                                 ),
                             }
+                        } else {
+                            // No listener without the flag; releasing the port is
+                            // fine because a free `HttpPort` means 80 == bound and
+                            // the rewrite returns immediately.
+                            drop(listener);
                         }
-                        Err(e) => log::warn!(
-                            target: "wtlite_core::proxy",
-                            "80 起无可用端口（http→https 重定向不可用）: {e}"
-                        ),
                     }
+                    Err(e) => log::warn!(
+                        target: "wtlite_core::proxy",
+                        "80 起无可用端口（http→https 重定向不可用）: {e}"
+                    ),
                 }
                 let mut g = self.inner.lock().unwrap();
                 g.tasks.extend(tasks_443);
