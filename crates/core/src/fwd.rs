@@ -4152,6 +4152,38 @@ mod tests {
         fake.await.unwrap();
     }
 
+    /// Kestrel's `RejectInvalidHeaderForNonBodyResponse` on the plain-forward
+    /// leg: a 204 carrying a nonzero `Content-Length` never reaches the client;
+    /// YARP's `ResponseBody` 502 with the exception text answers instead.
+    #[tokio::test]
+    async fn a_204_with_a_nonzero_length_is_refused_like_kestrel() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let target = format!("http://127.0.0.1:{upstream_port}/x");
+        let answer = proxy_response(false, false, false, Vec::new(), &target).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains(
+                "ResponseBody:Setting the header Content-Length is not allowed on responses with status code 204."
+            ),
+            "{answer}"
+        );
+        fake.await.unwrap();
+    }
+
     #[tokio::test]
     async fn an_origin_form_target_gets_an_explicit_400_from_the_absolute_uri_handler() {
         // `handle_conn` never routes an origin-form target here (it is answered
