@@ -1813,7 +1813,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     te_trailers: bool,
     client_continue: bool,
-    trailer_fields_left: usize,
+    trailers: http1::TrailerAllowance,
     started: std::time::Instant,
 ) -> Result<(http1::ResponseHead, bool), AttemptFailure> {
     // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
@@ -1835,7 +1835,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     if http10 && matches!(&body, BodySource::Streamed(http1::BodyFraming::Chunked)) {
         let bytes = match http1::read_chunked_body_checked(
             client,
-            trailer_fields_left,
+            trailers,
             http1::BODY_IDLE_TIMEOUT,
         )
         .await
@@ -1997,7 +1997,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 client,
                 stream,
                 framing,
-                trailer_fields_left,
+                trailers,
                 http1::BODY_IDLE_TIMEOUT,
             )
             .await
@@ -2186,7 +2186,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     te_trailers: bool,
     client_continue: bool,
-    trailer_fields_left: usize,
+    trailers: http1::TrailerAllowance,
     started: std::time::Instant,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
@@ -2218,7 +2218,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             http10,
             te_trailers,
             client_continue,
-            trailer_fields_left,
+            trailers,
             started,
         )
         .await
@@ -2361,7 +2361,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // Kestrel's header count sees the wire fields; the clone above only exists
     // for the outgoing `FakeUserAgent` rewrite, so the trailer budget keeps the
     // wire count.
-    let trailer_fields_left = crate::http1::trailer_fields_left(&req.headers);
+    let trailers = crate::http1::trailer_allowance(&req.headers);
     let req = req_with_agent.as_ref().unwrap_or(req);
     let accelerated = crate::fwd::is_accelerated(host, &rt.domains.read().unwrap());
     let retry_response = accelerated && retryable_response(&req.method, &req.path);
@@ -2431,7 +2431,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             // on HTTP/1.0 cannot keep it alive).
             if !close_after && !client_close {
                 if let BodySource::Streamed(framing) = &body {
-                    if http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
+                    if http1::drain_request_body(write_half, Some(*framing), trailers)
                         .await
                         .is_err()
                     {
@@ -2467,7 +2467,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // response so the connection can serve the next request.
         if keep {
             if let BodySource::Streamed(framing) = &body {
-                if http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
+                if http1::drain_request_body(write_half, Some(*framing), trailers)
                     .await
                     .is_err()
                 {
@@ -2509,7 +2509,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // response so the connection can serve the next request.
         if keep {
             if let BodySource::Streamed(framing) = &body {
-                if http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
+                if http1::drain_request_body(write_half, Some(*framing), trailers)
                     .await
                     .is_err()
                 {
@@ -2659,7 +2659,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             http10,
             te_trailers,
             client_continue,
-            trailer_fields_left,
+            trailers,
             started,
         )
         .await
@@ -2916,7 +2916,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         http10,
         te_trailers,
         client_continue,
-        trailer_fields_left,
+        trailers,
         started,
     )
     .await;
@@ -3005,7 +3005,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 http10,
                 te_trailers,
                 client_continue,
-                trailer_fields_left,
+                trailers,
                 started,
             )
             .await;
@@ -3040,7 +3040,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         | Err(UpstreamFailure::BodyUpstreamFailed) => false,
         Err(UpstreamFailure::Connect) => match &body {
             BodySource::Streamed(framing) => {
-                http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
+                http1::drain_request_body(write_half, Some(*framing), trailers)
                     .await
                     .is_ok()
             }

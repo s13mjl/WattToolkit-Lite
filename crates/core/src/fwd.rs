@@ -400,7 +400,7 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
             if http1::drain_request_body(
                 &mut tcp,
                 Some(framing),
-                http1::trailer_fields_left(&req.headers),
+                http1::trailer_allowance(&req.headers),
             )
             .await
             .is_err()
@@ -5122,7 +5122,7 @@ async fn handle_http_body(
     req2.path = path;
     // Kestrel's header count sees the wire fields; `FakeUserAgent` rewrites the
     // clone later, so the trailer budget is captured first.
-    let trailer_fields_left = http1::trailer_fields_left(&req.headers);
+    let trailers = http1::trailer_allowance(&req.headers);
     // A 502 can keep the connection only when the next request can start
     // cleanly: a body still on the stream is not drained here. A declared zero
     // length leaves nothing to read, so it counts as bodyless like Kestrel's
@@ -5198,7 +5198,7 @@ async fn handle_http_body(
         ));
         // The redirect did not read the request body; drain it for keep-alive.
         if !client_close
-            && http1::drain_request_body(tcp, framing, trailer_fields_left)
+            && http1::drain_request_body(tcp, framing, trailers)
                 .await
                 .is_err()
         {
@@ -5374,7 +5374,7 @@ async fn handle_http_body(
             // HTTP/1.0 cannot keep it alive).
             if !close_after
                 && !client_close
-                && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                && http1::drain_request_body(tcp, framing, trailers)
                     .await
                     .is_err()
             {
@@ -5401,7 +5401,7 @@ async fn handle_http_body(
         )
         .await;
         if keep
-            && http1::drain_request_body(tcp, framing, trailer_fields_left)
+            && http1::drain_request_body(tcp, framing, trailers)
                 .await
                 .is_err()
         {
@@ -5485,7 +5485,7 @@ async fn handle_http_body(
             // Kestrel drains an unread request body so the 502 can keep the
             // connection; a drain that stalls closes it instead.
             if keep
-                && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                && http1::drain_request_body(tcp, framing, trailers)
                     .await
                     .is_err()
             {
@@ -5518,7 +5518,7 @@ async fn handle_http_body(
                 // Kestrel drains an unread request body so the 502 can keep the
                 // connection; a drain that stalls closes it instead.
                 if keep
-                    && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                    && http1::drain_request_body(tcp, framing, trailers)
                         .await
                         .is_err()
                 {
@@ -5549,7 +5549,7 @@ async fn handle_http_body(
                     framing,
                     http10,
                     client_close,
-                    trailer_fields_left,
+                    trailers,
                     client_continue,
                 )
                 .await?
@@ -5591,7 +5591,7 @@ async fn handle_http_body(
                 // Kestrel drains an unread request body so the 502 can keep the
                 // connection; a drain that stalls closes it instead.
                 if keep
-                    && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                    && http1::drain_request_body(tcp, framing, trailers)
                         .await
                         .is_err()
                 {
@@ -5616,7 +5616,7 @@ async fn handle_http_body(
                 framing,
                 http10,
                 client_close,
-                trailer_fields_left,
+                trailers,
                 client_continue,
             )
             .await?;
@@ -6173,7 +6173,7 @@ async fn transmit_http<S>(
     mut framing: Option<http1::BodyFraming>,
     http10: bool,
     client_close: bool,
-    trailer_fields_left: usize,
+    trailers: http1::TrailerAllowance,
     client_continue: bool,
 ) -> Result<TransmitOutcome, String>
 where
@@ -6191,21 +6191,16 @@ where
     // content and sends it with a Content-Length instead.
     let mut prebuffered: Option<Vec<u8>> = None;
     if http10 && framing == Some(http1::BodyFraming::Chunked) {
-        let bytes = match http1::read_chunked_body_checked(
-            tcp,
-            trailer_fields_left,
-            http1::BODY_IDLE_TIMEOUT,
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(failure) => {
-                return Ok(answer_pump_failure(
-                    tcp, rt, req2, host, method, scheme, started, http10, failure,
-                )
-                .await)
-            }
-        };
+        let bytes =
+            match http1::read_chunked_body_checked(tcp, trailers, http1::BODY_IDLE_TIMEOUT).await {
+                Ok(bytes) => bytes,
+                Err(failure) => {
+                    return Ok(answer_pump_failure(
+                        tcp, rt, req2, host, method, scheme, started, http10, failure,
+                    )
+                    .await)
+                }
+            };
         framing = Some(http1::BodyFraming::Length(bytes.len() as u64));
         prebuffered = Some(bytes);
         // Kestrel's TE+CL defence keeps the client's length as the custom
@@ -6357,7 +6352,7 @@ where
                 tcp,
                 upstream,
                 framing,
-                trailer_fields_left,
+                trailers,
                 http1::BODY_IDLE_TIMEOUT,
             )
             .await

@@ -247,7 +247,7 @@ async fn run_http_redirect_on(
                 if crate::http1::drain_request_body(
                     &mut tcp,
                     Some(framing),
-                    crate::http1::trailer_fields_left(&req.headers),
+                    crate::http1::trailer_allowance(&req.headers),
                 )
                 .await
                 .is_err()

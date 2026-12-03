@@ -821,11 +821,12 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 
 /// Kestrel parses a request trailer section under the header limits
-/// (`MaxRequestHeadersTotalSize` 32 KiB, `MaxRequestHeaderCount` 100); without
-/// a cap a client could hold the connection open with endless trailer fields
-/// while the origin waits for the terminating empty line.
+/// (`MaxRequestHeadersTotalSize` + 2 bytes, `MaxRequestHeaderCount` 100);
+/// without a cap a client could hold the connection open with endless trailer
+/// fields while the origin waits for the terminating empty line.
 struct TrailerBudget {
     bytes: usize,
+    byte_limit: usize,
     fields: usize,
     field_limit: usize,
 }
@@ -842,21 +843,76 @@ pub(crate) fn trailer_fields_left(headers: &[(String, String)]) -> usize {
     MAX_REQUEST_HEADER_COUNT.saturating_sub(headers.len())
 }
 
+/// What a request's trailer section may still spend, from both Kestrel
+/// counters: the header fields it already carried and the bytes their parse
+/// consumed.
+#[derive(Clone, Copy)]
+pub(crate) struct TrailerAllowance {
+    pub(crate) fields: usize,
+    pub(crate) bytes: usize,
+}
+
+impl TrailerAllowance {
+    pub(crate) const fn with_fields(fields: usize) -> Self {
+        Self {
+            fields,
+            bytes: 32 * 1024 + 2,
+        }
+    }
+}
+
+/// A body pump with no request context keeps the whole allowance.
+pub(crate) const FULL_TRAILER_ALLOWANCE: TrailerAllowance =
+    TrailerAllowance::with_fields(MAX_REQUEST_HEADER_COUNT);
+
+impl From<usize> for TrailerAllowance {
+    fn from(fields: usize) -> Self {
+        Self::with_fields(fields)
+    }
+}
+
+/// The trailer allowance left by a request carrying `headers`.
+///
+/// `Http1Connection.OnReset` starts `_remainingRequestHeadersBytesAllowed` at
+/// `MaxRequestHeadersTotalSize + 2` and `TakeMessageHeaders` spends it on the
+/// initial header section - terminating line included - before the trailer
+/// section continues the same counter. The initial spend is re-estimated from
+/// the parsed fields as `name: value\r\n` per line plus the blank terminator,
+/// so a client whose raw head spaced fields differently can shift the
+/// remainder by a few bytes.
+pub(crate) fn trailer_allowance(headers: &[(String, String)]) -> TrailerAllowance {
+    let initial: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + ": \r\n".len())
+        .sum::<usize>()
+        + 2;
+    TrailerAllowance {
+        fields: trailer_fields_left(headers),
+        bytes: (32 * 1024 + 2).saturating_sub(initial),
+    }
+}
+
 impl TrailerBudget {
-    /// The section shares the request-header count, so only the remainder is
-    /// left for trailers.
-    fn with_fields(fields_left: usize) -> Self {
+    fn with_limits(allowance: TrailerAllowance) -> Self {
         TrailerBudget {
             bytes: 0,
+            byte_limit: allowance.bytes,
             fields: 0,
-            field_limit: fields_left,
+            field_limit: allowance.fields,
         }
     }
 
     fn accept(&mut self, line_len: usize) -> bool {
         self.bytes += line_len + 2;
         self.fields += 1;
-        self.bytes <= 32 * 1024 && self.fields <= self.field_limit
+        self.bytes <= self.byte_limit && self.fields <= self.field_limit
+    }
+
+    /// The blank line closing the section is consumed by `ParseHeaders` and
+    /// charged like any other line.
+    fn accept_terminator(&mut self) -> bool {
+        self.bytes += 2;
+        self.bytes <= self.byte_limit
     }
 }
 
@@ -881,9 +937,7 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         }
         // The unchecked helper has no request context; the production paths
         // use the checked pump with the request's remaining budget.
-        BodyFraming::Chunked => {
-            relay_chunked_request(reader, writer, MAX_REQUEST_HEADER_COUNT).await
-        }
+        BodyFraming::Chunked => relay_chunked_request(reader, writer, FULL_TRAILER_ALLOWANCE).await,
     }
 }
 
@@ -995,9 +1049,10 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
     reader: &mut R,
     writer: &mut W,
     framing: BodyFraming,
-    trailer_fields_left: usize,
+    trailers: impl Into<TrailerAllowance>,
     idle: std::time::Duration,
 ) -> Result<(), PumpFailure> {
+    let trailers = trailers.into();
     match framing {
         BodyFraming::None => Ok(()),
         BodyFraming::Length(n) => {
@@ -1030,10 +1085,13 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                     // Trailer section: consumed and dropped (YARP never
                     // forwards request trailers); only the empty line is sent.
                     // The section continues Kestrel's request-header count.
-                    let mut budget = TrailerBudget::with_fields(trailer_fields_left);
+                    let mut budget = TrailerBudget::with_limits(trailers);
                     loop {
                         let line = pump_read_chunk_line(reader, idle).await?;
                         if line.is_empty() {
+                            if !budget.accept_terminator() {
+                                return Err(PumpFailure::ClientFailed);
+                            }
                             break;
                         }
                         if !request_trailer_line_ok(&line) {
@@ -1074,12 +1132,12 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
 pub async fn drain_request_body<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     framing: Option<BodyFraming>,
-    trailer_fields_left: usize,
+    trailers: TrailerAllowance,
 ) -> Result<(), ()> {
     async fn drain<R: AsyncReadExt + Unpin>(
         reader: &mut R,
         framing: Option<BodyFraming>,
-        trailer_fields_left: usize,
+        trailers: TrailerAllowance,
     ) -> Result<(), ()> {
         match framing {
             None | Some(BodyFraming::None) => Ok(()),
@@ -1089,13 +1147,13 @@ pub async fn drain_request_body<R: AsyncReadExt + Unpin>(
             }
             Some(BodyFraming::Chunked) => {
                 let mut sink = tokio::io::sink();
-                relay_chunked_request(reader, &mut sink, trailer_fields_left).await
+                relay_chunked_request(reader, &mut sink, trailers).await
             }
         }
     }
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        drain(reader, framing, trailer_fields_left),
+        drain(reader, framing, trailers),
     )
     .await
     .map_err(|_| ())?
@@ -1117,9 +1175,10 @@ pub async fn read_chunked_body<R: AsyncReadExt + Unpin>(reader: &mut R) -> Resul
 /// `TimedOut`/`ClientFailed`, which the forwarding legs answer as 504/400.
 pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
     reader: &mut R,
-    trailer_fields_left: usize,
+    trailers: impl Into<TrailerAllowance>,
     idle: std::time::Duration,
 ) -> Result<Vec<u8>, PumpFailure> {
+    let trailers = trailers.into();
     let mut body = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -1131,10 +1190,13 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
             // Consume the trailer section (or its empty terminator) under
             // Kestrel's header limits; the section continues the request's own
             // header count.
-            let mut budget = TrailerBudget::with_fields(trailer_fields_left);
+            let mut budget = TrailerBudget::with_limits(trailers);
             loop {
                 let line = pump_read_chunk_line(reader, idle).await?;
                 if line.is_empty() {
+                    if !budget.accept_terminator() {
+                        return Err(PumpFailure::ClientFailed);
+                    }
                     return Ok(body);
                 }
                 if !request_trailer_line_ok(&line) {
@@ -3018,7 +3080,7 @@ pub fn request_wire_len(req: &HttpRequest) -> u64 {
 async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
-    trailer_fields_left: usize,
+    trailers: TrailerAllowance,
 ) -> Result<(), ()> {
     loop {
         // Request chunk framing is parsed by Kestrel's own state machine, not
@@ -3033,10 +3095,13 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
             // Trailer section under Kestrel's header limits, then the empty
             // line that ends the request body. `ParseHeaders` itself still
             // takes bare-LF lines.
-            let mut budget = TrailerBudget::with_fields(trailer_fields_left);
+            let mut budget = TrailerBudget::with_limits(trailers);
             loop {
                 let line = read_chunk_line(reader).await?;
                 if line.is_empty() {
+                    if !budget.accept_terminator() {
+                        return Err(());
+                    }
                     break;
                 }
                 if !request_trailer_line_ok(&line) {
@@ -6238,6 +6303,42 @@ mod tests {
         assert_eq!(trailer_fields_left(&headers(95)), 5);
         assert_eq!(trailer_fields_left(&headers(100)), 0);
         assert_eq!(trailer_fields_left(&headers(120)), 0);
+    }
+
+    /// The byte allowance continues Kestrel's per-request counter: the
+    /// initial header section - estimated from the parsed fields plus its
+    /// terminating line - is already spent when the trailer section starts.
+    #[test]
+    fn the_trailer_byte_allowance_shrinks_with_the_request_head() {
+        let headers = |n: usize| -> Vec<(String, String)> {
+            (0..n)
+                .map(|i| (format!("X-{i}"), "v".to_string()))
+                .collect()
+        };
+        assert_eq!(trailer_allowance(&[]).bytes, 32 * 1024 + 2 - 2);
+        assert_eq!(
+            trailer_allowance(&headers(1)).bytes,
+            32 * 1024 + 2 - (3 + 1 + 4 + 2)
+        );
+    }
+
+    /// The trailer section spends the request's remaining byte budget, its
+    /// terminating blank line charged too: "A: 1\r\n" costs 6, the blank 2.
+    #[tokio::test]
+    async fn request_trailers_spend_the_requests_remaining_byte_budget() {
+        for (bytes, ok) in [(8usize, true), (7, false)] {
+            let mut raw: &[u8] = b"0\r\nA: 1\r\n\r\n";
+            let mut sink: Vec<u8> = Vec::new();
+            let result = pump_request_body_checked(
+                &mut raw,
+                &mut sink,
+                BodyFraming::Chunked,
+                TrailerAllowance { fields: 100, bytes },
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(result.is_ok(), ok, "bytes {bytes}");
+        }
     }
 
     /// A client body that ends early or carries malformed chunk framing is
