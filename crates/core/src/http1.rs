@@ -332,14 +332,24 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         return None;
     }
     // A target that is neither origin-form, asterisk-form nor an absolute URI
-    // is authority-form, which Kestrel only accepts for CONNECT.
-    if target != b"*"
-        && !target.starts_with(b"/")
-        && !starts_with_http_scheme(target)
-        && method != "CONNECT"
-    {
-        write_reject_allow(stream, "405 Method Not Allowed", "CONNECT").await;
-        return None;
+    // is authority-form. Kestrel validates its character set first (only
+    // `:.-[]@A-Za-z0-9`; anything else is a parse-time 400) and only then
+    // requires the method to be CONNECT (405 with `Allow: CONNECT`).
+    if target != b"*" && !target.starts_with(b"/") && !starts_with_http_scheme(target) {
+        let authority_ok = target.iter().all(|&b| {
+            matches!(
+                b,
+                b':' | b'.' | b'-' | b'[' | b']' | b'@' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        });
+        if !authority_ok {
+            reject_parse(stream, reject, "400 Bad Request").await;
+            return None;
+        }
+        if method != "CONNECT" {
+            write_reject_allow(stream, "405 Method Not Allowed", "CONNECT").await;
+            return None;
+        }
     }
     // Kestrel skips any run of spaces between the target and the version; at
     // least one is required, since the scan above stopped on it.
@@ -6205,6 +6215,10 @@ mod tests {
         expect_400("GET /\u{4e2d} HTTP/1.1\r\nHost: x\r\n\r\n").await;
         expect_400("GET ?x HTTP/1.1\r\nHost: x\r\n\r\n").await;
         expect_400("GET %2f HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        // Authority-form targets are rejected by their character set before
+        // the method rule (Kestrel `OnAuthorityFormTarget`).
+        expect_400("GET fo_o HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        expect_400("CONNECT fo_o:443 HTTP/1.1\r\n\r\n").await;
         // Kestrel's path decoder rejects an escape that decodes to NUL.
         expect_400("GET /a%00b HTTP/1.1\r\nHost: x\r\n\r\n").await;
     }
