@@ -7426,6 +7426,48 @@ mod tests {
         );
     }
 
+    /// The decrypted h1 leg appends `HandleErrorAsync`'s text after a truncated
+    /// origin body, exactly like the plain leg.
+    #[tokio::test]
+    async fn a_truncated_upstream_gets_the_suffix_over_the_h1_tunnel() {
+        use tokio::io::AsyncWriteExt as _;
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls.write_all(b"GET /x HTTP/1.1\r\nHost: upstream.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tls.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        let suffix = "ResponseBody:The response ended prematurely.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(text.contains("5\r\nhello\r\n"), "{text}");
+        assert!(text.ends_with(&expected), "{text}");
+    }
+
     /// A truncated origin body on an h2 stream cannot change the started
     /// status either: the arrived bytes and `HandleErrorAsync`'s text ride the
     /// DATA stream, which then ends normally (no reset).
