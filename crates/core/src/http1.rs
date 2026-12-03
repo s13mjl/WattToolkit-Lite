@@ -925,7 +925,10 @@ impl From<usize> for TrailerAllowance {
     }
 }
 
-/// The trailer allowance left by a request carrying `headers`.
+/// The trailer allowance left by a request carrying `headers`, re-serialized
+/// from the parsed fields. Production paths measure the raw header section and
+/// use [`trailer_allowance_wire`]; this estimate remains for callers without
+/// wire bytes (the h2 legs) and for the unit tests below.
 ///
 /// `Http1Connection.OnReset` starts `_remainingRequestHeadersBytesAllowed` at
 /// `MaxRequestHeadersTotalSize + 2` and `TakeMessageHeaders` spends it on the
@@ -6500,6 +6503,24 @@ mod tests {
         assert_eq!(trailer_fields_left(&headers(95)), 5);
         assert_eq!(trailer_fields_left(&headers(100)), 0);
         assert_eq!(trailer_fields_left(&headers(120)), 0);
+    }
+
+    /// The measured reader reports the header section's raw wire bytes - the
+    /// request line excluded, the terminating empty line included - and the
+    /// wire allowance spends exactly them.
+    #[tokio::test]
+    async fn the_measured_head_records_the_wire_header_bytes() {
+        let raw: &[u8] = b"GET / HTTP/1.1\r\nA:  b\r\n\r\n";
+        let mut cursor = raw;
+        let (req, _, _, wire) = read_request_head_measured(&mut cursor).await.unwrap();
+        assert_eq!(wire, raw.len() - "GET / HTTP/1.1\r\n".len());
+        assert_eq!(
+            trailer_allowance_wire(&req.headers, wire).bytes,
+            32 * 1024 + 2 - wire
+        );
+        // The estimate sees the same fields as `name: value` lines: "A" + "b"
+        // + ": \r\n" + the terminating line = 8 bytes.
+        assert_eq!(trailer_allowance(&req.headers).bytes, 32 * 1024 + 2 - 8);
     }
 
     /// The byte allowance continues Kestrel's per-request counter: the
