@@ -830,6 +830,30 @@ fn parse_servers(dns: &str) -> Vec<IpAddr> {
 /// legs' tests so a stubbed endpoint never falls through to a real resolver.
 #[cfg(test)]
 pub(crate) async fn doh_wire_stub(ip: std::net::Ipv4Addr) -> String {
+    doh_stub_with(move |query| wire_a_response(query, ip)).await
+}
+
+/// A DoH stub that answers `ip` only for the exact query name; every other
+/// name gets the empty (NXDOMAIN-shaped) answer, which the pollution guard
+/// reads as a failed lookup. This is how a name carrying a host-port suffix is
+/// told apart from the bare name.
+#[cfg(test)]
+pub(crate) async fn doh_named_stub(name: &'static str, ip: std::net::Ipv4Addr) -> String {
+    doh_stub_with(move |query| {
+        if wire_question_name(query).eq_ignore_ascii_case(name) {
+            wire_a_response(query, ip)
+        } else {
+            wire_empty_response(query)
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+async fn doh_stub_with<F>(responder: F) -> String
+where
+    F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -864,7 +888,7 @@ pub(crate) async fn doh_wire_stub(ip: std::net::Ipv4Addr) -> String {
                 }
             }
             let query = &data[body_start..(body_start + want).min(data.len())];
-            let answer = wire_a_response(query, ip);
+            let answer = responder(query);
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 answer.len()
@@ -875,6 +899,45 @@ pub(crate) async fn doh_wire_stub(ip: std::net::Ipv4Addr) -> String {
         }
     });
     format!("http://{addr}")
+}
+
+/// The query name a wire-format question carries, without the trailing root
+/// label.
+#[cfg(test)]
+fn wire_question_name(query: &[u8]) -> String {
+    let mut name = String::new();
+    let mut i = 12usize;
+    while i < query.len() && query[i] != 0 {
+        let len = query[i] as usize;
+        if i + 1 + len > query.len() {
+            break;
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&String::from_utf8_lossy(&query[i + 1..i + 1 + len]));
+        i += 1 + len;
+    }
+    name
+}
+
+/// Echo `query`'s id and question section with no answers (NXDOMAIN).
+#[cfg(test)]
+fn wire_empty_response(query: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if query.len() < 12 {
+        return out;
+    }
+    out.extend_from_slice(&query[0..2]);
+    out.extend_from_slice(&[0x81, 0x83]);
+    out.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    let mut i = 12usize;
+    while i < query.len() && query[i] != 0 {
+        i += 1 + query[i] as usize;
+    }
+    let q_end = (i + 5).min(query.len());
+    out.extend_from_slice(&query[12..q_end]);
+    out
 }
 
 /// Echo `query`'s id and question section, then one A record for `ip`.

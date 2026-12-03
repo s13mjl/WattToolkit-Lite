@@ -2422,6 +2422,45 @@ mod tests {
         assert!(answer.contains("via-agent"), "unexpected answer: {answer}");
     }
 
+    /// The guard is handed `Request.Host.Value` - the raw Host header, port
+    /// included - so `host:8080` finds no answer and answers the 500, while the
+    /// bare name resolves and redirects.
+    #[tokio::test]
+    async fn the_guard_queries_the_host_header_with_its_port() {
+        let doh =
+            crate::dns::doh_named_stub("clean.example", std::net::Ipv4Addr::new(192, 0, 2, 9))
+                .await;
+        let cfg = ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        };
+        let answer = handle_http_answer(cfg, "http://clean.example:8080/foo").await;
+        assert!(
+            answer.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(answer.contains("DNS 污染"), "unexpected answer: {answer}");
+
+        let doh =
+            crate::dns::doh_named_stub("clean.example", std::net::Ipv4Addr::new(192, 0, 2, 9))
+                .await;
+        let cfg = ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..Default::default()
+        };
+        let answer = handle_http_answer(cfg, "http://clean.example/foo").await;
+        assert!(
+            answer.starts_with("HTTP/1.1 302 Found\r\n"),
+            "unexpected answer: {answer}"
+        );
+        assert!(
+            answer.contains("\r\nLocation: https://clean.example/foo\r\n"),
+            "unexpected answer: {answer}"
+        );
+    }
+
     #[tokio::test]
     async fn an_unmatched_domain_is_forwarded_at_the_doh_answer() {
         // The guard and `DomainResolver`'s default branch both read the DoH stub,
