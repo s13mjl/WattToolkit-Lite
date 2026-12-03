@@ -831,7 +831,13 @@ async fn handle_h2_request(
 
     // The interim reply and the final head race: the 100 goes out the moment
     // the forwarding task first reads the body, and a head that arrives first
-    // simply ends the wait.
+    // simply ends the wait. The head future is pinned across iterations - a
+    // cancelled `read_response_head` would drop the bytes it had already
+    // consumed from the duplex.
+    let mut head_fut = std::pin::pin!(http1::read_response_head(
+        &mut response_reader,
+        H2_HEAD_WAIT
+    ));
     let mut head = loop {
         tokio::select! {
             // Only a real report is a violation: the channel closes when the
@@ -853,7 +859,7 @@ async fn handle_h2_request(
                     return Ok(());
                 }
             }
-            head = http1::read_response_head(&mut response_reader, H2_HEAD_WAIT) => match head {
+            head = &mut head_fut => match head {
                 Some(head) => {
                     // A violation queued while the error head was being written
                     // wins the race: Kestrel resets the stream instead of
@@ -880,6 +886,7 @@ async fn handle_h2_request(
             },
         }
     };
+    drop(head_fut);
     // YARP treats any 101 from the destination as an upgrade. An h2 client has
     // no `IHttpUpgradeFeature`: `FixupUpgradeResponseHeaders` then compares the
     // (absent) `Sec-WebSocket-Accept` with the value derived from the request's
