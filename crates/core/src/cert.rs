@@ -32,6 +32,11 @@ pub const ROOT_CERT_NAME: &str = "SteamTools Certificate";
 /// Root certificate validity in days (mirrors original CertificateConstants).
 pub const CERT_VALID_DAYS: i64 = 300;
 
+/// Serialises generation like the original's `lockGenerateCertificate`: the CER
+/// and key files are two files here, so two interleaved generates could leave a
+/// pair that does not match.
+static GENERATE_LOCK: Mutex<()> = Mutex::new(());
+
 fn cer_path() -> std::path::PathBuf {
     paths::cert_dir().join("root.cer")
 }
@@ -142,6 +147,22 @@ impl CertificateManager {
             let cer = std::fs::read(cer_path()).ok()?;
             let key = std::fs::read(key_path()).ok()?;
             if let Ok((_, parsed)) = x509_parser::parse_x509_certificate(&cer) {
+                // Two files, one pair: `load` must not hand out a certificate
+                // whose key file belongs to another generation (the original's
+                // single PFX cannot be split like this).
+                let pair_ok = KeyPair::try_from(key.as_slice())
+                    .map(|pair| {
+                        pair.public_key_raw()
+                            == parsed.public_key().subject_public_key.data.as_ref()
+                    })
+                    .unwrap_or(false);
+                if !pair_ok {
+                    log::warn!(
+                        target: "wtlite_core::cert",
+                        "根证书文件与私钥不匹配，将重新生成"
+                    );
+                    return None;
+                }
                 let dt_after = parsed.tbs_certificate.validity.not_after.to_datetime();
                 let not_after = SystemTime::UNIX_EPOCH
                     + Duration::from_secs(dt_after.unix_timestamp().max(0) as u64);
@@ -168,6 +189,9 @@ impl CertificateManager {
 
     /// Generate the root certificate (mirrors GenerateCertificate).
     pub fn generate(&self) -> Result<Arc<RootCertificate>, String> {
+        let _guard = GENERATE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let key = KeyPair::generate_for(&PKCS_RSA_SHA256).map_err(|e| e.to_string())?;
         let params = root_params();
         let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
@@ -287,7 +311,12 @@ impl CertificateManager {
 
     /// Install the root certificate into the LocalMachine Root store (needs admin).
     pub fn install(&self) -> Result<String, String> {
-        self.root()?;
+        let root = self.root()?;
+        // `GenerateCertificateUnlock` re-saves the CER on every check, so an
+        // install still works when only the cached root is left.
+        if !cer_path().exists() {
+            std::fs::write(cer_path(), &root.der).map_err(|e| e.to_string())?;
+        }
         let cer = cer_path();
         let out = std::process::Command::new("certutil")
             .args(["-addstore", "Root"])
@@ -295,10 +324,14 @@ impl CertificateManager {
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
-            // `ICertificateManager.InstallCertificate` re-probes the store after
-            // the install instead of trusting the command's exit code.
+            // `SetupRootCertificate` re-probes the store after the install and
+            // returns that verdict; the command's exit code alone is not proof.
             self.reset_trust();
-            Ok("installed".to_string())
+            if self.is_installed() {
+                Ok("installed".to_string())
+            } else {
+                Err("安装后未在证书存储中找到根证书".to_string())
+            }
         } else {
             Err(format!(
                 "certutil failed: {}",
