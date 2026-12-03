@@ -1749,13 +1749,6 @@ fn next_query_id() -> u16 {
     (random_u64() % 0xFFFF + 1) as u16
 }
 
-#[link(name = "ws2_32")]
-extern "system" {
-    fn setsockopt(s: usize, level: i32, name: i32, val: *const i32, len: i32) -> i32;
-}
-const SO_REUSEADDR: i32 = 0x0004;
-const SOL_SOCKET: i32 = 0xFFFF;
-
 /// `DnsQueryOptions.Timeout` / `Retries` defaults of the original's
 /// `LookupClient`: a 5-second operation per try and two retries (three tries)
 /// per name server, only for transient failures.
@@ -1894,36 +1887,58 @@ fn io_attempt_error(e: std::io::Error) -> DnsAttemptError {
     }
 }
 
+/// The shared UDP socket outbound DNS queries leave from. `SO_REUSEADDR` would
+/// have to be set before `bind` to let sockets share the port (std cannot), so
+/// the queries are serialized through one socket instead. A busy port fails the
+/// query rather than falling back to an ephemeral one, because the WinDivert
+/// exemption keys on the port number alone.
+fn shared_dns_socket(
+    ipv4: bool,
+    timeout: Duration,
+) -> Result<std::sync::MutexGuard<'static, Option<std::net::UdpSocket>>, DnsAttemptError> {
+    static V4: std::sync::Mutex<Option<std::net::UdpSocket>> = std::sync::Mutex::new(None);
+    static V6: std::sync::Mutex<Option<std::net::UdpSocket>> = std::sync::Mutex::new(None);
+    let cell = if ipv4 { &V4 } else { &V6 };
+    let mut guard = cell.lock().unwrap_or_else(|poison| poison.into_inner());
+    if guard.is_none() {
+        // One socket per family: an IPv4 socket cannot reach the IPv6 probe
+        // server, and binding `[::]` would break IPv4 servers instead (Windows
+        // keeps IPV6_V6ONLY on by default).
+        let bind_addr = if ipv4 { "0.0.0.0" } else { "::" };
+        let sock = std::net::UdpSocket::bind((bind_addr, OURS_DNS_SRC_PORT)).map_err(|e| {
+            DnsAttemptError::Fatal(format!(
+                "bind DNS source port {OURS_DNS_SRC_PORT} failed: {e}"
+            ))
+        })?;
+        *guard = Some(sock);
+    }
+    guard
+        .as_ref()
+        .expect("initialised above")
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| DnsAttemptError::Fatal(e.to_string()))?;
+    Ok(guard)
+}
+
 fn dns_query_udp_once(
     host: &str,
     server: IpAddr,
     qtype: QType,
     timeout: Duration,
 ) -> Result<ParsedAnswer, DnsAttemptError> {
-    // Per-query socket: no shared state, no Mutex, full concurrency. Each query
-    // gets its own socket so responses can never be cross-stolen. Try to bind
-    // OURS_DNS_SRC_PORT with SO_REUSEADDR (lets multiple sockets share the port
-    // for the WinDivert exemption); fall back to an ephemeral port.
-    use std::net::UdpSocket;
-    // Bind in the target's own family: an IPv4 socket cannot send to the IPv6
-    // probe server, and binding `[::]` would break IPv4 servers instead (Windows
-    // keeps IPV6_V6ONLY on by default), so each family gets its own socket.
-    let bind_addr = if server.is_ipv4() { "0.0.0.0" } else { "::" };
-    let sock = UdpSocket::bind((bind_addr, OURS_DNS_SRC_PORT))
-        .or_else(|_| UdpSocket::bind((bind_addr, 0)))
-        .map_err(|e| DnsAttemptError::Fatal(e.to_string()))?;
-    // Enable SO_REUSEADDR so concurrent queries can all use port 53453.
-    unsafe {
-        let val: i32 = 1;
-        setsockopt(
-            sock.as_raw_socket() as usize,
-            SOL_SOCKET,
-            SO_REUSEADDR,
-            &val,
-            std::mem::size_of::<i32>() as i32,
-        );
-    }
-    let _ = sock.set_read_timeout(Some(timeout));
+    // One long-lived socket per family, bound to `OURS_DNS_SRC_PORT`: the
+    // WinDivert filter exempts exactly that source port, so a socket on any
+    // other port would have its own queries intercepted and answered with
+    // 127.0.0.1. Queries are serialized through the socket (they are
+    // millisecond-scale) and responses are matched by XID below.
+    let sock_guard = shared_dns_socket(server.is_ipv4(), timeout)?;
+    let sock = sock_guard.as_ref().expect("initialised above");
+    // The socket outlives individual queries; drop datagrams left over from a
+    // timed-out query so "the first datagram is the response" still holds.
+    let _ = sock.set_nonblocking(true);
+    let mut stale = [0u8; 512];
+    while sock.recv_from(&mut stale).is_ok() {}
+    let _ = sock.set_nonblocking(false);
 
     let mut buf = [0u8; 4096];
     let id = next_query_id();

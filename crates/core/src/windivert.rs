@@ -225,12 +225,12 @@ impl DnsInterceptRuntime {
             // Pass the whole buffer (not a slice trimmed to the packet length):
             // the DNS response is longer than the query, so it must be able to
             // grow into the spare room.
-            let intercepted = match modify_dns_packet(
-                &mut buf,
-                &mut len,
-                &mut addr,
-                &self.domains.read().unwrap(),
-            ) {
+            let domains_guard = self
+                .domains
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let intercepted = match modify_dns_packet(&mut buf, &mut len, &mut addr, &domains_guard)
+            {
                 Some(domain) => {
                     // Mirror the original: recompute all checksums after rewriting.
                     // WinDivertSharp: All = 0 (calculate everything); 0xF would skip all.
@@ -244,14 +244,9 @@ impl DnsInterceptRuntime {
                     ));
                     true
                 }
-                None => {
-                    // Diagnostic: name the query so we can see what traffic reaches the hook.
-                    match peek_query_name(&buf[..len as usize]) {
-                        Some(qname) => self.send_log(format!("[DNS] 放行 {qname}")),
-                        None => self.send_log(format!("[DNS] 收到非DNS包 len={}", len)),
-                    }
-                    false
-                }
+                // Not one of ours: reinject unchanged. The original logs the
+                // intercepts only; pass-through traffic stays silent.
+                None => false,
             };
             let _ = intercepted;
             unsafe {
@@ -719,40 +714,6 @@ fn modify_dns_packet(
         addr[ADDR_FLAGS_OFF] = new_flags;
     }
     Some(domain)
-}
-
-/// Read-only query-name peek for diagnostics (returns None for non-DNS).
-fn peek_query_name(packet: &[u8]) -> Option<String> {
-    let n = packet.len();
-    if n < 1 {
-        return None;
-    }
-    let dns = match packet[0] >> 4 {
-        4 if n >= 28 && packet[9] == 17 => ((packet[0] & 0x0f) as usize) * 4 + 8,
-        6 if n >= 48 && packet[6] == 17 => 48,
-        _ => return None,
-    };
-    if n < dns + 14 || packet[dns + 2] & 0x80 != 0 {
-        return None;
-    }
-    let mut i = dns + 12;
-    let mut labels = Vec::new();
-    while i < n {
-        let l = packet[i] as usize;
-        if l == 0 {
-            break;
-        }
-        i += 1;
-        if i + l > n {
-            return None;
-        }
-        labels.push(String::from_utf8_lossy(&packet[i..i + l]).to_string());
-        i += l;
-    }
-    if labels.is_empty() {
-        return None;
-    }
-    Some(labels.join("."))
 }
 
 fn ip_checksum(data: &[u8]) -> u16 {
