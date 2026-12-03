@@ -3622,8 +3622,10 @@ async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<
 
 /// One request chunk framing line (size + extension, or the data suffix), the
 /// way `Http1ChunkedEncodingMessageBody` reads it: the line must end in CRLF
-/// (only one CR, immediately before the LF) and may not be longer than the
-/// same 16 KiB memory bound the response reader uses.
+/// (only one CR, immediately before the LF). A size line's extension has no
+/// length bound in Kestrel - once `;` has been seen the rest of the line is
+/// dropped past the memory cap - while every other line keeps the same 16 KiB
+/// bound the response reader uses.
 async fn read_strict_chunk_line<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     allow_extension: bool,
