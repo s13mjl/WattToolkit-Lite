@@ -486,9 +486,16 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             || name
                 .bytes()
                 .any(|b| b == 0 || b > 0x7f || b == b' ' || b == b'\t')
-            || value.bytes().any(|b| b == 0)
         {
             reject_parse(stream, reject, "400 Bad Request").await;
+            return None;
+        }
+        // A NUL inside a *value* comes from `GetRequestHeaderString`, an
+        // `InvalidOperationException` Kestrel does not turn into a response:
+        // the connection simply ends. The proxy port's pre-parser hands a
+        // CONNECT over before Kestrel sees its headers (its handler ignores
+        // them), so those bytes never reach the check there.
+        if value.bytes().any(|b| b == 0) && !(reject == HeadReject::ProxyBare && is_connect) {
             return None;
         }
         if name.eq_ignore_ascii_case("Host") {
@@ -2044,6 +2051,17 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
         let trimmed = value.trim_end_matches([' ', '\t']);
         value.truncate(trimmed.len());
     }
+    // `HeaderDescriptor.GetHeaderValue` replaces every NUL, CR or LF byte
+    // (`s_dangerousCharacterBytes`) with a space after the OWS trim, so the
+    // strings YARP later copies never carry them.
+    for (_, value) in headers.iter_mut() {
+        if value.contains(['\0', '\r', '\n']) {
+            *value = value
+                .replace('\0', " ")
+                .replace('\r', " ")
+                .replace('\n', " ");
+        }
+    }
     // A complete head was parsed; the carry starts empty for the next read.
     buf.clear();
     Some(ResponseHead {
@@ -3214,7 +3232,15 @@ async fn read_trailer_section<R: AsyncReadExt + Unpin>(
 /// `AddResponseHeader` trims leading and trailing OWS from the value once the
 /// field - folds included - is complete.
 fn finish_trailer_field((name, value): (String, String)) -> (String, String) {
-    (name, value.trim_matches([' ', '\t']).to_string())
+    let mut value = value.trim_matches([' ', '\t']).to_string();
+    // Same `GetHeaderValue` sanitize the head fields go through.
+    if value.contains(['\0', '\r', '\n']) {
+        value = value
+            .replace('\0', " ")
+            .replace('\r', " ")
+            .replace('\n', " ");
+    }
+    (name, value)
 }
 
 /// Relay one chunked body the way Kestrel does for an HTTP/1.1 client: YARP
@@ -6898,8 +6924,6 @@ mod tests {
         expect_400("GET / HTTP/1.1\r\nBad Name: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
-        // Only NUL is fatal in a request value (Kestrel's decode).
-        expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x00\r\n\r\n").await;
         // A CR that is not part of the line terminator is a parse error.
         expect_400("GET / HTTP/1.1\r\nHost: x\r\nX: a\rb\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: x\r\nX:\r b\r\n\r\n").await;
@@ -7615,6 +7639,47 @@ mod tests {
     /// A known response header carrying a control character is what Kestrel's
     /// setter rejects while YARP copies the head; unknown names are written
     /// verbatim and TAB stays legal.
+    /// `HeaderDescriptor.GetHeaderValue` replaces NUL, CR and LF bytes in a
+    /// received value with spaces before anything downstream sees it, so a
+    /// known header holding them no longer trips the Kestrel setter.
+    #[tokio::test]
+    async fn a_response_value_nul_or_cr_becomes_a_space() {
+        let wire: &[u8] = b"HTTP/1.1 200 OK\r\nX-Odd: a\x00b\rc\r\nContent-Length: 0\r\n\r\n";
+        let mut reader = wire;
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let value = head
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("X-Odd"))
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert_eq!(value, "a b c");
+
+        let wire: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/\x00x\rY\r\nContent-Length: 0\r\n\r\n";
+        let mut reader = wire;
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(response_head_rejection(&head), None);
+    }
+
+    /// Response trailer values pass through the same sanitize step.
+    #[tokio::test]
+    async fn response_trailer_values_sanitize_nul_and_cr() {
+        let body: &[u8] = b"0\r\nA: x\x00y\rz\r\n\r\n";
+        let mut reader = body;
+        let mut writer = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let (_, _, trailers) =
+            stream_response_body_decoded_with_trailers(&mut reader, &mut writer, &head, "GET")
+                .await
+                .unwrap();
+        assert_eq!(trailers, vec![("A".to_string(), "x y z".to_string())]);
+    }
+
     #[test]
     fn a_known_header_with_a_control_character_is_rejected_like_kestrel() {
         let bad = response_head(200, &[("Content-Type", "text/plain\u{7}")]);
@@ -7669,6 +7734,33 @@ mod tests {
             .map(|(_, value)| value.as_str())
             .unwrap();
         assert_eq!(value, "a\u{1}b");
+    }
+
+    /// A NUL in a request value is `GetRequestHeaderString`'s
+    /// `InvalidOperationException`: Kestrel ends the connection without a
+    /// response. The proxy port's pre-parser hands a CONNECT over before
+    /// Kestrel sees its headers, so those bytes tunnel through unchecked.
+    #[tokio::test]
+    async fn a_request_value_nul_closes_without_a_response() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Ctl: \x00\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.is_empty(), "{:?}", String::from_utf8_lossy(&answer));
+        assert!(task.await.unwrap().is_none());
+
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nX-Ctl: \x00\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.method, "CONNECT");
     }
 
     #[tokio::test]
