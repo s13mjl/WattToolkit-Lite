@@ -2288,7 +2288,7 @@ mod tests {
         // address: the guard now reads the OS resolver, the very source the
         // unmatched dial uses (C-3), so the 500 proves it judged that answer rather
         // than the DoH one.
-        let doh = doh_stub("localhost.", "203.0.113.7").await;
+        let doh = doh_stub("203.0.113.7").await;
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
@@ -2329,7 +2329,7 @@ mod tests {
             .or_else(|_| std::env::var("HOSTNAME"))
             .expect("no machine name in the environment");
         let (agent_addr, _captured) = fake_http_agent(marker_upstream().await).await;
-        let doh = doh_stub("localhost.", "127.0.0.1").await;
+        let doh = doh_stub("127.0.0.1").await;
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
@@ -2407,7 +2407,7 @@ mod tests {
         // plain-http -> https redirect is switched off (it defaults on, and an
         // accelerated plain-http target would be answered with 302 *before* any
         // lookup); the redirect has its own case.
-        let doh = doh_stub("localhost.", "127.0.0.1").await;
+        let doh = doh_stub("127.0.0.1").await;
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
@@ -4620,27 +4620,10 @@ mod tests {
         String::from_utf8_lossy(&answer).to_string()
     }
 
-    /// A loopback DoH endpoint that answers every query for `host` with `ip`.
-    async fn doh_stub(host: &'static str, ip: &'static str) -> String {
-        let body = format!(
-            r#"{{"Status":0,"Answer":[{{"name":"{host}","type":1,"TTL":60,"data":"{ip}"}}]}}"#
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(body.as_bytes()).await;
-                let _ = sock.flush().await;
-            }
-        });
-        format!("http://{addr}")
+    /// A loopback DoH endpoint that answers every query with one A record for
+    /// `ip` in the wire format the resolver speaks.
+    async fn doh_stub(ip: &'static str) -> String {
+        crate::dns::doh_wire_stub(ip.parse().unwrap()).await
     }
 
     /// A loopback TLS upstream presenting a self-signed certificate, i.e. one the
@@ -4738,7 +4721,7 @@ mod tests {
     /// only have come from the configured DoH endpoint.
     #[tokio::test]
     async fn a_named_agent_endpoint_is_resolved_through_the_dns_chain() {
-        let doh = doh_stub("agent.wtlite.invalid", "127.0.0.1").await;
+        let doh = doh_stub("127.0.0.1").await;
         let cfg = ProxySettings {
             two_level_agent_enable: true,
             two_level_agent_ip: "agent.wtlite.invalid".to_string(),

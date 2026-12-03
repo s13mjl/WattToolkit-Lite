@@ -4485,28 +4485,11 @@ mod tests {
         out
     }
 
-    /// A loopback DoH endpoint answering every query with `127.0.0.1` (the `name`
-    /// field of a DoH answer is ignored by `parse_doh_answer`, only its type
-    /// matters), so the upstream leg dials the test's own listener and never asks a
-    /// real resolver.
+    /// A loopback DoH endpoint answering every query with one A record for
+    /// `127.0.0.1`, in the wire format the resolver speaks, so the upstream leg
+    /// dials the test's own listener and never asks a real resolver.
     async fn doh_stub() -> String {
-        let body = r#"{"Status":0,"Answer":[{"name":"x","type":1,"TTL":60,"data":"127.0.0.1"}]}"#;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(body.as_bytes()).await;
-                let _ = sock.flush().await;
-            }
-        });
-        format!("http://{addr}")
+        crate::dns::doh_wire_stub(std::net::Ipv4Addr::LOCALHOST).await
     }
 
     /// Records the SNI of every ClientHello and serves no certificate, so each

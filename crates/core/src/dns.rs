@@ -820,6 +820,82 @@ fn parse_servers(dns: &str) -> Vec<IpAddr> {
     servers
 }
 
+/// A loopback DoH endpoint that answers every query with a single A record for
+/// `ip`, speaking the same wire format the resolver posts and parses
+/// (`application/dns-message`, RFC 8484 / RFC 1035). Shared by the forwarding
+/// legs' tests so a stubbed endpoint never falls through to a real resolver.
+#[cfg(test)]
+pub(crate) async fn doh_wire_stub(ip: std::net::Ipv4Addr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut data = Vec::new();
+            let mut buf = [0u8; 2048];
+            let body_start = loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => {
+                        data.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    }
+                }
+            };
+            let Some(body_start) = body_start else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&data[..body_start]).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while data.len() < body_start + want {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => data.extend_from_slice(&buf[..n]),
+                }
+            }
+            let query = &data[body_start..(body_start + want).min(data.len())];
+            let answer = wire_a_response(query, ip);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                answer.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&answer).await;
+            let _ = sock.flush().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Echo `query`'s id and question section, then one A record for `ip`.
+#[cfg(test)]
+fn wire_a_response(query: &[u8], ip: std::net::Ipv4Addr) -> Vec<u8> {
+    let mut out = Vec::new();
+    if query.len() < 12 {
+        return out;
+    }
+    out.extend_from_slice(&query[0..2]);
+    out.extend_from_slice(&[0x81, 0x80]);
+    out.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
+    let mut i = 12usize;
+    while i < query.len() && query[i] != 0 {
+        i += 1 + query[i] as usize;
+    }
+    let q_end = (i + 5).min(query.len());
+    out.extend_from_slice(&query[12..q_end]);
+    out.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x04]);
+    out.extend_from_slice(&ip.octets());
+    out
+}
+
 /// The plain-DNS legs, in the order the original yields them: AAAA first (only
 /// when the probe says the network is dual-stack), then A - both families land
 /// in the candidate list, so an unreachable IPv6 endpoint still falls through
