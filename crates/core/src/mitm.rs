@@ -783,7 +783,7 @@ async fn handle_h2_request(
         .await
     }));
 
-    let head = tokio::select! {
+    let mut head = tokio::select! {
         // Only a real report is a violation: the channel closes when the
         // forwarding task ends (`None`), and that must not reset the stream.
         Some(()) = violation_rx.recv() => {
@@ -863,6 +863,9 @@ async fn handle_h2_request(
             http1::ForwarderError::ResponseHeaders,
             &message,
             head_request,
+            // `context.Response.Clear()` precedes this answer: the middleware
+            // preset is gone.
+            false,
         )
         .await;
         return Ok(());
@@ -888,10 +891,17 @@ async fn handle_h2_request(
             http1::ForwarderError::ResponseBody,
             &message,
             head_request,
+            // The body-copy catch does not clear the response: the preset
+            // survives onto the error answer.
+            crate::fwd::allow_private_network(&req),
         )
         .await;
         return Ok(());
     }
+    // The middleware preset (`Headers[...] = "true"`) is protocol-independent:
+    // the h2 response carries it too, preset first and the origin's own
+    // values concatenated after.
+    crate::fwd::apply_private_network_header(&mut head, crate::fwd::allow_private_network(&req));
     let interesting: Vec<String> = head
         .headers
         .iter()
@@ -1181,6 +1191,7 @@ async fn handle_h2_websocket(
             http1::ForwarderError::ResponseHeaders,
             &message,
             false,
+            false,
         )
         .await;
         return Ok(());
@@ -1197,6 +1208,7 @@ async fn handle_h2_websocket(
             http1::ForwarderError::ResponseBody,
             &message,
             false,
+            crate::fwd::allow_private_network(req),
         )
         .await;
         return Ok(());
@@ -1213,6 +1225,7 @@ async fn handle_h2_websocket(
             http1::ForwarderError::ResponseBody,
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
             false,
+            crate::fwd::allow_private_network(req),
         )
         .await;
         return Ok(());
@@ -1229,6 +1242,7 @@ async fn handle_h2_websocket(
             http1::ForwarderError::ResponseBody,
             &message,
             false,
+            crate::fwd::allow_private_network(req),
         )
         .await;
         return Ok(());
@@ -1331,12 +1345,15 @@ async fn send_h2_forwarder_error(
     error: http1::ForwarderError,
     message: &str,
     head_request: bool,
+    pna: bool,
 ) -> Result<(), String> {
-    let response = http::Response::builder()
+    let mut builder = http::Response::builder()
         .status(status)
-        .header("date", http1::http_date_now())
-        .body(())
-        .map_err(|e| e.to_string())?;
+        .header("date", http1::http_date_now());
+    if pna {
+        builder = builder.header("access-control-allow-private-network", "true");
+    }
+    let response = builder.body(()).map_err(|e| e.to_string())?;
     if head_request {
         respond
             .send_response(response, true)
