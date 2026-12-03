@@ -292,10 +292,11 @@ impl AccelerateProject {
 
     /// Recursively collect the enabled IDs that are persisted.
     ///
-    /// Only leaves are collected: a parent node is a container whose state is
-    /// derived from its children, so persisting it would let a stale parent ID
-    /// silently disable every child on the next start (the original project
-    /// persists leaf nodes only - see ProxyService.GetAccelerateEnableAllIds).
+    /// Only leaves are collected. The original's `GetAccelerateEnableAllIds`
+    /// also lists a container whose flag is true, but its restore
+    /// (`RestoreAccelerateEnableAllIds`) recurses into containers and only
+    /// matches leaf ids, so both sets restore identically and a stale parent id
+    /// can never disable its children here.
     pub fn enabled_ids(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.items.is_empty() {
