@@ -672,7 +672,13 @@ async fn handle_h2_request(
     // tunnel's own port is not used for the forwarded request.
     let (host, request_port) = match req.host_port() {
         Some(pair) => pair,
-        None => return send_h2_error(respond, 400).await,
+        // Kestrel's `TryValidateAuthorityAndHost` is a **stream** error
+        // (`ResetAndAbort` with PROTOCOL_ERROR), not a 400 response: a missing
+        // or invalid host resets the stream and the connection continues.
+        None => {
+            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(());
+        }
     };
     let connect_host = {
         let cfg = rt.config.read().unwrap();
