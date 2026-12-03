@@ -4411,6 +4411,24 @@ mod tests {
         assert!(!request_forces_close(&with_te(false), false));
     }
 
+    /// The absolute-form request line brackets an IPv6 literal exactly like the
+    /// Host header; the dial host itself carries no brackets.
+    #[test]
+    fn an_absolute_request_line_brackets_an_ipv6_host() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            path: "/x".to_string(),
+            headers: vec![("Host".to_string(), "[::1]".to_string())],
+            body: Vec::new(),
+        };
+        let wire = String::from_utf8(write_request(&req, "::1", 8080, true)).unwrap();
+        assert!(
+            wire.starts_with("GET http://[::1]/x HTTP/1.1\r\n"),
+            "{wire}"
+        );
+        assert!(wire.contains("\r\n\r\nHost: [::1]\r\n"), "{wire}");
+    }
+
     /// `GetHttpVersion`: an HTTP/1.0 client's request reaches the origin as an
     /// HTTP/1.0 request line; the ordinary writer keeps 1.1.
     #[test]
@@ -6183,9 +6201,10 @@ mod tests {
     }
 
     /// Kestrel's `ValidateNonOriginHostHeader`: an absolute-form target's
-    /// authority must equal the Host header; a default port is elided on both
-    /// sides, a non-default one must be written out. HTTP/1.0 without a Host
-    /// has nothing to compare.
+    /// authority must equal the Host header; the default port may be spelled
+    /// out as well (`authority:80`/`:443`, accepted when `Uri.IsDefaultPort`),
+    /// and a non-default one must match exactly. HTTP/1.0 without a Host has
+    /// nothing to compare.
     #[tokio::test]
     async fn an_absolute_target_must_match_the_host_header() {
         for head in [
@@ -7246,6 +7265,7 @@ mod tests {
                 .any(|line| line.starts_with(&format!("{name}:")))
         };
         assert!(!has("te"), "{wire}");
+        assert!(has("trailer"), "{wire}");
         assert!(!has("proxy-features"), "{wire}");
         assert!(!has("alt-svc"), "{wire}");
         // .NET writes no Connection header for an HTTP/1.1 request it keeps

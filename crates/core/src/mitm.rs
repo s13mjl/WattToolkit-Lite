@@ -1940,10 +1940,12 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // `ActivityTimeout` (which is reported as `RequestTimedOut`, not a send
     // failure).
     let pumped: Result<(), AttemptFailure> = match prebuffered {
+        // The pre-buffered content is written by the body copy, so a failure
+        // is `RequestBodyDestination` (YARP's `StreamCopier`), not a send error.
         Some(bytes) => stream
             .write_all(&bytes)
             .await
-            .map_err(|_| AttemptFailure::Write),
+            .map_err(|_| AttemptFailure::BodyUpstreamFailed),
         None => match body {
             BodySource::Buffered => Ok(()),
             BodySource::Streamed(framing) => match http1::pump_request_body_checked(
@@ -1996,8 +1998,9 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         },
     };
     pumped?;
+    // The flush belongs to the body copy too.
     if stream.flush().await.is_err() {
-        return Err(AttemptFailure::Write);
+        return Err(AttemptFailure::BodyUpstreamFailed);
     }
     let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
     match http1::read_response_head_checked_into(stream, head_budget, &mut head_carry).await {

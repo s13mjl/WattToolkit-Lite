@@ -6223,8 +6223,21 @@ where
         if let Some(bytes) = prebuffered {
             // The request body was read from the client before the head; it goes
             // out as one length-delimited write.
+            // The pre-buffered content is copied by `StreamCopier` too: a write
+            // or flush failure is `RequestBodyDestination`.
             if upstream.write_all(&bytes).await.is_err() || upstream.flush().await.is_err() {
-                return Ok(TransmitOutcome::NoResponse);
+                return Ok(answer_pump_failure(
+                    tcp,
+                    rt,
+                    req2,
+                    host,
+                    method,
+                    scheme,
+                    started,
+                    http10,
+                    http1::PumpFailure::UpstreamFailed,
+                )
+                .await);
             }
         } else if let Some(framing) = streamed {
             // Each read/write may stall for YARP's 100 s `ActivityTimeout`; the
