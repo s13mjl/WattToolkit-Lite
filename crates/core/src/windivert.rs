@@ -607,33 +607,55 @@ fn modify_dns_packet(
     if packet[dns + 2] & 0x80 != 0 || packet[dns + 2] & 0x78 != 0 {
         return None;
     }
-    if packet[dns + 4] != 0 || packet[dns + 5] == 0 {
+    let qdcount = usize::from(u16::from_be_bytes([packet[dns + 4], packet[dns + 5]]));
+    if qdcount == 0 {
         return None;
     }
-    // Parse the question name.
-    let mut i = dns + 12;
+    // `Response.FromRequest` echoes every question verbatim; only the first one
+    // decides the match and names the single answer record.
+    let name_start = dns + 12;
     let mut labels: Vec<String> = Vec::new();
-    while i < n {
-        let l = packet[i] as usize;
-        if l == 0 {
+    let mut first_name_end = 0usize;
+    let mut qtype = 0u16;
+    let mut i = name_start;
+    let mut questions_end = 0usize;
+    for q in 0..qdcount {
+        let mut name_end = None;
+        while i < n {
+            let l = packet[i] as usize;
+            if l == 0 {
+                i += 1;
+                name_end = Some(i);
+                break;
+            }
             i += 1;
-            break;
+            if i + l > n {
+                return None;
+            }
+            if q == 0 {
+                labels.push(String::from_utf8_lossy(&packet[i..i + l]).to_string());
+            }
+            i += l;
         }
-        i += 1;
-        if i + l > n {
+        let Some(end) = name_end else {
+            return None;
+        };
+        if i + 4 > n {
             return None;
         }
-        labels.push(String::from_utf8_lossy(&packet[i..i + l]).to_string());
-        i += l;
+        if q == 0 {
+            first_name_end = end;
+            qtype = u16::from_be_bytes([packet[i], packet[i + 1]]);
+            if qtype != 1 && qtype != 28 {
+                return None;
+            }
+        }
+        i += 4;
+        questions_end = i;
     }
-    if labels.is_empty() || i + 4 > n {
+    if labels.is_empty() {
         return None;
     }
-    let qtype = u16::from_be_bytes([packet[i], packet[i + 1]]);
-    if qtype != 1 && qtype != 28 {
-        return None;
-    } // A / AAAA
-    let qend = i + 4;
     let domain = labels.join(".");
     // `DnsInterceptor.cs` L112 asks the manifest - `reverseProxyConfig.IsMatch(
     // question.Name)` - so this is the same `DomainPattern` match as everywhere
@@ -658,12 +680,12 @@ fn modify_dns_packet(
     let mut resp = Vec::new();
     resp.extend_from_slice(&packet[dns..dns + 2]); // transaction id
     resp.extend_from_slice(&[0x80, 0x00]);
-    resp.extend_from_slice(&[0x00, 0x01]); // qdcount
+    resp.extend_from_slice(&(qdcount as u16).to_be_bytes());
     resp.extend_from_slice(&[0x00, 0x01]); // ancount = 1
     resp.extend_from_slice(&[0x00, 0x00]); // nscount
     resp.extend_from_slice(&[0x00, 0x00]); // arcount
-    resp.extend_from_slice(&packet[dns + 12..qend]); // question
-    resp.extend_from_slice(&packet[dns + 12..qend - 4]); // answer name
+    resp.extend_from_slice(&packet[name_start..questions_end]); // questions
+    resp.extend_from_slice(&packet[name_start..first_name_end]); // answer name
     resp.extend_from_slice(&qtype.to_be_bytes());
     resp.extend_from_slice(&[0x00, 0x01]); // class IN
     resp.extend_from_slice(&300u32.to_be_bytes()); // ttl 5 min (original)
@@ -871,6 +893,44 @@ mod tests {
             &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
         ); // ::1
         assert!(len > query_len);
+    }
+
+    #[test]
+    fn every_question_is_echoed_and_the_first_names_the_answer() {
+        let domains = intercept_set();
+        let (mut packet, total, mut addr) = dns_query("store.steamcommunity.com", 1);
+        // Append a second question (example.test A IN) and fix up the lengths.
+        let dns = 20 + 8;
+        let q1_end = {
+            let mut i = dns + 12;
+            while packet[i] != 0 {
+                i += 1 + packet[i] as usize;
+            }
+            i + 1 + 4 // question name + qtype/qclass
+        };
+        let second: &[u8] = b"\x07example\x04test\x00\x00\x01\x00\x01";
+        packet[q1_end..q1_end + second.len()].copy_from_slice(second);
+        packet[dns + 4..dns + 6].copy_from_slice(&2u16.to_be_bytes());
+        let new_total = total + second.len() as u32;
+        packet[2..4].copy_from_slice(&(new_total as u16).to_be_bytes());
+        let udp = 20;
+        packet[udp + 4..udp + 6].copy_from_slice(&((new_total - 20) as u16).to_be_bytes());
+        let mut len = new_total;
+        let questions = packet[dns + 12..q1_end + second.len()].to_vec();
+        let first_name = packet[dns + 12..q1_end - 4].to_vec();
+        assert_eq!(
+            windivert_modify_dns_packet(&mut packet, &mut len, &mut addr, &domains).as_deref(),
+            Some("store.steamcommunity.com")
+        );
+        let payload = &packet[28..len as usize];
+        assert_eq!(&payload[4..6], &[0x00, 0x02]); // every question echoed
+        assert_eq!(&payload[12..12 + questions.len()], &questions[..]);
+        let answer_name = 12 + questions.len();
+        assert_eq!(
+            &payload[answer_name..answer_name + first_name.len()],
+            &first_name[..]
+        );
+        assert_eq!(&payload[payload.len() - 4..], &[127, 0, 0, 1]);
     }
 
     #[test]
