@@ -1260,7 +1260,30 @@ fn h2_content_length(headers: &[(String, String)]) -> Result<Option<u64>, ()> {
 /// `TransformResponseTrailersAsync`), so a hop-by-hop trailer is dropped before
 /// it reaches the h2 trailing HEADERS frame.
 fn h2_trailer_allowed(name: &str) -> bool {
+    // YARP copies trailers with `_headersToExclude`; .NET's trailer parser
+    // additionally ignores every known header flagged `NonTrailing`
+    // (`HttpHeaderType.NonTrailing` in KnownHeaders.cs): framing, routing and
+    // authentication fields never appear in a trailing HEADERS frame.
+    const NON_TRAILING: &[&str] = &[
+        "Age",
+        "Cache-Control",
+        "Content-Encoding",
+        "Content-Length",
+        "Content-Range",
+        "Content-Type",
+        "Date",
+        "Expires",
+        "Location",
+        "Retry-After",
+        "Set-Cookie",
+        "Trailer",
+        "Vary",
+        "WWW-Authenticate",
+    ];
     !http1::is_excluded_header(name)
+        && !NON_TRAILING
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// How long the HTTP/2 leg waits for the response head the forwarding task
@@ -4167,6 +4190,19 @@ mod tests {
         assert!(!h2_trailer_allowed("transfer-encoding"));
         assert!(!h2_trailer_allowed("TE"));
         assert!(!h2_trailer_allowed("alt-svc"));
+        // `HttpHeaderType.NonTrailing` known headers never reach the client.
+        for name in [
+            "content-length",
+            "Content-Type",
+            "date",
+            "Set-Cookie",
+            "cache-control",
+            "vary",
+            "trailer",
+            "www-authenticate",
+        ] {
+            assert!(!h2_trailer_allowed(name), "{name}");
+        }
         assert!(h2_trailer_allowed("grpc-status"));
         assert!(h2_trailer_allowed("X-Trailer"));
     }

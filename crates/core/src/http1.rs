@@ -2904,6 +2904,11 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
+/// Maximum size of a response trailer section. .NET charges trailers against
+/// the response's 64 KiB header budget; the exact remaining-bytes sharing is
+/// not modelled here, so the whole section gets the full budget.
+const MAX_TRAILER_SECTION_BYTES: usize = 64 * 1024;
+
 /// Relay one chunked body the way Kestrel does for an HTTP/1.1 client: YARP
 /// hands Kestrel the decoded upstream content and Kestrel re-chunks it, so the
 /// origin's chunk extensions never reach the client. One frame is emitted per
@@ -2922,10 +2927,22 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
         if size == 0 {
             if emit_trailers {
                 write_body(writer, b"0\r\n").await?;
+                let mut trailer_bytes = 0usize;
                 loop {
                     let line = read_chunk_line(reader).await?;
                     if line.is_empty() {
                         break;
+                    }
+                    trailer_bytes += line.len() + 2;
+                    if trailer_bytes > MAX_TRAILER_SECTION_BYTES {
+                        return Err(());
+                    }
+                    // .NET parses every trailer as a header line; a malformed
+                    // one kills the response.
+                    let text = String::from_utf8_lossy(&line);
+                    match text.trim_end().split_once(':') {
+                        Some((name, _)) if name.trim().bytes().all(is_token_byte) => {}
+                        _ => return Err(()),
                     }
                     write_body(writer, line.as_slice()).await?;
                     write_body(writer, b"\r\n").await?;
@@ -2934,11 +2951,22 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
                 return Ok(());
             }
             // Trailer section, terminated by an empty line: consumed, never
-            // forwarded.
+            // forwarded - but still bounded like any other header section.
+            let mut trailer_bytes = 0usize;
             loop {
                 let line = read_chunk_line(reader).await?;
                 if line.is_empty() {
                     break;
+                }
+                trailer_bytes += line.len() + 2;
+                if trailer_bytes > MAX_TRAILER_SECTION_BYTES {
+                    return Err(());
+                }
+                // Parsed (and validated) even when the fields go nowhere.
+                let text = String::from_utf8_lossy(&line);
+                match text.trim_end().split_once(':') {
+                    Some((name, _)) if name.trim().bytes().all(is_token_byte) => {}
+                    _ => return Err(()),
                 }
             }
             write_body(writer, b"0\r\n\r\n").await?;
@@ -2986,17 +3014,27 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         let size_line = read_chunk_line(reader).await?;
         let size = parse_chunk_size_strict(&size_line)?;
         if size == 0 {
-            // Consume the trailer section (or its empty terminator).
+            // Consume the trailer section (or its empty terminator), bounded
+            // like the header section; values decode through the UTF-8
+            // selector (lossy), names are validated like .NET's trailer parser.
+            let mut trailer_bytes = 0usize;
             loop {
                 let line = read_chunk_line(reader).await?;
                 if line.is_empty() {
                     return Ok(());
                 }
+                trailer_bytes += line.len() + 2;
+                if trailer_bytes > MAX_TRAILER_SECTION_BYTES {
+                    return Err(());
+                }
                 if let Some(sink) = trailers.as_deref_mut() {
-                    if let Ok(text) = std::str::from_utf8(&line) {
-                        if let Some((name, value)) = text.trim_end().split_once(':') {
-                            sink.push((name.trim().to_string(), value.trim().to_string()));
+                    let text = String::from_utf8_lossy(&line);
+                    if let Some((name, value)) = text.trim_end().split_once(':') {
+                        let name = name.trim();
+                        if !name.bytes().all(is_token_byte) {
+                            return Err(());
                         }
+                        sink.push((name.to_string(), value.trim().to_string()));
                     }
                 }
             }
