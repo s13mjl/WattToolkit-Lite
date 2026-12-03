@@ -1759,6 +1759,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     te_trailers: bool,
     client_continue: bool,
+    trailer_fields_left: usize,
     started: std::time::Instant,
 ) -> Result<(http1::ResponseHead, bool), AttemptFailure> {
     // YARP forwards the URI rebuilt from Kestrel's decoded path, not the raw
@@ -1780,7 +1781,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     if http10 && matches!(&body, BodySource::Streamed(http1::BodyFraming::Chunked)) {
         let bytes = match http1::read_chunked_body_checked(
             client,
-            http1::trailer_fields_left(&req.headers),
+            trailer_fields_left,
             http1::BODY_IDLE_TIMEOUT,
         )
         .await
@@ -1928,7 +1929,7 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
                 client,
                 stream,
                 framing,
-                http1::trailer_fields_left(&req.headers),
+                trailer_fields_left,
                 http1::BODY_IDLE_TIMEOUT,
             )
             .await
@@ -2106,6 +2107,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
     http10: bool,
     te_trailers: bool,
     client_continue: bool,
+    trailer_fields_left: usize,
     started: std::time::Instant,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     for target in targets {
@@ -2137,6 +2139,7 @@ async fn run_attempts<W: AsyncRead + AsyncWrite + Unpin>(
             http10,
             te_trailers,
             client_continue,
+            trailer_fields_left,
             started,
         )
         .await
@@ -2276,6 +2279,10 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             crate::fwd::apply_fake_user_agent(&mut owned, template);
             owned
         });
+    // Kestrel's header count sees the wire fields; the clone above only exists
+    // for the outgoing `FakeUserAgent` rewrite, so the trailer budget keeps the
+    // wire count.
+    let trailer_fields_left = crate::http1::trailer_fields_left(&req.headers);
     let req = req_with_agent.as_ref().unwrap_or(req);
     let accelerated = crate::fwd::is_accelerated(host, &rt.domains.read().unwrap());
     let retry_response = accelerated && retryable_response(&req.method, &req.path);
@@ -2526,6 +2533,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             http10,
             te_trailers,
             client_continue,
+            trailer_fields_left,
             started,
         )
         .await
@@ -2782,6 +2790,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         http10,
         te_trailers,
         client_continue,
+        trailer_fields_left,
         started,
     )
     .await;
@@ -2870,6 +2879,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                 http10,
                 te_trailers,
                 client_continue,
+                trailer_fields_left,
                 started,
             )
             .await;

@@ -5046,6 +5046,9 @@ async fn handle_http_body(
     let path = http1::absolute_target_path(r);
     let mut req2 = req.clone();
     req2.path = path;
+    // Kestrel's header count sees the wire fields; `FakeUserAgent` rewrites the
+    // clone later, so the trailer budget is captured first.
+    let trailer_fields_left = http1::trailer_fields_left(&req.headers);
     // A 502 can keep the connection only when the next request can start
     // cleanly: a body still on the stream is not drained here. A declared zero
     // length leaves nothing to read, so it counts as bodyless like Kestrel's
@@ -5432,6 +5435,7 @@ async fn handle_http_body(
                     framing,
                     http10,
                     client_close,
+                    trailer_fields_left,
                     client_continue,
                 )
                 .await?
@@ -5494,6 +5498,7 @@ async fn handle_http_body(
                 framing,
                 http10,
                 client_close,
+                trailer_fields_left,
                 client_continue,
             )
             .await?;
@@ -6050,6 +6055,7 @@ async fn transmit_http<S>(
     mut framing: Option<http1::BodyFraming>,
     http10: bool,
     client_close: bool,
+    trailer_fields_left: usize,
     client_continue: bool,
 ) -> Result<TransmitOutcome, String>
 where
@@ -6069,7 +6075,7 @@ where
     if http10 && framing == Some(http1::BodyFraming::Chunked) {
         let bytes = match http1::read_chunked_body_checked(
             tcp,
-            http1::trailer_fields_left(&req2.headers),
+            trailer_fields_left,
             http1::BODY_IDLE_TIMEOUT,
         )
         .await
@@ -6208,7 +6214,7 @@ where
                 tcp,
                 upstream,
                 framing,
-                http1::trailer_fields_left(&req2.headers),
+                trailer_fields_left,
                 http1::BODY_IDLE_TIMEOUT,
             )
             .await
