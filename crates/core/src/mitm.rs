@@ -214,10 +214,11 @@ async fn handle_conn(
         // Kestrel answers `Expect: 100-continue` when the application starts
         // reading the body, not while parsing the head; `exchange` writes the
         // interim reply right before it pumps.
-        let (req, framing, http10) = match http1::read_request_head_without_100(&mut tls).await {
-            Some(parts) => parts,
-            None => break,
-        };
+        let (req, framing, http10, header_wire) =
+            match http1::read_request_head_without_100_measured(&mut tls).await {
+                Some(parts) => parts,
+                None => break,
+            };
         let client_close = crate::http1::request_forces_close(&req, http10);
         // The original builds its destination prefix from `context.Request.Host`
         // (`GetDestinationPrefix` L232-L243), so a port on the Host header is the
@@ -258,6 +259,7 @@ async fn handle_conn(
             client_close,
             false,
             false,
+            Some(header_wire),
         )
         .await;
         // The response must be delimited (or upgraded away) and the client must
@@ -728,6 +730,7 @@ async fn handle_h2_request(
             false,
             te_trailers,
             true,
+            None,
         )
         .await
     }));
@@ -949,6 +952,7 @@ async fn handle_h2_websocket(
             false,
             false,
             false,
+            None,
         )
         .await
     });
@@ -2339,6 +2343,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     client_close: bool,
     te_trailers: bool,
     downstream_h2: bool,
+    header_wire: Option<usize>,
 ) -> bool {
     // `RequestLoggingMiddleware` starts its stopwatch on the parsed request,
     // so the time it reports covers the manifest lookup, the dialling and the
@@ -2377,8 +2382,12 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         });
     // Kestrel's header count sees the wire fields; the clone above only exists
     // for the outgoing `FakeUserAgent` rewrite, so the trailer budget keeps the
-    // wire count.
-    let trailers = crate::http1::trailer_allowance(&req.headers);
+    // wire count. The h1 leg measures the header section's raw bytes; the h2
+    // leg never had an h1 head to measure and falls back to the estimate.
+    let trailers = match header_wire {
+        Some(wire) => crate::http1::trailer_allowance_wire(&req.headers, wire),
+        None => crate::http1::trailer_allowance(&req.headers),
+    };
     let req = req_with_agent.as_ref().unwrap_or(req);
     let accelerated = crate::fwd::is_accelerated(host, &rt.domains.read().unwrap());
     let retry_response = accelerated && retryable_response(&req.method, &req.path);

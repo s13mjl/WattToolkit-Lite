@@ -141,6 +141,16 @@ pub enum BodyFraming {
 pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
+    read_request_head_measured(stream)
+        .await
+        .map(|(req, framing, http10, _)| (req, framing, http10))
+}
+
+/// [`read_request_head`] with the header section's raw wire bytes, which the
+/// request trailer budget continues from.
+pub async fn read_request_head_measured<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+) -> Option<(HttpRequest, BodyFraming, bool, usize)> {
     read_request_head_inner(stream, true, HeadReject::Kestrel).await
 }
 
@@ -151,6 +161,15 @@ pub async fn read_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 pub async fn read_request_head_without_100<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
+    read_request_head_without_100_measured(stream)
+        .await
+        .map(|(req, framing, http10, _)| (req, framing, http10))
+}
+
+/// [`read_request_head_without_100`] with the header section's raw wire bytes.
+pub async fn read_request_head_without_100_measured<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+) -> Option<(HttpRequest, BodyFraming, bool, usize)> {
     read_request_head_inner(stream, false, HeadReject::Kestrel).await
 }
 
@@ -174,6 +193,15 @@ enum HeadReject {
 pub async fn read_proxy_request_head<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
 ) -> Option<(HttpRequest, BodyFraming, bool)> {
+    read_proxy_request_head_measured(stream)
+        .await
+        .map(|(req, framing, http10, _)| (req, framing, http10))
+}
+
+/// [`read_proxy_request_head`] with the header section's raw wire bytes.
+pub async fn read_proxy_request_head_measured<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+) -> Option<(HttpRequest, BodyFraming, bool, usize)> {
     read_request_head_inner(stream, false, HeadReject::ProxyBare).await
 }
 
@@ -211,7 +239,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     send_100: bool,
     reject: HeadReject,
-) -> Option<(HttpRequest, BodyFraming, bool)> {
+) -> Option<(HttpRequest, BodyFraming, bool, usize)> {
     // `MaxRequestLineSize`: the request line, CRLF included, must fit here.
     const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
     // `MaxRequestHeadersTotalSize`: the header section after the request line.
@@ -672,6 +700,10 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .ok()?;
         stream.flush().await.ok()?;
     }
+    // `TakeMessageHeaders` spent exactly these raw bytes on the header section:
+    // everything after the request line through the terminating empty line. The
+    // trailer byte budget continues from what is left.
+    let header_wire = buf.len().saturating_sub(line_len);
     Some((
         HttpRequest {
             method,
@@ -681,6 +713,7 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         },
         framing,
         http10,
+        header_wire,
     ))
 }
 
@@ -871,6 +904,20 @@ impl TrailerAllowance {
 /// A body pump with no request context keeps the whole allowance.
 pub(crate) const FULL_TRAILER_ALLOWANCE: TrailerAllowance =
     TrailerAllowance::with_fields(MAX_REQUEST_HEADER_COUNT);
+
+/// [`TrailerAllowance`] from the header section's raw wire bytes (the parser
+/// measures them as everything between the request line and the terminating
+/// empty line). This is the production form: `TakeMessageHeaders` spent
+/// exactly those bytes.
+pub(crate) fn trailer_allowance_wire(
+    headers: &[(String, String)],
+    consumed: usize,
+) -> TrailerAllowance {
+    TrailerAllowance {
+        fields: trailer_fields_left(headers),
+        bytes: (32 * 1024 + 2).saturating_sub(consumed),
+    }
+}
 
 impl From<usize> for TrailerAllowance {
     fn from(fields: usize) -> Self {

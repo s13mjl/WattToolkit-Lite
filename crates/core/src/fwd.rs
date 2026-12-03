@@ -368,12 +368,12 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         // Kestrel answers `Expect: 100-continue` when the application starts
         // reading the body; the forwarding leg does that in `transmit_http`.
         let parsed = if first_request {
-            http1::read_proxy_request_head(&mut tcp).await
+            http1::read_proxy_request_head_measured(&mut tcp).await
         } else {
-            http1::read_request_head_without_100(&mut tcp).await
+            http1::read_request_head_without_100_measured(&mut tcp).await
         };
         first_request = false;
-        let (req, framing, http10) = match parsed {
+        let (req, framing, http10, header_wire) = match parsed {
             Some(parts) => parts,
             None => return Ok(()),
         };
@@ -400,7 +400,7 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
             if http1::drain_request_body(
                 &mut tcp,
                 Some(framing),
-                http1::trailer_allowance(&req.headers),
+                http1::trailer_allowance_wire(&req.headers, header_wire),
             )
             .await
             .is_err()
@@ -412,8 +412,16 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
         // Every absolute-form request is forwarded, whatever its method: the
         // original Kestrel/YARP pipeline has no method allowlist, and a proxy that
         // answered PUT/PATCH/DELETE/OPTIONS with 400 would break APIs that use them.
-        let keep_alive =
-            handle_http_body(&mut tcp, req, Some(framing), &rt, http10, client_close).await?;
+        let keep_alive = handle_http_body(
+            &mut tcp,
+            req,
+            Some(framing),
+            &rt,
+            http10,
+            client_close,
+            Some(header_wire),
+        )
+        .await?;
         // Kestrel keeps an HTTP/1.1 connection open for the next request unless
         // the client sent `Connection: close` or the response closed it. The local
         // PAC/302/500 answers carry a length and report true; a 502 keeps the
@@ -2823,7 +2831,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let (req, framing, _) = http1::read_request_head(&mut server).await.unwrap();
             assert_eq!(framing, http1::BodyFraming::Length(5));
-            handle_http_body(&mut server, req, Some(framing), &rt, false, false)
+            handle_http_body(&mut server, req, Some(framing), &rt, false, false, None)
                 .await
                 .unwrap();
         });
@@ -5026,7 +5034,7 @@ async fn handle_http(
     req: http1::HttpRequest,
     rt: &FwdRuntime,
 ) -> Result<(), String> {
-    handle_http_body(tcp, req, None, rt, false, false)
+    handle_http_body(tcp, req, None, rt, false, false, None)
         .await
         .map(|_| ())
 }
@@ -5043,6 +5051,7 @@ async fn handle_http_body(
     rt: &FwdRuntime,
     http10: bool,
     client_close: bool,
+    header_wire: Option<usize>,
 ) -> Result<bool, String> {
     // The original's request span begins in `RequestLoggingMiddleware`, i.e.
     // once the request has been parsed; the manifest lookup, the dialling and
@@ -5098,8 +5107,13 @@ async fn handle_http_body(
     let mut req2 = req.clone();
     req2.path = path;
     // Kestrel's header count sees the wire fields; `FakeUserAgent` rewrites the
-    // clone later, so the trailer budget is captured first.
-    let trailers = http1::trailer_allowance(&req.headers);
+    // clone later, so the trailer budget is captured first. The streaming leg
+    // measures the header section's raw bytes; a caller that only has the
+    // parsed request falls back to the re-serialized estimate.
+    let trailers = match header_wire {
+        Some(wire) => http1::trailer_allowance_wire(&req.headers, wire),
+        None => http1::trailer_allowance(&req.headers),
+    };
     // A 502 can keep the connection only when the next request can start
     // cleanly: a body still on the stream is not drained here. A declared zero
     // length leaves nothing to read, so it counts as bodyless like Kestrel's
