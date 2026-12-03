@@ -162,6 +162,16 @@ fn drop_trailing_blank(lines: &mut Vec<String>) {
     }
 }
 
+/// `insert_mark_datas[domain] = ip`: a later duplicate replaces the earlier one.
+fn block_kept_record(kept: &mut Vec<(String, String)>, domain: &str, text: &str) {
+    let ip = text.split_whitespace().next().unwrap_or_default();
+    if let Some(slot) = kept.iter_mut().find(|(seen, _)| seen == domain) {
+        slot.1 = ip.to_string();
+    } else {
+        kept.push((domain.to_string(), ip.to_string()));
+    }
+}
+
 /// `backup_insert_mark_datas[domain] = ...`: a later duplicate replaces the
 /// earlier one.
 fn fresh_record(
@@ -332,9 +342,11 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
     let mut fresh: Vec<(String, usize, String)> = Vec::new();
     // `backup_datas`: entries read from an existing backup block.
     let mut carried: Vec<(Option<usize>, String)> = Vec::new();
+    // `insert_mark_datas`: mapping lines that were already inside the block.
+    let mut block_kept: Vec<(String, String)> = Vec::new();
     let mut phase = Phase::Main;
 
-    for (index, raw) in content.lines().enumerate() {
+    for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
         match phase {
             Phase::Main => {
@@ -354,7 +366,10 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
                         HostsLine::Keep => main_lines.push(line.to_string()),
                         HostsLine::Drop => {}
                         HostsLine::Mapping { domain } if managed.contains(domain) => {
-                            fresh_record(&mut fresh, domain, index + 1, line);
+                            // The original's `line_num` counts only kept lines
+                            // (every `skip:` decrements it), so a restored entry
+                            // lands where the user had it even after drops.
+                            fresh_record(&mut fresh, domain, main_lines.len() + 1, line);
                         }
                         HostsLine::Mapping { .. } => main_lines.push(line.to_string()),
                     }
@@ -366,8 +381,19 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     phase = Phase::Main;
+                } else {
+                    match classify_hosts_line(line) {
+                        // `insert_mark_datas`: a mapping line already inside
+                        // the block survives the rewrite (a managed domain
+                        // takes this run's address below).
+                        HostsLine::Mapping { domain } => {
+                            block_kept_record(&mut block_kept, domain, line)
+                        }
+                        // Comments and malformed lines inside the block land in
+                        // the main area, exactly like the original's append.
+                        _ => main_lines.push(line.to_string()),
+                    }
                 }
-                // Everything inside our block is regenerated.
             }
             Phase::Backup => {
                 if matches!(
@@ -391,11 +417,24 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
         .iter()
         .map(|(_, number, text)| format!("#{number} {text}"))
         .collect();
+    // The domains the regenerated block will carry (`insert_mark_datas`): this
+    // run's entries plus the block lines kept above.
+    let block_domains: Vec<&str> = entries
+        .iter()
+        .map(|(domain, _)| domain.trim())
+        .chain(block_kept.iter().map(|(domain, _)| domain.as_str()))
+        .collect();
+    // Domains this run recorded as numbered conflicts outside the block
+    // (`backup_insert_mark_datas`).
+    let fresh_domains: Vec<&str> = fresh.iter().map(|(domain, _, _)| domain.as_str()).collect();
     for (number, text) in carried {
         match classify_hosts_line(&text) {
-            HostsLine::Mapping { domain } if managed.contains(domain) => {
-                // A carried-over entry loses its recorded number, exactly like
-                // the original's `insert_or_remove_backup_datas`.
+            HostsLine::Mapping { domain } if fresh_domains.contains(&domain) => {
+                // The numbered record written this run stands in for it.
+            }
+            HostsLine::Mapping { domain } if block_domains.contains(&domain) => {
+                // A carried-over entry whose domain returns to the block loses
+                // its recorded number (`insert_or_remove_backup_datas`).
                 backup_lines.push(text);
             }
             _ => restore.push((number, text)),
@@ -411,10 +450,23 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
     let mut out = main_lines;
     out.push(String::new());
     out.push(MARK_START.to_string());
+    for (domain, kept_ip) in &block_kept {
+        let ip = entries
+            .iter()
+            .find(|(managed, _)| managed.trim() == domain)
+            .map(|(_, ip)| ip.trim())
+            .unwrap_or(kept_ip.as_str());
+        if !domain.is_empty() && !ip.is_empty() {
+            out.push(format!("{ip} {domain}"));
+        }
+    }
     for (domain, ip) in entries {
         let domain = domain.trim();
         let ip = ip.trim();
-        if !domain.is_empty() && !ip.is_empty() {
+        if !domain.is_empty()
+            && !ip.is_empty()
+            && !block_kept.iter().any(|(kept, _)| kept == domain)
+        {
             out.push(format!("{ip} {domain}"));
         }
     }
@@ -747,12 +799,12 @@ mod tests {
         )
         .unwrap();
         let updated = read_hosts_at(&path).unwrap();
-        // old.example is no longer managed, so its original mapping returns to
-        // the normal part of the file instead of staying hidden in the backup.
-        assert!(
-            updated.contains("1.2.3.4 old.example"),
-            "restored line missing: {updated}"
-        );
+        // The block line survives the rewrite (`insert_mark_datas`), and the
+        // carried backup entry moves into the backup block without its number
+        // (`insert_or_remove_backup_datas`) instead of returning to the file.
+        assert!(updated.contains("127.0.0.1 old.example"), "{updated}");
+        assert!(updated.contains("1.2.3.4 old.example"), "{updated}");
+        assert!(!updated.contains("#1 1.2.3.4 old.example"), "{updated}");
         assert!(updated.contains("127.0.0.1 other.example"), "{updated}");
         let _ = std::fs::remove_file(&path);
     }
