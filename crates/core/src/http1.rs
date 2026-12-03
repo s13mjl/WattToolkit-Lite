@@ -422,29 +422,21 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         reject_parse(stream, reject, "400 Bad Request").await;
         return None;
     }
-    let version = std::str::from_utf8(&rest[version_start..]).unwrap_or("");
-    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        // Kestrel's parser reads a fixed 8-byte version span; any other width is
-        // a syntax error (400). An 8-byte `HTTP/d.d` token that is not 1.0/1.1
-        // reaches `RejectUnknownVersion`, which answers 505. `HttpParser`
-        // rejects the width case while parsing, so the proxy port's bare 400
-        // replaces it there.
-        let bytes = version.as_bytes();
-        let well_formed = bytes.len() == 8
-            && bytes.starts_with(b"HTTP/")
-            && bytes[5].is_ascii_digit()
-            && bytes[6] == b'.'
-            && bytes[7].is_ascii_digit();
-        reject_parse(
-            stream,
-            reject,
-            if well_formed {
-                "505 HTTP Version Not Supported"
-            } else {
-                "400 Bad Request"
-            },
-        )
-        .await;
+    let version_bytes = &rest[version_start..];
+    // `ParseRequestLine` requires the version region to be exactly eight bytes
+    // followed by CR (or exactly eight before a bare LF); any other width is a
+    // request-line rejection (400). `GetKnownVersion` then compares only the
+    // HTTP/1.1 and HTTP/1.0 longs, so every other eight-byte token -
+    // HTTP/2.0, "HTTP/1.X", non-ASCII bytes - reaches `RejectUnknownVersion`
+    // (505). The proxy port's pre-parser answers the width case with a bare
+    // 400 before Kestrel can.
+    if version_bytes.len() != 8 {
+        reject_parse(stream, reject, "400 Bad Request").await;
+        return None;
+    }
+    let version = std::str::from_utf8(version_bytes).unwrap_or("");
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        reject_parse(stream, reject, "505 HTTP Version Not Supported").await;
         return None;
     }
     let http10 = version == "HTTP/1.0";
@@ -468,6 +460,13 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     for line in header_text.lines() {
         if line.is_empty() {
             continue;
+        }
+        // `ParseHeaders` rejects any CR that is not followed by LF
+        // (`InvalidRequestHeadersNoCRLF`/`RejectRequestHeader`); `lines()`
+        // already dropped the terminator, so a CR left here is interior.
+        if line.contains('\r') {
+            reject_parse(stream, reject, "400 Bad Request").await;
+            return None;
         }
         // Obs-fold (a header line starting with SP/HTAB) is rejected outright by
         // Kestrel; treating it as a new header would smuggle one past endpoints.
@@ -6571,6 +6570,9 @@ mod tests {
         expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
         // Only NUL is fatal in a request value (Kestrel's decode).
         expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x00\r\n\r\n").await;
+        // A CR that is not part of the line terminator is a parse error.
+        expect_400("GET / HTTP/1.1\r\nHost: x\r\nX: a\rb\r\n\r\n").await;
+        expect_400("GET / HTTP/1.1\r\nHost: x\r\nX:\r b\r\n\r\n").await;
     }
 
     /// `HttpProxyMiddleware` parses a CONNECT's headers with a no-op handler and
@@ -7835,19 +7837,23 @@ mod tests {
         assert!(text.ends_with("0\r\n\r\n"), "{text}");
     }
 
-    /// A syntactically valid but unsupported version is a 505, like Kestrel.
+    /// A syntactically valid but unsupported version is a 505, like Kestrel:
+    /// `GetKnownVersion` compares only the eight-byte HTTP/1.1 and HTTP/1.0
+    /// tokens, so every other eight-byte spelling is unsupported.
     #[tokio::test]
     async fn an_unsupported_http_version_is_answered_505() {
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { read_request(&mut server).await });
-        client
-            .write_all(b"GET / HTTP/9.9\r\nHost: example.com\r\n\r\n")
-            .await
-            .unwrap();
-        let mut answer = Vec::new();
-        client.read_to_end(&mut answer).await.unwrap();
-        assert_reject(&answer, "505 HTTP Version Not Supported");
-        assert!(task.await.unwrap().is_none());
+        for version in ["HTTP/9.9", "HTTP/2.0", "HTTP/1.X", "HXTP/1.1"] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request(&mut server).await });
+            client
+                .write_all(format!("GET / {version}\r\nHost: example.com\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            assert_reject(&answer, "505 HTTP Version Not Supported");
+            assert!(task.await.unwrap().is_none());
+        }
     }
 
     /// Kestrel's parser reads a fixed 8-byte version span: a longer token is a
