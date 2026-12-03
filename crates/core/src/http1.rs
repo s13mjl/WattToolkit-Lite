@@ -2216,16 +2216,14 @@ pub fn standard_reason(status: u16) -> Option<&'static str> {
     })
 }
 
-/// Kestrel renders the status line from `HttpResponse.ReasonPhrase`: null or
-/// empty falls back to the standard phrase (empty for an unknown code, leaving
-/// the trailing space), and the text is ASCII-encoded with `?` for every
-/// non-ASCII character ("café" goes out as "caf?", probe-confirmed).
-pub fn reason_phrase(reason: &str, status: u16) -> String {
-    let reason = if reason.is_empty() {
-        standard_reason(status).unwrap_or("")
-    } else {
-        reason
-    };
+/// Kestrel renders the status line from `HttpResponse.ReasonPhrase`. YARP
+/// copies the destination's phrase whenever it differs from the standard text
+/// (`CopyResponseStatusAndHeadersAsync`), and `SocketsHttpHandler` stores an
+/// **empty** string for a status line without reason text - so an absent
+/// origin phrase stays absent, leaving the trailing space before the CRLF.
+/// The text is ASCII-encoded with `?` for every non-ASCII character ("café"
+/// goes out as "caf?", probe-confirmed).
+pub fn reason_phrase(reason: &str, _status: u16) -> String {
     // `Encoding.ASCII` replaces every UTF-16 code unit above 0x7F with '?', so
     // an astral character becomes two question marks; the substitution runs
     // over `encode_utf16`, not Unicode scalars.
@@ -7901,8 +7899,10 @@ mod tests {
     /// sends "OK", "café" sends "caf?", unknown 599 keeps the trailing space).
     #[test]
     fn reason_phrases_render_like_kestrel() {
-        assert_eq!(reason_phrase("", 200), "OK");
-        assert_eq!(reason_phrase("", 418), "I'm a teapot");
+        // An origin status line without reason text parses to `""`
+        // (`ParseStatusLine`), YARP copies it, and Kestrel renders it empty.
+        assert_eq!(reason_phrase("", 200), "");
+        assert_eq!(reason_phrase("", 418), "");
         assert_eq!(reason_phrase("", 599), "");
         assert_eq!(reason_phrase("Very Custom", 200), "Very Custom");
         assert_eq!(reason_phrase("café", 200), "caf?");
