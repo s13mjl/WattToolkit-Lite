@@ -1179,7 +1179,12 @@ async fn send_h2_response_head(
         // `HttpTransformer`: copy the origin's `Content-Length`, dropping only a
         // zero length on 1xx/204/205. A 304 keeps its resource length, and a
         // HEAD response keeps the length it advertises.
-        if !(http1::drops_zero_content_length(head.status) && http1::content_length_is_zero(&cl)) {
+        // A 205's body is discarded, so a nonzero length cannot ride it: the
+        // auto-set below re-adds the zero Kestrel requires (HEAD keeps its
+        // declared length, as no body follows anyway).
+        if !(http1::drops_zero_content_length(head.status) && http1::content_length_is_zero(&cl))
+            && !(head.status == 205 && !method.eq_ignore_ascii_case("HEAD"))
+        {
             builder = builder.header("content-length", cl);
             has_content_length = true;
         }

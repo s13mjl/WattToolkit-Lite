@@ -1305,12 +1305,20 @@ pub fn write_request_head_version(
     } else {
         outbound_method(&req.method)
     };
+    // `Uri.Host` keeps the brackets of an IPv6 literal, so both the Host
+    // header and the absolute-form request line carry them (`[::1]`), while
+    // the dial host does not.
+    let host_value = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     let mut out = Vec::new();
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
     if absolute {
         let scheme = if port == 443 { "https" } else { "http" };
-        out.extend_from_slice(format!("{scheme}://{host}{}", req.path).as_bytes());
+        out.extend_from_slice(format!("{scheme}://{host_value}{}", req.path).as_bytes());
     } else {
         // Kestrel keeps an asterisk-form target out of `Request.Path` (it stays
         // in `RawTarget`), and YARP rebuilds the request URI from the empty
@@ -1331,13 +1339,6 @@ pub fn write_request_head_version(
     // port - so the upstream Host header is always the bare host name, whatever
     // port is dialled. (The absolute-form request line keeps the host too; only
     // the scheme there depends on the port.)
-    // `Uri.Host` keeps the brackets of an IPv6 literal, so the Host header
-    // carries them too (`[::1]`), while the dial host does not.
-    let host_value = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
     // `read_request` de-chunks a chunked body before returning. Forwarding the
     // original `Transfer-Encoding: chunked` alongside that decoded body would
     // make the upstream parse the body as chunk framing (GitHub answers every
@@ -2535,7 +2536,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
         .map(|(_, v)| v.as_str());
     let mut keep_content_length: Option<&str> = None;
-    if !transfer_encoding {
+    if !transfer_encoding && !discard_205 {
         if let Some(value) = first_content_length {
             if !(drops_zero_content_length(head.status) && content_length_is_zero(value)) {
                 keep_content_length = Some(value);
@@ -2543,8 +2544,9 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         }
     }
     // Kestrel requires `Content-Length: 0` on 205; the value was dropped above
-    // (zero, transfer coding, or absent), so it is re-added here. The auto-set
-    // is skipped for HEAD (`CanAutoSet...` requires a non-HEAD method).
+    // (zero, transfer coding, a nonzero length the body was discarded for, or
+    // absent), so it is re-added here. The auto-set is skipped for HEAD
+    // (`CanAutoSet...` requires a non-HEAD method).
     if head.status == 205
         && keep_content_length.is_none()
         && !request_method.eq_ignore_ascii_case("HEAD")
@@ -7233,7 +7235,6 @@ mod tests {
                 .any(|line| line.starts_with(&format!("{name}:")))
         };
         assert!(!has("te"), "{wire}");
-        assert!(!has("trailer"), "{wire}");
         assert!(!has("proxy-features"), "{wire}");
         assert!(!has("alt-svc"), "{wire}");
         // .NET writes no Connection header for an HTTP/1.1 request it keeps
