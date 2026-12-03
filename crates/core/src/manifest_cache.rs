@@ -257,6 +257,19 @@ impl<'a> Reader<'a> {
             0xd1 => Ok(Value::Int(self.u16_be()? as i16 as i64)),
             0xd2 => Ok(Value::Int(self.u32_be()? as i32 as i64)),
             0xd3 => Ok(Value::Int(self.u64_be()? as i64)),
+            0xd4..=0xd8 => {
+                // `fixext 1/2/4/8/16`: the marker fixes the payload length, so
+                // only the type byte and the bytes follow.
+                let n = match first {
+                    0xd4 => 1usize,
+                    0xd5 => 2,
+                    0xd6 => 4,
+                    0xd7 => 8,
+                    _ => 16,
+                };
+                let ty = self.byte()? as i8;
+                Ok(Value::Ext(ty, self.take(n)?.to_vec()))
+            }
             0xd9 => {
                 let n = self.byte()? as usize;
                 self.string(n)
@@ -496,6 +509,29 @@ mod tests {
         let long = vec![b'x'; 300];
         assert_eq!(lz4_block(&lz4_literal_only(&long)).unwrap(), long);
         assert!(lz4_block(&[0x40, b'a']).is_err(), "truncated offset");
+    }
+
+    /// `fixext` markers (0xd4-0xd8) decode like their `ext` counterparts.
+    #[test]
+    fn fixext_markers_decode() {
+        let mut cases: Vec<(Vec<u8>, usize)> = vec![
+            (vec![0xd4, 0x01, 0xaa], 1),
+            (vec![0xd5, 0x01, 0xaa, 0xbb], 2),
+            (vec![0xd6, 0x01, 0xaa, 0xbb, 0xcc, 0xdd], 4),
+        ];
+        let mut eight = vec![0xd7, 0x01];
+        eight.extend_from_slice(&[0xaa; 8]);
+        cases.push((eight, 8));
+        let mut sixteen = vec![0xd8, 0x01];
+        sixteen.extend_from_slice(&[0xaa; 16]);
+        cases.push((sixteen, 16));
+        for (bytes, len) in cases {
+            let mut reader = Reader::new(&bytes);
+            match reader.value().unwrap() {
+                Value::Ext(1, data) => assert_eq!(data.len(), len),
+                _ => panic!("expected ext"),
+            }
+        }
     }
 
     /// A whole cache decodes into groups and items with the SDK's field order:

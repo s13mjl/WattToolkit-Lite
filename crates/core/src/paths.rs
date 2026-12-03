@@ -44,13 +44,14 @@ pub fn local_accelerate_path() -> std::path::PathBuf {
 /// "LOCAL_ACCELERATE.json")`, the plugin root being
 /// `%LOCALAPPDATA%\{ProductName}\Plugins\Accelerator`). Read-only: this program
 /// only reads the public acceleration list, never anything else from there. Both
-/// product names the original has shipped under are tried.
+/// product names the original has shipped under are tried, the current one
+/// (`WattToolkit`) first.
 pub fn original_accelerate_paths() -> Vec<std::path::PathBuf> {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
     if base.is_empty() {
         return Vec::new();
     }
-    ["Steam++", "WattToolkit"]
+    ["WattToolkit", "Steam++"]
         .iter()
         .map(|name| {
             std::path::Path::new(&base)

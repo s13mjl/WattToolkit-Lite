@@ -2,7 +2,8 @@
 //! `ProxyService.Initialize` does. The original asks the vendor API first
 //! (`client.All()`), rewrites its `LOCAL_ACCELERATE.json` on success and only
 //! falls back to that cache when the request fails. The chain here is:
-//! vendor API -> local cache -> the original's own cache (read-only) -> built-in.
+//! vendor API -> the newest readable cache on this machine (this program's JSON
+//! cache or the original's MessagePack cache) -> built-in.
 
 use crate::data;
 use crate::model::AccelerateProjectGroup;
@@ -21,6 +22,24 @@ struct GroupsState {
     groups: Vec<AccelerateProjectGroup>,
     source: String,
     loaded_at: Option<SystemTime>,
+}
+
+/// Cache files that may answer when the API fails, newest first: this
+/// program's JSON cache and the original's MessagePack caches on this machine.
+fn cache_candidates() -> Vec<(std::path::PathBuf, bool)> {
+    let mut list: Vec<(std::path::PathBuf, bool)> = vec![(paths::local_accelerate_path(), false)];
+    list.extend(
+        paths::original_accelerate_paths()
+            .into_iter()
+            .map(|path| (path, true)),
+    );
+    list.retain(|(path, _)| path.exists());
+    list.sort_by(|a, b| {
+        let ma = std::fs::metadata(&a.0).and_then(|m| m.modified()).ok();
+        let mb = std::fs::metadata(&b.0).and_then(|m| m.modified()).ok();
+        mb.cmp(&ma)
+    });
+    list
 }
 
 impl AccelerateService {
@@ -49,7 +68,7 @@ impl AccelerateService {
         g.loaded_at = Some(SystemTime::now());
     }
 
-    /// Load groups: local cache first, then built-in.
+    /// Load groups: API first, then the newest readable cache, then built-in.
     ///
     /// Every reason the cache is not used is logged: a cache that cannot be read,
     /// cannot be parsed, or parses to nothing used to be dropped without a trace,
@@ -66,43 +85,15 @@ impl AccelerateService {
         if let Some(groups) = api {
             return Ok(groups);
         }
-        // 2. Local cache. Only Steam and Github projects are accelerated, so a
-        //    cache holding nothing in scope is skipped like an unreadable one.
-        let path = paths::local_accelerate_path();
-        if path.exists() {
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => match serde_json::from_slice::<Vec<AccelerateProjectGroup>>(&bytes) {
-                    Ok(groups) => {
-                        let groups = data::scope_groups(groups);
-                        if groups.is_empty() {
-                            log::warn!(
-                                target: "wtlite_core::service",
-                                "加速清单 {} 没有 Steam/Github 项目，改用下一来源",
-                                path.display()
-                            );
-                        } else {
-                            self.store(groups.clone(), "local cache");
-                            return Ok(groups);
-                        }
-                    }
-                    Err(e) => log::warn!(
-                        target: "wtlite_core::service",
-                        "加速清单 {} 解析失败（{e}），改用下一来源",
-                        path.display()
-                    ),
-                },
-                Err(e) => log::warn!(
-                    target: "wtlite_core::service",
-                    "加速清单 {} 读取失败（{e}），改用下一来源",
-                    path.display()
-                ),
-            }
-        }
-        // 2. The manifest the original itself is using on this machine.
-        if let Some(groups) = self.load_original() {
+        // 2. The newest readable cache on this machine, then the built-in list.
+        let this = self.clone();
+        let cached = tokio::task::spawn_blocking(move || this.load_cache_best())
+            .await
+            .ok()
+            .flatten();
+        if let Some(groups) = cached {
             return Ok(groups);
         }
-        // 3. Built-in fallback.
         let groups = data::built_in_groups();
         self.store(groups.clone(), "built-in");
         Ok(groups)
@@ -114,37 +105,7 @@ impl AccelerateService {
         if let Some(groups) = self.load_api() {
             return Ok(groups);
         }
-        let path = paths::local_accelerate_path();
-        if path.exists() {
-            match std::fs::read(&path) {
-                Ok(bytes) => match serde_json::from_slice::<Vec<AccelerateProjectGroup>>(&bytes) {
-                    Ok(groups) => {
-                        let groups = data::scope_groups(groups);
-                        if groups.is_empty() {
-                            log::warn!(
-                                target: "wtlite_core::service",
-                                "加速清单 {} 没有 Steam/Github 项目，改用下一来源",
-                                path.display()
-                            );
-                        } else {
-                            self.store(groups.clone(), "local cache");
-                            return Ok(groups);
-                        }
-                    }
-                    Err(e) => log::warn!(
-                        target: "wtlite_core::service",
-                        "加速清单 {} 解析失败（{e}），改用下一来源",
-                        path.display()
-                    ),
-                },
-                Err(e) => log::warn!(
-                    target: "wtlite_core::service",
-                    "加速清单 {} 读取失败（{e}），改用下一来源",
-                    path.display()
-                ),
-            }
-        }
-        if let Some(groups) = self.load_original() {
+        if let Some(groups) = self.load_cache_best() {
             return Ok(groups);
         }
         let groups = data::built_in_groups();
@@ -209,41 +170,52 @@ impl AccelerateService {
         }
     }
 
-    /// The original's own `LOCAL_ACCELERATE.json` (MessagePack + LZ4), read-only.
-    /// It is the list the original on this machine accelerates with, so it beats
-    /// this program's hand-written one; a missing or unreadable cache is logged
-    /// and skipped.
-    fn load_original(&self) -> Option<Vec<AccelerateProjectGroup>> {
-        for path in paths::original_accelerate_paths() {
-            if !path.exists() {
+    /// The newest readable cache among this program's JSON cache and the
+    /// original's MessagePack caches (`LOCAL_ACCELERATE.json`, read-only). The
+    /// file that changed last is the best guess at the live list; an equal
+    /// modification time keeps the original's cache ahead of the hand-written
+    /// one. Unreadable, unparsable or out-of-scope caches are logged and skipped.
+    fn load_cache_best(&self) -> Option<Vec<AccelerateProjectGroup>> {
+        for (path, original) in cache_candidates() {
+            let parsed = if original {
+                crate::manifest_cache::load(&path).map_err(|e| e.to_string())
+            } else {
+                std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+            };
+            let groups = match parsed {
+                Ok(groups) => data::scope_groups(groups),
+                Err(e) => {
+                    log::warn!(
+                        target: "wtlite_core::service",
+                        "加速清单 {} 解析失败（{e}），改用下一来源",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            if groups.is_empty() {
+                log::warn!(
+                    target: "wtlite_core::service",
+                    "加速清单 {} 没有 Steam/Github 项目，改用下一来源",
+                    path.display()
+                );
                 continue;
             }
-            match crate::manifest_cache::load(&path) {
-                Ok(groups) => {
-                    let groups = data::scope_groups(groups);
-                    if groups.is_empty() {
-                        log::warn!(
-                            target: "wtlite_core::service",
-                            "加速清单 {}（原版缓存）没有 Steam/Github 项目，继续下一条来源",
-                            path.display()
-                        );
-                        continue;
-                    }
-                    log::info!(
-                        target: "wtlite_core::service",
-                        "加速清单 {}（原版缓存）已加载：{} 个分组",
-                        path.display(),
-                        groups.len()
-                    );
-                    self.store(groups.clone(), "original cache");
-                    return Some(groups);
-                }
-                Err(e) => log::warn!(
-                    target: "wtlite_core::service",
-                    "加速清单 {}（原版缓存）解析失败（{e}），继续下一条来源",
-                    path.display()
-                ),
-            }
+            let source = if original {
+                "original cache"
+            } else {
+                "local cache"
+            };
+            log::info!(
+                target: "wtlite_core::service",
+                "加速清单 {}（{source}）已加载：{} 个分组",
+                path.display(),
+                groups.len()
+            );
+            self.store(groups.clone(), source);
+            return Some(groups);
         }
         None
     }
