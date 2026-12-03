@@ -244,9 +244,13 @@ async fn run_http_redirect_on(
                 }
                 // The redirect did not read a request body; Kestrel drains it so
                 // the connection can serve the next request.
-                if crate::http1::drain_request_body(&mut tcp, Some(framing))
-                    .await
-                    .is_err()
+                if crate::http1::drain_request_body(
+                    &mut tcp,
+                    Some(framing),
+                    crate::http1::trailer_fields_left(&req.headers),
+                )
+                .await
+                .is_err()
                 {
                     break;
                 }

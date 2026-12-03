@@ -697,14 +697,6 @@ pub(crate) fn trailer_fields_left(headers: &[(String, String)]) -> usize {
 }
 
 impl TrailerBudget {
-    fn new() -> Self {
-        TrailerBudget {
-            bytes: 0,
-            fields: 0,
-            field_limit: MAX_REQUEST_HEADER_COUNT,
-        }
-    }
-
     /// The section shares the request-header count, so only the remainder is
     /// left for trailers.
     fn with_fields(fields_left: usize) -> Self {
@@ -900,10 +892,12 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
 pub async fn drain_request_body<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     framing: Option<BodyFraming>,
+    trailer_fields_left: usize,
 ) -> Result<(), ()> {
     async fn drain<R: AsyncReadExt + Unpin>(
         reader: &mut R,
         framing: Option<BodyFraming>,
+        trailer_fields_left: usize,
     ) -> Result<(), ()> {
         match framing {
             None | Some(BodyFraming::None) => Ok(()),
@@ -913,13 +907,16 @@ pub async fn drain_request_body<R: AsyncReadExt + Unpin>(
             }
             Some(BodyFraming::Chunked) => {
                 let mut sink = tokio::io::sink();
-                relay_chunked_request(reader, &mut sink).await
+                relay_chunked_request(reader, &mut sink, trailer_fields_left).await
             }
         }
     }
-    tokio::time::timeout(std::time::Duration::from_secs(5), drain(reader, framing))
-        .await
-        .map_err(|_| ())?
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        drain(reader, framing, trailer_fields_left),
+    )
+    .await
+    .map_err(|_| ())?
 }
 
 /// Buffer a chunked body completely: .NET cannot chunk over HTTP/1.0, so
@@ -2719,6 +2716,7 @@ pub fn request_wire_len(req: &HttpRequest) -> u64 {
 async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
+    trailer_fields_left: usize,
 ) -> Result<(), ()> {
     loop {
         let size_line = read_chunk_line(reader).await?;
@@ -2729,7 +2727,7 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         if size == 0 {
             // Trailer section under Kestrel's header limits, then the empty
             // line that ends the request body.
-            let mut budget = TrailerBudget::new();
+            let mut budget = TrailerBudget::with_fields(trailer_fields_left);
             loop {
                 let line = read_chunk_line(reader).await?;
                 if line.is_empty() {

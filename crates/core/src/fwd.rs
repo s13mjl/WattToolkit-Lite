@@ -392,9 +392,13 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
             }
             // The PAC answer did not read the request body; drain it before
             // parsing the next request (Kestrel drains unread bodies too).
-            if http1::drain_request_body(&mut tcp, Some(framing))
-                .await
-                .is_err()
+            if http1::drain_request_body(
+                &mut tcp,
+                Some(framing),
+                http1::trailer_fields_left(&req.headers),
+            )
+            .await
+            .is_err()
             {
                 return Ok(());
             }
@@ -5123,7 +5127,11 @@ async fn handle_http_body(
             started.elapsed(),
         ));
         // The redirect did not read the request body; drain it for keep-alive.
-        if !client_close && http1::drain_request_body(tcp, framing).await.is_err() {
+        if !client_close
+            && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                .await
+                .is_err()
+        {
             return Ok(false);
         }
         return Ok(true);
@@ -5296,7 +5304,9 @@ async fn handle_http_body(
             // HTTP/1.0 cannot keep it alive).
             if !close_after
                 && !client_close
-                && http1::drain_request_body(tcp, framing).await.is_err()
+                && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                    .await
+                    .is_err()
             {
                 return Ok(false);
             }
@@ -5378,7 +5388,11 @@ async fn handle_http_body(
             .await;
             // Kestrel drains an unread request body so the 502 can keep the
             // connection; a drain that stalls closes it instead.
-            if keep && http1::drain_request_body(tcp, framing).await.is_err() {
+            if keep
+                && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                    .await
+                    .is_err()
+            {
                 return Ok(false);
             }
             return Ok(keep);
@@ -5407,7 +5421,11 @@ async fn handle_http_body(
                 .await;
                 // Kestrel drains an unread request body so the 502 can keep the
                 // connection; a drain that stalls closes it instead.
-                if keep && http1::drain_request_body(tcp, framing).await.is_err() {
+                if keep
+                    && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                        .await
+                        .is_err()
+                {
                     return Ok(false);
                 }
                 return Ok(keep);
@@ -5476,7 +5494,11 @@ async fn handle_http_body(
                 .await;
                 // Kestrel drains an unread request body so the 502 can keep the
                 // connection; a drain that stalls closes it instead.
-                if keep && http1::drain_request_body(tcp, framing).await.is_err() {
+                if keep
+                    && http1::drain_request_body(tcp, framing, trailer_fields_left)
+                        .await
+                        .is_err()
+                {
                     return Ok(false);
                 }
                 Ok(keep)

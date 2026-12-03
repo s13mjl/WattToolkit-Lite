@@ -2352,7 +2352,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             // on HTTP/1.0 cannot keep it alive).
             if !close_after && !client_close {
                 if let BodySource::Streamed(framing) = &body {
-                    if http1::drain_request_body(write_half, Some(*framing))
+                    if http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
                         .await
                         .is_err()
                     {
@@ -2388,7 +2388,7 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // response so the connection can serve the next request.
         if keep {
             if let BodySource::Streamed(framing) = &body {
-                if http1::drain_request_body(write_half, Some(*framing))
+                if http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
                     .await
                     .is_err()
                 {
@@ -2913,9 +2913,11 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         | Err(UpstreamFailure::BodyClientFailed)
         | Err(UpstreamFailure::BodyUpstreamFailed) => false,
         Err(UpstreamFailure::Connect) => match &body {
-            BodySource::Streamed(framing) => http1::drain_request_body(write_half, Some(*framing))
-                .await
-                .is_ok(),
+            BodySource::Streamed(framing) => {
+                http1::drain_request_body(write_half, Some(*framing), trailer_fields_left)
+                    .await
+                    .is_ok()
+            }
             _ => true,
         },
     };
