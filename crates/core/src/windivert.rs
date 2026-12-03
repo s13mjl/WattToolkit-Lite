@@ -506,33 +506,29 @@ fn modify_tcp_ports(packet: &mut [u8], len: u32, addr: &mut [u8], old: u16, new:
         return false;
     }
     let version = packet[0] >> 4;
-    let tcp = match version {
-        4 => {
-            let ihl = ((packet[0] & 0x0f) as usize) * 4;
-            // 6 == TCP; the source address is at 12..16. Only the four port bytes
-            // of the TCP header are read, so that is all that must be present.
-            if ihl < 20 || n < ihl + 4 || packet[9] != 6 {
-                return false;
-            }
-            if packet[12..16] != [127, 0, 0, 1] {
-                return false;
-            }
-            ihl
-        }
-        6 => {
-            // Extension headers are not walked, exactly as in the DNS hook: loopback
-            // segments on Windows never carry any.
-            if n < 44 || packet[6] != 6 {
-                return false;
-            }
-            let src = &packet[8..24];
-            if src[..15].iter().any(|&b| b != 0) || src[15] != 1 {
-                return false;
-            }
-            40
-        }
-        _ => return false,
+    let Some(tcp) = transport_offset(packet, n, 6) else {
+        return false;
     };
+    // `WinDivertHelperParsePacket`: the fixed TCP header must be complete and
+    // its data offset must cover at least that header and fit the packet. A
+    // packet failing this is not modified, like the original's parse failure.
+    if n < tcp + 20 {
+        return false;
+    }
+    let data_offset = usize::from(packet[tcp + 12] >> 4) * 4;
+    if data_offset < 20 || n < tcp + data_offset {
+        return false;
+    }
+    if version == 4 {
+        if packet[12..16] != [127, 0, 0, 1] {
+            return false;
+        }
+    } else {
+        let src = &packet[8..24];
+        if src[..15].iter().any(|&b| b != 0) || src[15] != 1 {
+            return false;
+        }
+    }
     let dst = u16::from_be_bytes([packet[tcp + 2], packet[tcp + 3]]);
     if dst == old {
         packet[tcp + 2..tcp + 4].copy_from_slice(&new.to_be_bytes());
@@ -541,7 +537,9 @@ fn modify_tcp_ports(packet: &mut [u8], len: u32, addr: &mut [u8], old: u16, new:
     }
     // `winDivertAddress.Impostor = true`: the packet was changed by us, so the
     // checksum helper must rebuild them.
-    addr[ADDR_FLAGS_OFF] |= FLAG_IMPOSTOR;
+    if addr.len() > ADDR_FLAGS_OFF {
+        addr[ADDR_FLAGS_OFF] |= FLAG_IMPOSTOR;
+    }
     true
 }
 
@@ -568,6 +566,79 @@ pub fn windivert_modify_dns_packet(
     modify_dns_packet(packet, len, addr, domains)
 }
 
+/// The transport-header offset `WinDivertHelperParsePacket` would find for
+/// `want` (6 = TCP, 17 = UDP), or `None` when the packet does not parse:
+/// IPv4 through the IHL, IPv6 by walking the extension chain exactly like
+/// `WinDivertSkipExtHeaders` (hop-by-hop/routing/destination `(b+1)*8`,
+/// fragment 8, authentication `(b+2)*4`). The IP length field must equal the
+/// captured size; the original answers or rewrites nothing when the parse
+/// fails (`DnsInterceptor`/`TcpInterceptor` throw and the packet is reinjected).
+fn transport_offset(packet: &[u8], n: usize, want: u8) -> Option<usize> {
+    match packet.first()? >> 4 {
+        4 => {
+            if n < 20 || packet[9] != want {
+                return None;
+            }
+            if usize::from(u16::from_be_bytes([packet[2], packet[3]])) != n {
+                return None;
+            }
+            let ihl = (usize::from(packet[0] & 0x0f)) * 4;
+            if ihl < 20 || n < ihl {
+                return None;
+            }
+            Some(ihl)
+        }
+        6 => {
+            if n < 40 {
+                return None;
+            }
+            if usize::from(u16::from_be_bytes([packet[4], packet[5]])) != n - 40 {
+                return None;
+            }
+            let mut next = packet[6];
+            let mut off = 40usize;
+            loop {
+                if next == want {
+                    return Some(off);
+                }
+                match next {
+                    0 | 43 | 60 => {
+                        if off + 8 > n {
+                            return None;
+                        }
+                        let len = (usize::from(packet[off + 1]) + 1) * 8;
+                        if off + len > n {
+                            return None;
+                        }
+                        next = packet[off];
+                        off += len;
+                    }
+                    44 => {
+                        if off + 8 > n {
+                            return None;
+                        }
+                        next = packet[off];
+                        off += 8;
+                    }
+                    51 => {
+                        if off + 8 > n {
+                            return None;
+                        }
+                        let len = (usize::from(packet[off + 1]) + 2) * 4;
+                        if off + len > n {
+                            return None;
+                        }
+                        next = packet[off];
+                        off += len;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 fn modify_dns_packet(
     packet: &mut [u8],
     len: &mut u32,
@@ -579,77 +650,14 @@ fn modify_dns_packet(
         return None;
     }
     // The original DnsInterceptor handles both IPv4 and IPv6 (`IPv4Header` /
-    // `IPv6Header` branches). The UDP header is located the way
-    // `WinDivertHelperParsePacket` locates it: IPv4 through the IHL, IPv6 by
-    // walking its extension chain (hop-by-hop, routing, fragment, destination
-    // options, authentication header).
+    // `IPv6Header` branches) through `WinDivertHelperParsePacket`.
     let version = packet[0] >> 4;
-    let udp = if version == 4 {
-        if n < 28 || packet[9] != 17 {
-            return None;
-        }
-        // `WinDivertHelperParsePacket` rejects a packet whose IP length field
-        // disagrees with the captured size; without a successful parse the
-        // original answers nothing and reinjects the packet unchanged.
-        if usize::from(u16::from_be_bytes([packet[2], packet[3]])) != n {
-            return None;
-        }
-        let ihl = ((packet[0] & 0x0f) as usize) * 4;
-        if ihl < 20 || n < ihl + 8 + 12 {
-            return None;
-        }
-        ihl
-    } else if version == 6 {
-        if n < 48 {
-            return None;
-        }
-        if usize::from(u16::from_be_bytes([packet[4], packet[5]])) != n - 40 {
-            return None;
-        }
-        let mut next = packet[6];
-        let mut off = 40usize;
-        loop {
-            match next {
-                17 => break, // UDP
-                0 | 43 | 60 => {
-                    if off + 8 > n {
-                        return None;
-                    }
-                    let len = (usize::from(packet[off + 1]) + 1) * 8;
-                    if off + len > n {
-                        return None;
-                    }
-                    next = packet[off];
-                    off += len;
-                }
-                44 => {
-                    if off + 8 > n {
-                        return None;
-                    }
-                    next = packet[off];
-                    off += 8;
-                }
-                51 => {
-                    if off + 8 > n {
-                        return None;
-                    }
-                    let len = (usize::from(packet[off + 1]) + 2) * 4;
-                    if off + len > n {
-                        return None;
-                    }
-                    next = packet[off];
-                    off += len;
-                }
-                _ => return None,
-            }
-        }
-        if n < off + 8 + 12 {
-            return None;
-        }
-        off
-    } else {
+    let Some(udp) = transport_offset(packet, n, 17) else {
         return None;
     };
+    if n < udp + 8 + 12 {
+        return None;
+    }
     // Like `WinDivertHelperParsePacket`, the UDP length field must cover
     // exactly the bytes that follow the extension chain.
     if usize::from(u16::from_be_bytes([packet[udp + 4], packet[udp + 5]])) != n - udp {
@@ -1084,12 +1092,14 @@ mod tests {
         let mut packet = vec![0u8; 128];
         let tcp = if v6 {
             packet[0] = 0x60;
+            packet[4..6].copy_from_slice(&20u16.to_be_bytes()); // IPv6 payload
             packet[6] = 6; // next header: TCP
             packet[8..24].copy_from_slice(&src_addr);
             packet[24..40].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
             40
         } else {
             packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&60u16.to_be_bytes()); // IP total length
             packet[9] = 6; // protocol: TCP
             packet[12..16].copy_from_slice(&src_addr[..4]);
             packet[16..20].copy_from_slice(&[127, 0, 0, 1]);
@@ -1158,6 +1168,29 @@ mod tests {
         assert_eq!(foreign6, before);
     }
 
+    #[test]
+    fn an_ipv6_segment_behind_a_hop_by_hop_header_is_rewritten() {
+        let loopback6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut packet = tcp_segment(true, 51234, 443, loopback6);
+        // The segment is 60 bytes (payload 20); insert an 8-byte hop-by-hop
+        // header before the TCP header the way WinDivert would locate it.
+        packet.copy_within(40..60, 48);
+        packet[40] = 6; // next header: TCP
+        packet[41] = 0; // header length: 8 bytes
+        packet[6] = 0; // IPv6 next header: hop-by-hop options
+        packet[4..6].copy_from_slice(&28u16.to_be_bytes());
+        let mut addr = vec![0u8; 64];
+        assert!(windivert_modify_tcp_ports(
+            &mut packet,
+            68,
+            &mut addr,
+            443,
+            444
+        ));
+        assert_eq!(&packet[50..52], &444u16.to_be_bytes(), "dst port moved");
+        assert_eq!(addr[9] & FLAG_IMPOSTOR, FLAG_IMPOSTOR);
+    }
+
     /// Segments the hook must leave alone: another source address, another
     /// protocol, and the case where the standard port was bound after all.
     #[test]
@@ -1200,9 +1233,9 @@ mod tests {
             &mut same, 60, &mut addr, 443, 443
         ));
 
-        // A segment whose captured length stops before the two port bytes is
-        // refused rather than reading past the end - and the same capture with its
-        // ports intact is rewritten.
+        // `WinDivertHelperParsePacket` requires the IP length field to equal the
+        // captured size: a capture cut short of what the header declares is
+        // refused, and so is one cut below a complete TCP header.
         let mut short = tcp_segment(
             false,
             51234,
@@ -1214,10 +1247,14 @@ mod tests {
         assert!(!windivert_modify_tcp_ports(
             &mut short, 22, &mut addr, 443, 444
         ));
-        assert!(windivert_modify_tcp_ports(
+        assert!(!windivert_modify_tcp_ports(
             &mut short, 30, &mut addr, 443, 444
         ));
-        assert_eq!(&short[22..24], &444u16.to_be_bytes());
+        short[2..4].copy_from_slice(&30u16.to_be_bytes());
+        assert!(!windivert_modify_tcp_ports(
+            &mut short, 30, &mut addr, 443, 444
+        ));
+        assert_eq!(&short[22..24], &443u16.to_be_bytes());
     }
 
     /// The TCP rewrite's stop handle shares the runtime's flag: the manager's
