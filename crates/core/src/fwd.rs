@@ -470,7 +470,13 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
     };
     let (mut c_r, mut c_w) = tcp.into_split();
     let (mut u_r, mut u_w) = upstream.into_split();
-    relay(&mut c_r, &mut c_w, &mut u_r, &mut u_w).await;
+    let (up, down) = relay(&mut c_r, &mut c_w, &mut u_r, &mut u_w).await;
+    // `FlowAnalyzeStream` counts the tunnel's raw bytes like any other leg.
+    let now = std::time::Instant::now();
+    let mut s = rt.stats.lock().unwrap();
+    s.on_flow(crate::proxy::FlowType::Read, up, now);
+    s.on_flow(crate::proxy::FlowType::Write, down, now);
+    s.note_domain(&host, up + down);
     Ok(())
 }
 
@@ -607,7 +613,12 @@ async fn relay_bare(tcp: TcpStream, host: &str, port: u16, rt: &FwdRuntime) {
     };
     let (mut c_r, mut c_w) = tcp.into_split();
     let (mut u_r, mut u_w) = upstream.into_split();
-    relay(&mut c_r, &mut c_w, &mut u_r, &mut u_w).await;
+    let (up, down) = relay(&mut c_r, &mut c_w, &mut u_r, &mut u_w).await;
+    let now = std::time::Instant::now();
+    let mut s = rt.stats.lock().unwrap();
+    s.on_flow(crate::proxy::FlowType::Read, up, now);
+    s.on_flow(crate::proxy::FlowType::Write, down, now);
+    s.note_domain(host, up + down);
 }
 
 /// Poll interval while waiting for a client head that arrives in pieces (a
@@ -753,9 +764,11 @@ async fn relay<
     w1: &mut W1,
     r2: &mut R2,
     w2: &mut W2,
-) {
+) -> (u64, u64) {
     let abort = tokio::sync::Notify::new();
-    tokio::join!(pump(r1, w2, &abort), pump(r2, w1, &abort));
+    // `(r1 -> w2, r2 -> w1)` bytes written, so the caller can count the tunnel
+    // like `FlowAnalyzeStream` counts every relayed byte.
+    tokio::join!(pump(r1, w2, &abort), pump(r2, w1, &abort))
 }
 
 /// One direction of `relay`: copy `r` into `w` until `r` ends cleanly, then half
@@ -764,29 +777,32 @@ async fn pump<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     r: &mut R,
     w: &mut W,
     abort: &tokio::sync::Notify,
-) {
+) -> u64 {
+    let mut moved = 0u64;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = tokio::select! {
             biased;
             // The other direction failed: this connection is broken, so drop it
             // without a half close.
-            _ = abort.notified() => return,
+            _ = abort.notified() => return moved,
             read = r.read(&mut buf) => match read {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(_) => {
                     abort.notify_one();
-                    return;
+                    return moved;
                 }
             },
         };
         if w.write_all(&buf[..n]).await.is_err() {
             abort.notify_one();
-            return;
+            return moved;
         }
+        moved += n as u64;
     }
     let _ = w.shutdown().await;
+    moved
 }
 
 /// The subject the original matches its manifest patterns against.
