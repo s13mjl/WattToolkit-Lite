@@ -233,6 +233,12 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let mut line_complete = false;
     let mut line_len = 0usize;
     let mut headers_seen = 0usize;
+    // The proxy port's pre-parser has no size limits of its own; the verdict is
+    // Kestrel's and only applies when it re-parses the request, so the flags
+    // are collected here and answered once the method is known.
+    let mut line_too_long = false;
+    let mut headers_too_many = false;
+    let mut headers_too_large = false;
     loop {
         if reject == HeadReject::ProxyBare {
             // `HttpProxyMiddleware` reads the head itself, before Kestrel's
@@ -268,25 +274,41 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     line_complete = true;
                     line_len = buf.len();
                     if line_len > MAX_REQUEST_LINE_SIZE {
+                        if reject == HeadReject::ProxyBare {
+                            line_too_long = true;
+                        } else {
+                            write_reject(stream, "414 URI Too Long").await;
+                            return None;
+                        }
+                    }
+                } else if buf.len() > MAX_REQUEST_LINE_SIZE {
+                    if reject == HeadReject::ProxyBare {
+                        line_too_long = true;
+                    } else {
                         write_reject(stream, "414 URI Too Long").await;
                         return None;
                     }
-                } else if buf.len() > MAX_REQUEST_LINE_SIZE {
-                    write_reject(stream, "414 URI Too Long").await;
-                    return None;
                 }
             } else if head_is_complete(&buf) {
                 break;
             } else if buf.ends_with(b"\n") {
                 headers_seen += 1;
                 if headers_seen > MAX_REQUEST_HEADER_COUNT {
-                    write_reject(stream, "431 Request Header Fields Too Large").await;
-                    return None;
+                    if reject == HeadReject::ProxyBare {
+                        headers_too_many = true;
+                    } else {
+                        write_reject(stream, "431 Request Header Fields Too Large").await;
+                        return None;
+                    }
                 }
             }
             if line_complete && buf.len() - line_len > MAX_REQUEST_HEADERS_TOTAL_SIZE {
-                write_reject(stream, "431 Request Header Fields Too Large").await;
-                return None;
+                if reject == HeadReject::ProxyBare {
+                    headers_too_large = true;
+                } else {
+                    write_reject(stream, "431 Request Header Fields Too Large").await;
+                    return None;
+                }
             }
         }
     }
@@ -337,6 +359,19 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         return None;
     }
     let method = std::str::from_utf8(method_bytes).unwrap_or_default();
+    // Kestrel re-parses every non-CONNECT proxy request with its own limits; a
+    // CONNECT is consumed by the pre-parser and never reaches Kestrel, so the
+    // limits do not apply to it.
+    if reject == HeadReject::ProxyBare && method != "CONNECT" {
+        if line_too_long {
+            write_reject(stream, "414 URI Too Long").await;
+            return None;
+        }
+        if headers_too_many || headers_too_large {
+            write_reject(stream, "431 Request Header Fields Too Large").await;
+            return None;
+        }
+    }
     // Kestrel's asterisk-form only exists for OPTIONS ("OptionsMethodRequired"
     // is a 405 with `Allow: OPTIONS`).
     if target == b"*" && method != "OPTIONS" {
@@ -6945,6 +6980,40 @@ mod tests {
             assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
             assert!(task.await.unwrap().is_none(), "{wire:?}");
         }
+    }
+
+    /// A CONNECT is consumed before Kestrel, so its oversized or over-count
+    /// headers are accepted; the same head on a re-parsed request is
+    /// Kestrel's 431.
+    #[tokio::test]
+    async fn a_proxy_connect_is_not_held_to_kestrels_size_limits() {
+        let mut wire = String::from("CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\n");
+        for i in 0..150 {
+            wire.push_str(&format!("X-Test-{i}: v\r\n"));
+        }
+        wire.push_str("\r\n");
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+        client.write_all(wire.as_bytes()).await.unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.path, "foo:443");
+
+        let mut wire = String::from("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n");
+        for i in 0..150 {
+            wire.push_str(&format!("X-Test-{i}: v\r\n"));
+        }
+        wire.push_str("\r\n");
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+        client.write_all(wire.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "{text}"
+        );
+        assert!(task.await.unwrap().is_none());
     }
 
     /// The proxy port's first head is read before Kestrel's request timers
