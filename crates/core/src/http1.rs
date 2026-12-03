@@ -472,12 +472,12 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             reject_parse(stream, reject, "400 Bad Request").await;
             return None;
         };
-        // No whitespace before the colon, no empty or non-token header names, no
-        // control characters in the value (Kestrel's `HttpParser` rejects these).
-        if name.is_empty()
-            || !name.bytes().all(is_token_byte)
-            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
+        // No whitespace before the colon, no empty or non-token header names
+        // (stricter than Kestrel, which takes any ASCII except SP/TAB/NUL;
+        // registered). The value keeps every byte but NUL - Kestrel decodes
+        // it with `checkForNewlineChars: false` and YARP forwards it
+        // unvalidated.
+        if name.is_empty() || !name.bytes().all(is_token_byte) || value.bytes().any(|b| b == 0) {
             reject_parse(stream, reject, "400 Bad Request").await;
             return None;
         }
@@ -7038,7 +7038,26 @@ mod tests {
         assert_eq!(response_head_rejection(&tabbed), None);
     }
 
-    /// Kestrel sends no interim 100 when there is nothing to read.
+    /// A request header value keeps everything but NUL (`GetRequestHeaderString`
+    /// with `checkForNewlineChars: false`); only the name is judged.
+    #[tokio::test]
+    async fn a_request_header_value_keeps_control_characters() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Odd: a\x01b\r\n\r\n")
+            .await
+            .unwrap();
+        let req = task.await.unwrap().unwrap();
+        let value = req
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("X-Odd"))
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert_eq!(value, "a\u{1}b");
+    }
+
     #[tokio::test]
     async fn expect_continue_needs_a_body() {
         for (head, expects) in [
