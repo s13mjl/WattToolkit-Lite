@@ -2498,12 +2498,15 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
             upstream_connector(agent_on, cert_relaxed)
         };
     // The original `AccelerateProjectDTO` sets `TlsSni = false` unless a
-    // `FakeServerName` is configured, so an ordinary accelerated project sends
+    // `FakeServerName` is configured, so an ordinary accelerated entry sends
     // **no SNI**. GitHub serves its normal certificate without SNI, and this
-    // avoids SNI-based filtering. The verifier still checks the certificate
-    // against the requested host; a host whose default certificate does not
-    // cover it (e.g. api.github.com) falls through to the SNI attempts below.
-    let no_sni_allowed = accelerated && fake_name.is_none();
+    // avoids SNI-based filtering. Anything without a selected entry - an
+    // unmatched host, or every host when `OnlyEnableProxyScript` skips the
+    // manifest - runs under `defaultDomainConfig { TlsSni = true }` and sends
+    // the host as SNI. The verifier still checks the certificate against the
+    // requested host; a host whose default certificate does not cover it
+    // (e.g. api.github.com) falls through to the SNI attempts below.
+    let no_sni_allowed = entry_selected && fake_name.is_none();
     let no_sni_tls = if no_sni_allowed {
         if agent_on {
             // Certificate trusted through the agent exactly like the original,
