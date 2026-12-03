@@ -6141,13 +6141,19 @@ mod tests {
                 .await
                 .is_none()
         );
-        // A continuation carries the same value validation as a normal line:
-        // a control byte inside it makes the response invalid.
+        // A continuation keeps its bytes like any other value (Kestrel stores
+        // them unvalidated; the known-name judgement happens when the head is
+        // copied downstream).
         let mut reader = &b"HTTP/1.1 200 OK\r\nX-A: one\r\n two\x7f\r\n\r\n"[..];
-        assert!(
-            read_response_head(&mut reader, std::time::Duration::from_secs(5))
-                .await
-                .is_none()
+        let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            head.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-A"))
+                .map(|(_, v)| v.as_str()),
+            Some("one   two\x7f")
         );
     }
 
