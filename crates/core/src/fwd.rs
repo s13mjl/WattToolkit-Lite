@@ -446,13 +446,18 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
     tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| e.to_string())?;
-    let (host, port) = match parse_host_port(target) {
-        Some(v) => v,
-        None => {
-            // TunnelMiddleware reads `HostString.Host` only after the 200;
-            // an unparsable target throws there and the tunnel closes silently.
-            return Ok(());
-        }
+    // `HttpProxyMiddleware` stores the CONNECT authority as a `HostString`;
+    // `TunnelMiddleware` reads it back through `Host` (`GetParts`) and `Port`
+    // (`int.TryParse` with `NumberStyles.None`, a null port meaning 443). The
+    // parse itself cannot fail - a malformed port is simply ignored - so the
+    // 200 above always goes out first.
+    let (host, raw_port) = connect_host_port(target);
+    // The decrypted pipeline re-derives the destination port from the Host
+    // header, so only the plain tunnel needs the CONNECT port; an out-of-range
+    // one fails there like `DnsEndPoint`'s constructor.
+    let port = match raw_port {
+        Some(p) if p <= u16::MAX as u32 => p as u16,
+        _ => 443,
     };
     // `0x16 0x03` is the TLS handshake record the original `TlsInvadeMiddleware`
     // looks for: such a connection is decrypted here instead of tunnelled, which
@@ -483,10 +488,23 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
     }
     rt.send_log(format!("[TUNNEL] CONNECT {host}:{port}"));
 
+    if raw_port.is_some_and(|p| p > u16::MAX as u32) {
+        // `DnsEndPoint`/`IPEndPoint` refuse a port above 65535, so the
+        // enumeration throws before any endpoint is tried.
+        rt.send_log(format!(
+            "[TUNNEL] upstream connect failed: {host}:{raw_port:?} (port out of range)"
+        ));
+        let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        return Ok(());
+    }
     let upstream = match dial_tunnel_upstream(&host, port, rt).await {
         Some(s) => s,
         None => {
             rt.send_log(format!("[TUNNEL] upstream connect failed: {host}:{port}"));
+            // `CreateConnectionAsync` throws `AggregateException("Unable to
+            // connect to ...")`; `HttpProxyMiddleware`'s catch answers the raw
+            // 400 into the tunnel (after the 200) and drops the connection.
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return Ok(());
         }
     };
@@ -1561,36 +1579,54 @@ mod tests {
         let both = vec!["githubusercontent.com;*.githubusercontent.com".to_string()];
         assert!(is_accelerated("avatars.githubusercontent.com", &both));
     }
-    /// CONNECT targets default to 443, but an absolute-form HTTP target must
-    /// default per scheme (80) - the old shared default sent `http://host/path`
-    /// to the TLS port.
+    /// `TunnelMiddleware` reads the CONNECT authority back out of the
+    /// `HostString` the proxy middleware stored: `Host` is `GetParts`' host
+    /// half (brackets kept, a bare multi-colon value wrapped whole) and `Port`
+    /// is `int.TryParse` with `NumberStyles.None` - anything else means 443.
     #[test]
-    fn absolute_targets_use_the_scheme_default_port() {
+    fn connect_targets_are_read_back_like_host_string() {
         assert_eq!(
-            parse_host_port_default("example.com", 80),
-            Some(("example.com".to_string(), 80))
+            connect_host_port("example.com"),
+            ("example.com".to_string(), None)
         );
         assert_eq!(
-            parse_host_port_default("example.com", 443),
-            Some(("example.com".to_string(), 443))
+            connect_host_port("example.com:8080"),
+            ("example.com".to_string(), Some(8080))
+        );
+        // A malformed port is ignored, not fatal.
+        assert_eq!(
+            connect_host_port("example.com:abc"),
+            ("example.com".to_string(), None)
         );
         assert_eq!(
-            parse_host_port_default("example.com:8080", 80),
-            Some(("example.com".to_string(), 8080))
+            connect_host_port("example.com:"),
+            ("example.com".to_string(), None)
         );
+        // `int.TryParse` rejects an overflow, so the port falls back to 443.
         assert_eq!(
-            parse_host_port("example.com"),
-            Some(("example.com".to_string(), 443))
+            connect_host_port("example.com:99999999999"),
+            ("example.com".to_string(), None)
         );
-        // Bracketed IPv6 literals carry colons that are not port separators.
+        // Valid int but outside the socket range: kept for the caller to
+        // refuse like `DnsEndPoint`.
         assert_eq!(
-            parse_host_port_default("[::1]", 443),
-            Some(("::1".to_string(), 443))
+            connect_host_port("example.com:99999"),
+            ("example.com".to_string(), Some(99999))
         );
+        // Brackets stay on the host half, so the result is not an IP literal.
         assert_eq!(
-            parse_host_port_default("[::1]:8443", 443),
-            Some(("::1".to_string(), 8443))
+            connect_host_port("[::1]:8443"),
+            ("[::1]".to_string(), Some(8443))
         );
+        assert_eq!(connect_host_port("[::1]"), ("[::1]".to_string(), None));
+        assert_eq!(connect_host_port("[::1]:abc"), ("[::1]".to_string(), None));
+        // A bare multi-colon value is wrapped whole and has no port.
+        assert_eq!(connect_host_port("::1"), ("[::1]".to_string(), None));
+        assert_eq!(
+            connect_host_port("a:b:c:443"),
+            ("[a:b:c:443]".to_string(), None)
+        );
+        assert_eq!(connect_host_port(""), (String::new(), None));
     }
 
     /// A manifest project as the tests need it: patterns and order only.
@@ -4231,6 +4267,110 @@ mod tests {
         echo.await.unwrap();
     }
 
+    /// A CONNECT whose tunnel cannot be dialled still received its 200 first;
+    /// `TunnelMiddleware`'s failure then reaches `HttpProxyMiddleware`'s catch,
+    /// which writes the raw `400 Bad Request` into the stream and closes.
+    #[tokio::test]
+    async fn a_failed_connect_dial_answers_the_raw_400() {
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        // Port 1 refuses the connection immediately, so the dial fails fast.
+        client
+            .write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 39];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut head),
+        )
+        .await
+        .expect("the CONNECT was never answered")
+        .unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        // The TLS peek needs client bytes; a non-TLS payload takes the plain
+        // tunnel, whose dial then fails.
+        client.write_all(b"hello").await.unwrap();
+        let mut first = [0u8; 28];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut first),
+        )
+        .await
+        .expect("the failed tunnel was never answered")
+        .unwrap();
+        assert_eq!(&first, b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        // Everything after that is a clean close.
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut rest),
+        )
+        .await
+        .expect("the failed tunnel stayed open");
+        assert!(matches!(read, Ok(_)));
+        assert!(rest.is_empty(), "{rest:?}");
+        task.await.unwrap().unwrap();
+    }
+
+    /// A CONNECT port above 65535 never reaches a socket: the original's
+    /// `IPEndPoint`/`DnsEndPoint` construction throws, which is the same 400.
+    #[tokio::test]
+    async fn an_out_of_range_connect_port_answers_the_raw_400() {
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            manifest: Arc::new(RwLock::new(Vec::new())),
+            config: Arc::new(RwLock::new(ProxySettings::default())),
+            domains: Arc::new(RwLock::new(Vec::new())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(b"CONNECT 127.0.0.1:99999 HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 39];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut head),
+        )
+        .await
+        .expect("the CONNECT was never answered")
+        .unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        client.write_all(b"hello").await.unwrap();
+        let mut first = [0u8; 28];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut first),
+        )
+        .await
+        .expect("the refused port was never answered")
+        .unwrap();
+        assert_eq!(&first, b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        task.await.unwrap().unwrap();
+    }
+
     /// Drive `relay` over two loopback socket pairs and hand back the two peer
     /// ends (`browser`, `origin`) plus the relay task; the relay owns the other
     /// end of each pair. Nothing is dialled by name here, so the test is offline.
@@ -4923,35 +5063,43 @@ pub(crate) fn is_dns_poisoned(ips: &[IpAddr]) -> bool {
     }
 }
 
-/// Split `host:port`, falling back to `default_port` when no port is present.
-///
-/// CONNECT targets default to 443 (`parse_host_port`); absolute-form request
-/// targets default per scheme - an `http://host/path` request without an
-/// explicit port must reach port 80, not 443. IPv6 literals are accepted in
-/// their bracketed URL form (`[::1]:8080`).
-fn parse_host_port_default(target: &str, default_port: u16) -> Option<(String, u16)> {
-    let t = target.trim().trim_end_matches('/');
-    if let Some(rest) = t.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = rest[..end].to_string();
-        let after = &rest[end + 1..];
-        let port = match after.strip_prefix(':') {
-            Some(p) => p.trim().parse().ok()?,
-            None if after.is_empty() => default_port,
-            None => return None,
+/// The `HostString` a CONNECT's authority is stored as (`FromUriComponent` is
+/// IDN mapping only and never fails), read back the way `TunnelMiddleware`
+/// does: `HostString.Host` is `GetParts`' host half - brackets and even a
+/// second-colon bracket wrapper included, so a bracketed IPv6 literal is not
+/// an `IPAddress` here - and `Port` is `int.TryParse` with
+/// `NumberStyles.None`, where anything else (a letter, an empty tail, an
+/// overflow) simply means "no port" and the dial falls back to 443.
+fn connect_host_port(value: &str) -> (String, Option<u32>) {
+    if let Some(end) = value.find(']') {
+        let host = value[..=end].to_string();
+        let port = if end + 2 < value.len() && value.as_bytes()[end + 1] == b':' {
+            connect_authority_port(&value[end + 2..])
+        } else {
+            None
         };
-        return Some((host, port));
+        return (host, port);
     }
-    match t.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            Some((host.to_string(), port.parse().ok()?))
+    if let Some(num) = value.find(':') {
+        if num < value.len() - 1 && value[num + 1..].contains(':') {
+            return (format!("[{value}]"), None);
         }
-        _ => Some((t.to_string(), default_port)),
+        return (
+            value[..num].to_string(),
+            connect_authority_port(&value[num + 1..]),
+        );
     }
+    (value.to_string(), None)
 }
 
-fn parse_host_port(target: &str) -> Option<(String, u16)> {
-    parse_host_port_default(target, 443)
+fn connect_authority_port(port: &str) -> Option<u32> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<i64>()
+        .ok()
+        .filter(|value| *value <= i32::MAX as i64)
+        .map(|value| value as u32)
 }
 
 /// Serve the PAC file.
