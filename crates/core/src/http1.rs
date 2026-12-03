@@ -4426,7 +4426,7 @@ mod tests {
             wire.starts_with("GET http://[::1]/x HTTP/1.1\r\n"),
             "{wire}"
         );
-        assert!(wire.contains("\r\n\r\nHost: [::1]\r\n"), "{wire}");
+        assert!(wire.contains("\r\nHost: [::1]\r\n"), "{wire}");
     }
 
     /// `GetHttpVersion`: an HTTP/1.0 client's request reaches the origin as an
