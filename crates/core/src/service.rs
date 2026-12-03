@@ -34,12 +34,22 @@ fn cache_candidates() -> Vec<(std::path::PathBuf, bool)> {
             .map(|path| (path, true)),
     );
     list.retain(|(path, _)| path.exists());
-    list.sort_by(|a, b| {
-        let ma = std::fs::metadata(&a.0).and_then(|m| m.modified()).ok();
-        let mb = std::fs::metadata(&b.0).and_then(|m| m.modified()).ok();
-        mb.cmp(&ma)
-    });
+    let rank = |candidate: &(std::path::PathBuf, bool)| {
+        (
+            std::fs::metadata(&candidate.0)
+                .and_then(|m| m.modified())
+                .ok(),
+            candidate.1,
+        )
+    };
+    list.sort_by(|a, b| cache_order(rank(a), rank(b)));
     list
+}
+
+/// Newest modification time first; an equal one keeps the original's cache
+/// ahead of the hand-written JSON. A missing timestamp ranks oldest.
+fn cache_order(a: (Option<SystemTime>, bool), b: (Option<SystemTime>, bool)) -> std::cmp::Ordering {
+    b.cmp(&a)
 }
 
 impl AccelerateService {
@@ -262,6 +272,37 @@ impl Default for AccelerateService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cache preference documented on `load_cache_best`: newest mtime
+    /// wins, and on an exact tie the original's cache comes first.
+    #[test]
+    fn a_cache_tie_keeps_the_originals_file_ahead() {
+        use std::cmp::Ordering;
+        use std::time::Duration;
+
+        let now = SystemTime::now();
+        let earlier = now - Duration::from_secs(1);
+        // Ties: the original (true) outranks the hand-written JSON (false).
+        assert_eq!(
+            cache_order((Some(now), false), (Some(now), true)),
+            Ordering::Greater,
+            "the original's cache sorts first on an equal timestamp"
+        );
+        // Newer always wins, whoever owns it.
+        assert_eq!(
+            cache_order((Some(now), false), (Some(earlier), true)),
+            Ordering::Less
+        );
+        assert_eq!(
+            cache_order((Some(earlier), true), (Some(now), false)),
+            Ordering::Greater
+        );
+        // A missing timestamp ranks oldest.
+        assert_eq!(
+            cache_order((None, false), (Some(earlier), true)),
+            Ordering::Greater
+        );
+    }
 
     /// The whole startup chain against the live API, with the cache written into
     /// a temporary app-data directory. Ignored (network) and must run alone: it
