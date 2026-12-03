@@ -5410,6 +5410,21 @@ mod tests {
         assert_eq!(error, PumpFailure::ClientFailed);
     }
 
+    /// The trailer budget is what `MaxRequestHeaderCount` leaves after the
+    /// request's own fields.
+    #[test]
+    fn the_trailer_budget_is_the_header_count_remainder() {
+        let headers = |n: usize| -> Vec<(String, String)> {
+            (0..n)
+                .map(|i| (format!("X-{i}"), "v".to_string()))
+                .collect()
+        };
+        assert_eq!(trailer_fields_left(&headers(0)), 100);
+        assert_eq!(trailer_fields_left(&headers(95)), 5);
+        assert_eq!(trailer_fields_left(&headers(100)), 0);
+        assert_eq!(trailer_fields_left(&headers(120)), 0);
+    }
+
     /// A client body that ends early or carries malformed chunk framing is
     /// `RequestBodyClient`; a write the origin cannot take is
     /// `RequestBodyDestination`.
