@@ -1250,8 +1250,9 @@ impl ProxyManager {
                         self.start_tcp_redirect(80u16, http_port);
                         if settings.enable_http_proxy_to_https {
                             let domains = domains_arc.clone();
+                            let redirect_log = log_tx.clone();
                             redirect_tasks.push(tokio::spawn(async move {
-                                run_http_redirect_on(listener, domains).await
+                                run_http_redirect_on(listener, domains, redirect_log).await
                             }));
                             match tokio::net::TcpListener::bind((
                                 std::net::Ipv6Addr::LOCALHOST,
@@ -1261,8 +1262,9 @@ impl ProxyManager {
                             {
                                 Ok(listener) => {
                                     let domains = domains_arc.clone();
+                                    let redirect_log = log_tx.clone();
                                     redirect_tasks.push(tokio::spawn(async move {
-                                        run_http_redirect_on(listener, domains).await
+                                        run_http_redirect_on(listener, domains, redirect_log).await
                                     }));
                                 }
                                 Err(e) => log::warn!(
@@ -1779,7 +1781,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let domains = Arc::new(RwLock::new(vec!["github.com".to_string()]));
-        let task = tokio::spawn(super::run_http_redirect_on(listener, domains));
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(super::run_http_redirect_on(listener, domains, log_tx));
 
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         tcp.write_all(b"GET /foo?x=1 HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
