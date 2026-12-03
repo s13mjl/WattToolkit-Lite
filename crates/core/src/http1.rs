@@ -1007,6 +1007,9 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                         if line.is_empty() {
                             break;
                         }
+                        if !request_trailer_line_ok(&line) {
+                            return Err(PumpFailure::ClientFailed);
+                        }
                         if !budget.accept(line.len()) {
                             return Err(PumpFailure::ClientFailed);
                         }
@@ -1102,6 +1105,9 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
                 let line = pump_read_chunk_line(reader, idle).await?;
                 if line.is_empty() {
                     return Ok(body);
+                }
+                if !request_trailer_line_ok(&line) {
+                    return Err(PumpFailure::ClientFailed);
                 }
                 if !budget.accept(line.len()) {
                     return Err(PumpFailure::ClientFailed);
@@ -2937,6 +2943,29 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedWrite<'_
     }
 }
 
+/// One request trailer line must parse as a header line. `HttpParser` splits
+/// at the first of `:`, SP or TAB and needs the colon there (an empty or
+/// SP/TAB-bearing name fails); `ParseHeaders` rejects a CR that is not part of
+/// the terminator; Kestrel's header storage rejects NUL and non-ASCII bytes in
+/// the name and a NUL in the value.
+fn request_trailer_line_ok(line: &[u8]) -> bool {
+    if line.contains(&b'\r') {
+        return false;
+    }
+    let Some(end) = line
+        .iter()
+        .position(|&b| b == b':' || b == b' ' || b == b'\t')
+    else {
+        return false;
+    };
+    if line[end] != b':' || end == 0 {
+        return false;
+    }
+    let name = &line[..end];
+    let value = &line[end + 1..];
+    !name.iter().any(|&b| b == 0 || b > 0x7f) && !value.iter().any(|&b| b == 0)
+}
+
 /// The size of a parsed request as the browser sent it: request line, every
 /// header line, the terminating empty line and the body. The original counts raw
 /// socket bytes; this is the same message re-measured from what parsing kept, so
@@ -2973,6 +3002,9 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
                 let line = read_chunk_line(reader).await?;
                 if line.is_empty() {
                     break;
+                }
+                if !request_trailer_line_ok(&line) {
+                    return Err(());
                 }
                 if !budget.accept(line.len()) {
                     return Err(());
@@ -6030,6 +6062,46 @@ mod tests {
         let error = read_chunked_body_checked(&mut raw, 2, std::time::Duration::from_secs(1))
             .await
             .unwrap_err();
+        assert_eq!(error, PumpFailure::ClientFailed);
+    }
+
+    /// Request trailer lines parse like request header lines: no bare CR, the
+    /// name ends at the first `:`, SP or TAB and must be there, and NUL or
+    /// non-ASCII bytes fail.
+    #[test]
+    fn request_trailer_lines_parse_like_request_headers() {
+        for good in [&b"X: 1"[..], b"X:1", b"X: a b", b"X\x01: v"] {
+            assert!(request_trailer_line_ok(good), "{:?}", good);
+        }
+        for bad in [
+            &b"Bad Name: x"[..],
+            b" c: x",
+            b"\tc: x",
+            b"no-colon",
+            b": v",
+            b"X: a\rb",
+            b"X: \x00",
+            b"X\xff: v",
+        ] {
+            assert!(!request_trailer_line_ok(bad), "{:?}", bad);
+        }
+    }
+
+    /// A trailer line that is not a header fails the body pump exactly like
+    /// Kestrel's parser rejects the request.
+    #[tokio::test]
+    async fn a_malformed_request_trailer_line_fails_the_pump() {
+        let mut raw: &[u8] = b"0\r\nBad Name: x\r\n\r\n";
+        let mut sink: Vec<u8> = Vec::new();
+        let error = pump_request_body_checked(
+            &mut raw,
+            &mut sink,
+            BodyFraming::Chunked,
+            100,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error, PumpFailure::ClientFailed);
     }
 
