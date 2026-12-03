@@ -272,6 +272,15 @@ async fn handle_conn(
     Ok(())
 }
 
+/// Counts one in-flight h2 stream for the connection's keep-alive timer.
+struct ActiveStreamGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Serve a client connection that negotiated HTTP/2 (ALPN h2).
 async fn handle_h2_conn(
     tls: tokio_rustls::server::TlsStream<TcpStream>,
@@ -311,6 +320,11 @@ async fn handle_h2_conn(
     // reports such a failure here; this loop owns the connection and can send
     // the GOAWAY.
     let (fail_tx, mut fail_rx) = tokio::sync::mpsc::channel::<()>(1);
+    // `KeepAliveTimeout` (130 s): an h2 connection with no active stream is
+    // closed after the window. Kestrel resets the timer while any stream is in
+    // flight, so the timeout wraps `accept` only at zero active streams.
+    const H2_KEEP_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut header_block_failed = false;
     loop {
         tokio::select! {
@@ -318,12 +332,28 @@ async fn handle_h2_conn(
                 header_block_failed = true;
                 break;
             }
-            accepted = conn.accept() => {
+            accepted = async {
+                if active.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    match tokio::time::timeout(H2_KEEP_ALIVE_TIMEOUT, conn.accept()).await {
+                        Ok(next) => (next, false),
+                        Err(_) => (None, true),
+                    }
+                } else {
+                    (conn.accept().await, false)
+                }
+            } => {
+                let (accepted, idle_timeout) = accepted;
+                if idle_timeout {
+                    break;
+                }
                 let Some(result) = accepted else { break };
                 let (request, respond) = result.map_err(|e| e.to_string())?;
                 let rt = rt.clone();
                 let fail_tx = fail_tx.clone();
+                active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let active = active.clone();
                 tokio::spawn(async move {
+                    let _guard = ActiveStreamGuard(active);
                     if let Err(e) = handle_h2_request(request, respond, rt, fail_tx).await {
                         log::warn!(target: "wtlite_core::proxy", "[h2] request failed: {e}");
                     }
