@@ -5671,8 +5671,8 @@ async fn send_forwarder_error_status(
 }
 
 /// Answer a request whose body copy failed: the status YARP reports for that
-/// failure, `HandleErrorAsync`'s body, and the client connection closed because
-/// its body was not consumed.
+/// failure, `HandleErrorAsync`'s body, and the client connection closed
+/// (nothing more of this request may be read or replayed).
 #[allow(clippy::too_many_arguments)]
 async fn answer_pump_failure(
     tcp: &mut TcpStream,

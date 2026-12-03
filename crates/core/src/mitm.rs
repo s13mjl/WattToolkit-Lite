@@ -1939,6 +1939,10 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
     // but each read/write may stall for `BODY_IDLE_TIMEOUT`, YARP's 100 s
     // `ActivityTimeout` (which is reported as `RequestTimedOut`, not a send
     // failure).
+    // Whether `StreamCopier` had a body to copy: the flush below belongs to
+    // that copy, while a bodyless request's flush is a send-phase step.
+    let body_copied =
+        prebuffered.is_some() || matches!(&body, BodySource::Streamed(_) | BodySource::H2 { .. });
     let pumped: Result<(), AttemptFailure> = match prebuffered {
         // The pre-buffered content is written by the body copy, so a failure
         // is `RequestBodyDestination` (YARP's `StreamCopier`), not a send error.
@@ -1998,9 +2002,12 @@ async fn exchange<W: AsyncRead + AsyncWrite + Unpin>(
         },
     };
     pumped?;
-    // The flush belongs to the body copy too.
     if stream.flush().await.is_err() {
-        return Err(AttemptFailure::BodyUpstreamFailed);
+        return Err(if body_copied {
+            AttemptFailure::BodyUpstreamFailed
+        } else {
+            AttemptFailure::Write
+        });
     }
     let head_budget = http1::head_budget(started.elapsed(), body_had_bytes);
     match http1::read_response_head_checked_into(stream, head_budget, &mut head_carry).await {
