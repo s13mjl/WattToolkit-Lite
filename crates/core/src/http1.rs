@@ -6632,6 +6632,13 @@ mod tests {
             limit(&[("Keep-Alive", "timeout=5, timeout=x")]),
             Some(Duration::from_secs(4))
         );
+        // OWS around `=` and at the line end is allowed (`NameValueHeaderValue`).
+        assert_eq!(
+            limit(&[("Keep-Alive", "timeout = 5 ")]),
+            Some(Duration::from_secs(4))
+        );
+        // A stray `=` after the value makes the whole list unparsable.
+        assert_eq!(limit(&[("Keep-Alive", "timeout=5=6")]), None);
         assert_eq!(limit(&[]), None);
     }
 
