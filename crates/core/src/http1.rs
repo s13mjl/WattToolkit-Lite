@@ -5892,6 +5892,21 @@ mod tests {
     }
 
     #[test]
+    fn a_parameterized_chunked_coding_is_not_chunked() {
+        // `TransferCodingHeaderValue.Equals` compares the parameters too, so a
+        // coding only counts as chunked when the token carries no `;params`.
+        // `GetTransferEncodingChunked` also fast-paths a raw value that is
+        // exactly `chunked`, which such a value is not.
+        let parameterized = response_head(200, &[("Transfer-Encoding", "chunked;foo=bar")]);
+        assert!(!transfer_coding_has_chunked(&parameterized.headers));
+        assert!(!response_is_framed(&parameterized, "GET"));
+        // A plain coding next to a parameterized one still counts.
+        let mixed = response_head(200, &[("Transfer-Encoding", "chunked;foo=bar, chunked")]);
+        assert!(transfer_coding_has_chunked(&mixed.headers));
+        assert!(response_is_framed(&mixed, "GET"));
+    }
+
+    #[test]
     fn the_receive_content_length_grammar_is_the_int64_header_parser() {
         // `GetNumberLength` + `long.TryParse(NumberStyles.None)` + trailing OWS.
         assert_eq!(receive_content_length("5"), Some(5));
