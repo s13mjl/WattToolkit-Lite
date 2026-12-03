@@ -5877,6 +5877,62 @@ mod tests {
         let _ = upstream.await;
     }
 
+    /// The origin declined the WebSocket upgrade: YARP relays the ordinary
+    /// response through the same header copy, so a 404 keeps its length and
+    /// body on the CONNECT stream, while a 1xx/204 nonzero length answers
+    /// Kestrel's 502 with the forwarder text.
+    #[tokio::test]
+    async fn an_h2_websocket_declined_upgrade_is_relayed_like_kestrel() {
+        for (raw, expect_status, expect_length, expect_body) in [
+            (
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                    as &'static [u8],
+                404u16,
+                Some("5"),
+                b"hello" as &'static [u8],
+            ),
+            (
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" as &[u8],
+                502,
+                None,
+                b"ResponseBody:Setting the header Content-Length is not allowed on responses with status code 204.",
+            ),
+        ] {
+            let root = crate::cert::test_root();
+            let (up_addr, _seen) = test_tls_upstream_raw(raw).await;
+            let agent = test_agent(Some(up_addr)).await;
+            let (rt, _log_rx) =
+                test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+            let addr = test_mitm_listener(rt, up_addr.port()).await;
+            let (mut send, _driver) = test_h2_client(&root, addr).await;
+            let request = http::Request::builder()
+                .method("CONNECT")
+                .uri("https://upstream.test/ws")
+                .extension(h2::ext::Protocol::from_static("websocket"))
+                .body(())
+                .unwrap();
+            let (response, mut body_send) = send.send_request(request, false).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), expect_status);
+            match expect_length {
+                Some(length) => assert_eq!(
+                    response.headers().get("content-length").unwrap(),
+                    length
+                ),
+                None => assert!(response.headers().get("content-length").is_none()),
+            }
+            let mut recv = response.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = recv.data().await {
+                let chunk = chunk.unwrap();
+                let _ = recv.flow_control().release_capacity(chunk.len());
+                received.extend_from_slice(&chunk);
+            }
+            assert_eq!(received.as_slice(), expect_body);
+            let _ = body_send.send_data(bytes::Bytes::new(), true);
+        }
+    }
+
     /// Kestrel treats an empty `:protocol` as absent (`StringValues.
     /// IsNullOrEmpty`), so a CONNECT that also carries `:scheme`/`:path` is a
     /// plain CONNECT with forbidden pseudo headers: stream error.
