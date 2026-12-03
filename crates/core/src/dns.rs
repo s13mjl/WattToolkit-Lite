@@ -558,6 +558,11 @@ fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration, store_empty: bool) {
         for k in expired {
             table.remove(&k);
         }
+        // The cap is a hard bound: with every entry still fresh the new answer
+        // is simply not cached.
+        if table.len() >= CACHE_MAX_ENTRIES {
+            return;
+        }
     }
     table.insert(key, (ips.to_vec(), Instant::now(), ttl));
 }
@@ -1205,21 +1210,24 @@ async fn race_doh(host: &str, skip: &str, qtype: QType, use_cache: bool) -> Vec<
     // (10 endpoints x 5s timeout each, awaited sequentially).
     let timeout = Duration::from_secs(5);
     tokio::time::timeout(timeout, async {
-        let mut tasks = Vec::new();
+        // First non-empty answer wins; awaiting the handles in spawn order
+        // would let one slow endpoint burn the whole budget.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<IpAddr>>(doh_addresses().len().max(1));
         for addr in doh_addresses() {
             if addr == skip {
                 continue;
             }
             let host = host.to_string();
-            tasks.push(tokio::spawn(async move {
-                resolve_doh_typed(&host, addr, qtype, use_cache).await
-            }));
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let ips = resolve_doh_typed(&host, addr, qtype, use_cache).await;
+                let _ = tx.send(ips).await;
+            });
         }
-        for t in tasks {
-            if let Ok(ips) = t.await {
-                if !ips.is_empty() {
-                    return ips;
-                }
+        drop(tx);
+        while let Some(ips) = rx.recv().await {
+            if !ips.is_empty() {
+                return ips;
             }
         }
         Vec::new()
@@ -1896,7 +1904,8 @@ fn dns_query_tcp_once(
     let mut packet = Vec::with_capacity(query.len() + 2);
     packet.extend_from_slice(&(query.len() as u16).to_be_bytes());
     packet.extend_from_slice(query);
-    let mut sock = TcpStream::connect((server, 53)).map_err(io_attempt_error)?;
+    let addr = std::net::SocketAddr::new(server, 53);
+    let mut sock = TcpStream::connect_timeout(&addr, timeout).map_err(io_attempt_error)?;
     let _ = sock.set_read_timeout(Some(timeout));
     let _ = sock.set_write_timeout(Some(timeout));
     sock.write_all(&packet).map_err(io_attempt_error)?;
