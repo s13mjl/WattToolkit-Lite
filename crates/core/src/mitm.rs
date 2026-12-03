@@ -7057,6 +7057,45 @@ mod tests {
         assert_eq!(&body, b"hello");
     }
 
+    /// An unreachable origin never sees the body read, so the interim 100 is
+    /// never produced: the client goes straight to the final forwarder answer.
+    #[tokio::test]
+    async fn an_h2_expect_request_gets_no_100_when_the_origin_is_unreachable() {
+        let root = crate::cert::test_root();
+        let agent = test_agent(None).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, 9).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("https://127.0.0.1:9/upload")
+            .header("expect", "100-continue")
+            .header("content-length", "5")
+            .body(())
+            .unwrap();
+        let (mut response_fut, _body_send) = send.send_request(request, false).unwrap();
+        let informational = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| response_fut.poll_informational(cx)),
+        )
+        .await
+        .expect("the response never arrived");
+        assert!(
+            informational.is_none(),
+            "an unreachable origin must not produce a 100"
+        );
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 502);
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert!(!data.is_empty());
+    }
+
     /// A `Content-Length: 0` does not make an h2 request bodyless: Kestrel's
     /// `CanHaveBody` is `!body.IsEmpty`, i.e. the END_STREAM has not arrived,
     /// so YARP still reads the body and the continue is produced.
