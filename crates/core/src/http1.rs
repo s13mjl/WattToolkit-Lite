@@ -3759,14 +3759,27 @@ fn invalid_header_value_char(value: &str) -> Option<char> {
         .find(|c| matches!(*c as u32, 0x00..=0x08 | 0x0a..=0x1f | 0x7f))
 }
 
-/// A known response header whose value carries a character Kestrel would
-/// reject when YARP copies the headers (`ValidateHeaderValueCharacters`;
+/// The rejection YARP's header copy raises, in header order: a known
+/// header's value validation (`ValidateHeaderValueCharacters`;
 /// `InvalidAsciiOrControlChar` reads "Invalid non-ASCII or control
-/// character in header: {character}"). Unknown names are written verbatim
-/// by Kestrel (`CopyExtraHeaders*`), so only names in this program's
-/// canonical table are checked.
-pub fn invalid_known_header_value(head: &ResponseHead) -> Option<String> {
+/// character in header: {character}") or the Content-Length setter's
+/// parse over the values seen so far, whichever the origin listed first.
+/// Unknown names are written verbatim by Kestrel (`CopyExtraHeaders*`), so
+/// only names in this program's canonical table are checked.
+pub fn response_head_rejection(head: &ResponseHead) -> Option<String> {
+    let mut content_lengths: Vec<&str> = Vec::new();
     for (name, value) in &head.headers {
+        if name.eq_ignore_ascii_case("Content-Length") {
+            content_lengths.push(value.as_str());
+            let joined = content_lengths.join(",");
+            let digits = !joined.is_empty() && joined.bytes().all(|b| b.is_ascii_digit());
+            if !(content_lengths.len() == 1 && digits && joined.parse::<i64>().is_ok()) {
+                return Some(format!(
+                    "Invalid Content-Length: \"{joined}\". Value must be a positive integral number."
+                ));
+            }
+            continue;
+        }
         if canonical_header_name(name).is_none() {
             continue;
         }
@@ -6887,13 +6900,13 @@ mod tests {
     fn a_known_header_with_a_control_character_is_rejected_like_kestrel() {
         let bad = response_head(200, &[("Content-Type", "text/plain\u{7}")]);
         assert_eq!(
-            invalid_known_header_value(&bad).as_deref(),
+            response_head_rejection(&bad).as_deref(),
             Some("Invalid non-ASCII or control character in header: 0x0007")
         );
         let unknown = response_head(200, &[("X-Custom", "text\u{7}")]);
-        assert_eq!(invalid_known_header_value(&unknown), None);
+        assert_eq!(response_head_rejection(&unknown), None);
         let tabbed = response_head(200, &[("Content-Type", "text\tplain")]);
-        assert_eq!(invalid_known_header_value(&tabbed), None);
+        assert_eq!(response_head_rejection(&tabbed), None);
     }
 
     /// Kestrel sends no interim 100 when there is nothing to read.

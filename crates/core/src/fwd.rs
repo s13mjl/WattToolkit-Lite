@@ -6378,9 +6378,7 @@ where
         }
         Err(http1::HeadError::Malformed) => return Ok(TransmitOutcome::NoResponse),
     };
-    if let Some(message) =
-        http1::invalid_content_length(&head).or_else(|| http1::invalid_known_header_value(&head))
-    {
+    if let Some(message) = http1::response_head_rejection(&head) {
         // YARP copies the headers into Kestrel, whose Content-Length setter
         // rejects duplicate or non-numeric values with a 502 before the
         // response starts.
