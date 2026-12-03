@@ -322,16 +322,11 @@ impl CertificateManager {
             r"Get-ChildItem Cert:\LocalMachine\Root | Where-Object {{ $_.Subject -like 'CN=*{name}*' }} | ForEach-Object {{ Remove-Item $_.PSPath -Force }}",
             name = ROOT_CERT_NAME
         );
-        let out = std::process::Command::new("powershell")
+        // `SharedRemoveTrustedRootCertificate` swallows removal failures (it
+        // logs and continues); the store probe below decides.
+        let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "remove failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+            .output();
         if SystemTime::now() < rc.not_after && store_has_cert(&rc.der) {
             self.trusted.store(1, Ordering::Relaxed);
             return Err("certificate is still installed".to_string());
