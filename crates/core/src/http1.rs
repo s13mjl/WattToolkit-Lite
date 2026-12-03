@@ -3293,13 +3293,17 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
 async fn read_trailer_line<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     remaining: usize,
-) -> Result<(Vec<u8>, usize), ()> {
+) -> Result<(Vec<u8>, usize), BodyRelayFailure> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     let mut cost = 0usize;
     loop {
-        if read_body(reader, &mut byte).await? == 0 {
-            return Err(());
+        if read_body(reader, &mut byte)
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?
+            == 0
+        {
+            return Err(BodyRelayFailure::PrematureEof);
         }
         cost += 1;
         if byte[0] == b'\n' {
@@ -3310,7 +3314,7 @@ async fn read_trailer_line<R: AsyncReadExt + Unpin>(
         }
         line.push(byte[0]);
         if cost >= remaining {
-            return Err(());
+            return Err(BodyRelayFailure::HeaderBudgetExceeded);
         }
     }
 }
@@ -3325,14 +3329,14 @@ async fn read_trailer_line<R: AsyncReadExt + Unpin>(
 async fn read_trailer_section<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     budget: usize,
-) -> Result<Vec<(String, String)>, ()> {
+) -> Result<Vec<(String, String)>, BodyRelayFailure> {
     let mut remaining = budget;
     let mut fields: Vec<(String, String)> = Vec::new();
     let mut pending: Option<(String, String)> = None;
     loop {
         let (line, cost) = read_trailer_line(reader, remaining).await?;
         if cost > remaining {
-            return Err(());
+            return Err(BodyRelayFailure::HeaderBudgetExceeded);
         }
         remaining -= cost;
         if line.is_empty() {
@@ -3346,7 +3350,9 @@ async fn read_trailer_section<R: AsyncReadExt + Unpin>(
             // scanning; the continuation keeps its own leading OWS. With no
             // field to continue the line has an invalid name.
             let Some((_, value)) = pending.as_mut() else {
-                return Err(());
+                return Err(BodyRelayFailure::InvalidHeaderName(
+                    String::from_utf8_lossy(&line).to_string(),
+                ));
             };
             value.push_str("  ");
             value.push_str(&String::from_utf8_lossy(&line));
@@ -3358,13 +3364,19 @@ async fn read_trailer_section<R: AsyncReadExt + Unpin>(
         // `AddResponseHeader`: a line without a colon is an invalid header
         // line; the name drops trailing spaces (tabs stay and fail the token
         // check), the value is stored unvalidated.
-        let colon = line.iter().position(|&b| b == b':').ok_or(())?;
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err(BodyRelayFailure::InvalidHeaderName(
+                String::from_utf8_lossy(&line).to_string(),
+            ));
+        };
         let mut name = &line[..colon];
         while name.last() == Some(&b' ') {
             name = &name[..name.len() - 1];
         }
         if name.is_empty() || !name.iter().all(|&b| is_token_byte(b)) {
-            return Err(());
+            return Err(BodyRelayFailure::InvalidHeaderName(
+                String::from_utf8_lossy(name).to_string(),
+            ));
         }
         pending = Some((
             String::from_utf8_lossy(name).into_owned(),
@@ -3406,11 +3418,9 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
         if size == 0 {
             // The trailer section continues the response's header budget; it
             // is always parsed and validated, delivered only when the caller
-            // has a writable trailer feature (the h2 downstream). A truncated
-            // or invalid section surfaces as the generic premature end.
-            let fields = read_trailer_section(reader, trailer_budget)
-                .await
-                .map_err(|_| BodyRelayFailure::PrematureEof)?;
+            // has a writable trailer feature (the h2 downstream). Its failure
+            // classes carry their own messages.
+            let fields = read_trailer_section(reader, trailer_budget).await?;
             if emit_trailers {
                 write_body(writer, b"0\r\n")
                     .await
@@ -3485,9 +3495,7 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
             // header budget; it is validated even when nobody receives it.
             // Values decode through the UTF-8 selector (lossy), names are
             // validated like .NET's trailer parser.
-            let fields = read_trailer_section(reader, trailer_budget)
-                .await
-                .map_err(|_| BodyRelayFailure::PrematureEof)?;
+            let fields = read_trailer_section(reader, trailer_budget).await?;
             if let Some(sink) = trailers.as_deref_mut() {
                 sink.extend(fields);
             }
@@ -3657,6 +3665,12 @@ pub(crate) enum BodyRelayFailure {
     /// `Content-Length` bytes were still owed when the stream ended
     /// (`net_http_invalid_response_premature_eof` with the shortfall count).
     LengthShortfall(u64),
+    /// The trailer section outgrew the response's header budget
+    /// (`net_http_response_headers_exceeded_length`).
+    HeaderBudgetExceeded,
+    /// A trailer line the parser rejects (`net_http_invalid_response_header_name`
+    /// with the offending text).
+    InvalidHeaderName(String),
     /// The copy was canceled (client write failure or the idle timeout); the
     /// connection is already gone and nothing is appended.
     Canceled,
@@ -3678,6 +3692,13 @@ impl BodyRelayFailure {
             BodyRelayFailure::LengthShortfall(expected) => format!(
                 "The response ended prematurely, with at least {expected} additional bytes expected."
             ),
+            BodyRelayFailure::HeaderBudgetExceeded => format!(
+                "The response headers length exceeded the set limit of {} bytes.",
+                MAX_RESPONSE_HEADERS_LENGTH
+            ),
+            BodyRelayFailure::InvalidHeaderName(text) => {
+                format!("The response contains an invalid header name: '{text}'.")
+            }
             BodyRelayFailure::Canceled => String::new(),
         }
     }
@@ -5401,6 +5422,43 @@ mod tests {
             "ResponseBody:The response ended prematurely, with at least 2 additional bytes expected.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.contains("3\r\nhel\r\n"), "{text}");
+        assert!(text.ends_with(&expected), "{text}");
+    }
+
+    /// Trailer-section failures carry their own texts: the header budget and
+    /// invalid header names.
+    #[tokio::test]
+    async fn a_bad_trailer_section_appends_its_message() {
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        // The fixture head charged no wire bytes, so the whole 64 KiB budget
+        // remains for the trailer section.
+        let mut body = Vec::new();
+        body.extend_from_slice(b"0\r\n");
+        body.extend(std::iter::repeat(b'a').take(70000));
+        let mut reader = body.as_slice();
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        let suffix =
+            "ResponseBody:The response headers length exceeded the set limit of 65536 bytes.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(text.ends_with(&expected), "{text}");
+
+        // An invalid trailer name (a space) is the parser's own text.
+        let mut reader: &[u8] = b"0\r\nbad name: x\r\n\r\n";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        let suffix = "ResponseBody:The response contains an invalid header name: 'bad name'.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
     }
 
