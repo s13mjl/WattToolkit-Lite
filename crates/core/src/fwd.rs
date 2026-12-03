@@ -4281,6 +4281,33 @@ mod tests {
         fake.await.unwrap();
     }
 
+    /// A truncated chunked origin body cannot change the started status: the
+    /// client gets what arrived plus `HandleErrorAsync`'s text as one more
+    /// chunk and a clean terminator.
+    #[tokio::test]
+    async fn a_truncated_chunked_upstream_gets_the_responsebody_text() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let target = format!("http://127.0.0.1:{upstream_port}/x");
+        let answer = proxy_response(false, false, false, Vec::new(), &target).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        let suffix = "ResponseBody:The response ended prematurely.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(answer.contains("5\r\nhello\r\n"), "{answer}");
+        assert!(answer.ends_with(&expected), "{answer}");
+        fake.await.unwrap();
+    }
+
     /// Kestrel's `RejectInvalidHeaderForNonBodyResponse` on the plain-forward
     /// leg: a 204 carrying a nonzero `Content-Length` never reaches the client;
     /// YARP's `ResponseBody` 502 with the exception text answers instead.
