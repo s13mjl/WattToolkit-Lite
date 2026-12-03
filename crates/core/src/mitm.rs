@@ -794,6 +794,56 @@ async fn handle_h2_request(
         }
         return Ok(());
     }
+    // The destination header copy is protocol-independent: invalid framing
+    // values and Kestrel's non-body Content-Length rules fail before any
+    // response bytes reach the client, so the h2 stream answers with YARP's
+    // forwarder error instead of the origin head. The layering matches the h1
+    // leg: `ResponseHeaders` and `ResponseBody` keep their 502, while a HEAD
+    // answer to a nonzero non-body length completes without a body first and
+    // Kestrel swaps in its own 500.
+    let head_request = req.method.eq_ignore_ascii_case("HEAD");
+    if let Some(message) = http1::response_head_rejection(&head) {
+        if let Some(handle) = task.take() {
+            handle.abort();
+        }
+        rt.send_log(format!(
+            "[MITM:h2] response head rejected for {host}: {message}"
+        ));
+        let _ = send_h2_forwarder_error(
+            &mut respond,
+            502,
+            http1::ForwarderError::ResponseHeaders,
+            &message,
+            head_request,
+        )
+        .await;
+        return Ok(());
+    }
+    let nonzero_on_205 = http1::nonzero_content_length_on_205(&head);
+    let nonzero_on_no_body = http1::nonzero_content_length_on_1xx_or_204(&head);
+    if nonzero_on_205 || nonzero_on_no_body {
+        if let Some(handle) = task.take() {
+            handle.abort();
+        }
+        let message = if nonzero_on_205 {
+            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE.to_string()
+        } else {
+            http1::header_not_allowed_on_response_message("Content-Length", head.status)
+        };
+        rt.send_log(format!(
+            "[MITM:h2] response head rejected for {host}: {message}"
+        ));
+        let status = if head_request { 500 } else { 502 };
+        let _ = send_h2_forwarder_error(
+            &mut respond,
+            status,
+            http1::ForwarderError::ResponseBody,
+            &message,
+            head_request,
+        )
+        .await;
+        return Ok(());
+    }
     let interesting: Vec<String> = head
         .headers
         .iter()
@@ -1155,6 +1205,38 @@ async fn send_h2_bytes(
         }
         offset += take;
     }
+    Ok(())
+}
+
+/// YARP's `HandleErrorAsync` answer on an h2 stream: a `{error}:{message}`
+/// body written through Kestrel's h2 output (no `Content-Length`, no transfer
+/// coding), and a bodyless response when the request was a HEAD.
+async fn send_h2_forwarder_error(
+    respond: &mut h2::server::SendResponse<bytes::Bytes>,
+    status: u16,
+    error: http1::ForwarderError,
+    message: &str,
+    head_request: bool,
+) -> Result<(), String> {
+    let response = http::Response::builder()
+        .status(status)
+        .header("date", http1::http_date_now())
+        .body(())
+        .map_err(|e| e.to_string())?;
+    if head_request {
+        respond
+            .send_response(response, true)
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let mut send = respond
+        .send_response(response, false)
+        .map_err(|e| e.to_string())?;
+    send.send_data(
+        bytes::Bytes::from(format!("{error}:{message}").into_bytes()),
+        true,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -7163,6 +7245,90 @@ mod tests {
         assert!(body.data().await.is_none());
         let head = seen.await.unwrap();
         assert!(head.to_ascii_lowercase().contains("get /data"), "{head}");
+    }
+
+    /// The destination header copy rejects Kestrel's non-body lengths before
+    /// the h2 stream sees them: a nonzero `Content-Length` on 1xx/204 and on
+    /// 205 answers 502 with `HandleErrorAsync`'s text (500, bodyless, for a
+    /// HEAD request that completed without a body first).
+    #[tokio::test]
+    async fn an_h2_non_body_content_length_is_rejected_like_kestrel() {
+        let text_204 =
+            "ResponseBody:Setting the header Content-Length is not allowed on responses with status code 204.";
+        for (status_line, method, expect_status, expect_body) in [
+            (
+                "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+                "GET",
+                502u16,
+                Some(text_204),
+            ),
+            (
+                "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+                "HEAD",
+                500,
+                None,
+            ),
+            (
+                "HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+                "GET",
+                502,
+                Some(
+                    "ResponseBody:Responses with status code 205 cannot have a non-zero Content-Length value.",
+                ),
+            ),
+            (
+                "HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+                "HEAD",
+                500,
+                None,
+            ),
+        ] {
+            let root = crate::cert::test_root();
+            let (up_addr, _seen) = test_tls_upstream_raw(status_line.as_bytes()).await;
+            let agent = test_agent(Some(up_addr)).await;
+            let (rt, _log_rx) =
+                test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+            let addr = test_mitm_listener(rt, up_addr.port()).await;
+
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+                .unwrap();
+            let mut cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"h2".to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let tls = connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from("upstream.test").unwrap(),
+                    tcp,
+                )
+                .await
+                .unwrap();
+            let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let request = http::Request::builder()
+                .method(method)
+                .uri("https://upstream.test/status")
+                .body(())
+                .unwrap();
+            let (response_fut, _body_send) = send.send_request(request, true).unwrap();
+            let response = response_fut.await.unwrap();
+            assert_eq!(response.status(), expect_status, "{method} {status_line:?}");
+            let mut body = response.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                received.extend_from_slice(&chunk.unwrap());
+            }
+            match expect_body {
+                Some(text) => assert_eq!(String::from_utf8_lossy(&received), text),
+                None => assert!(received.is_empty(), "{method} {status_line:?}"),
+            }
+        }
     }
 
     /// `finish_response` blames a body stall on the side the copy waited for
