@@ -1550,13 +1550,107 @@ async fn doh_probe_text(host: &str, doh_address: &str) -> Result<String, String>
     body
 }
 
-/// Whether a JSON answer carries at least one address - the probe's own
-/// validity test (`GetValidDNSAsync` treats an empty address list as invalid).
+/// The probe's JSON acceptance (its validity test: `GetValidDNSAsync` treats an
+/// empty address list as invalid), mirroring `DnsQueryJsonResponse` with its
+/// converter chain quirk for quirk:
+///
+/// - the document must deserialize: a non-object root, a non-array `Answer`, a
+///   non-integer `Status`/`type`/`TTL`, a non-boolean flag or a mismatched
+///   property kind fails the whole probe (`GetValidDNSAsync`'s catch);
+/// - non-object answer elements, elements without a numeric `type` and types
+///   other than A/AAAA/CNAME deserialize to null and are skipped;
+/// - A/AAAA need a string `data` that parses as an IP - but a blank string, a
+///   non-string/non-array value, a byte array of any length or a missing/null
+///   `data` yields a null address that still occupies a list slot, and only the
+///   slot count is checked;
+/// - CNAME merely needs `data` to be a string when present.
+///
+/// The original takes every A/AAAA unchanged regardless of the queried type
+/// and never looks at `Status`.
 fn doh_json_answered(text: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return false;
     };
-    !parse_doh_json_addresses(&value).is_empty()
+    let Some(root) = value.as_object() else {
+        return false;
+    };
+    fn integer(value: Option<&Value>) -> Option<Option<i64>> {
+        match value {
+            None => Some(None),
+            Some(Value::Number(n)) => n.as_i64().map(Some),
+            Some(_) => None,
+        }
+    }
+    fn string_ok(value: Option<&Value>) -> bool {
+        matches!(value, None | Some(Value::Null) | Some(Value::String(_)))
+    }
+    // `Status` is an int (with the flags as bools); a mismatched kind fails
+    // the deserialization.
+    match integer(root.get("Status")) {
+        Some(Some(status)) if i32::try_from(status).is_ok() => {}
+        Some(None) => {}
+        _ => return false,
+    }
+    for flag in ["TC", "RD", "RA", "AD", "CD"] {
+        match root.get(flag) {
+            None | Some(Value::Bool(_)) => {}
+            Some(_) => return false,
+        }
+    }
+    let Some(items) = root.get("Answer").and_then(|a| a.as_array()) else {
+        return false;
+    };
+    let mut slots = 0usize;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(ty) = obj.get("type").and_then(|t| t.as_i64()) else {
+            if obj.get("type").is_none() {
+                continue;
+            }
+            return false;
+        };
+        if integer(obj.get("TTL")).is_none() {
+            return false;
+        }
+        if !string_ok(obj.get("name")) {
+            return false;
+        }
+        match ty {
+            1 | 28 => {
+                match obj.get("data") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(s)) if s.trim().is_empty() => {}
+                    Some(Value::String(s)) => {
+                        if s.parse::<IpAddr>().is_err() {
+                            return false;
+                        }
+                    }
+                    Some(Value::Array(bytes)) => {
+                        for b in bytes {
+                            if let Value::Number(n) = b {
+                                let Some(i) = n.as_i64() else {
+                                    return false;
+                                };
+                                if i32::try_from(i).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+                slots += 1;
+            }
+            5 => match obj.get("data") {
+                None | Some(Value::Null) | Some(Value::String(_)) => {}
+                Some(_) => return false,
+            },
+            _ => {}
+        }
+    }
+    slots > 0
 }
 
 async fn doh_probe(host: &str, doh_address: &str) -> bool {
@@ -1564,26 +1658,6 @@ async fn doh_probe(host: &str, doh_address: &str) -> bool {
         Ok(text) => doh_json_answered(&text),
         Err(_) => false,
     }
-}
-
-/// Addresses in a JSON API response (`DnsQueryJsonResponse.GetAddresses`):
-/// every A and AAAA answer regardless of the requested type - the original
-/// does not filter by it and does not look at `Status` here.
-fn parse_doh_json_addresses(v: &Value) -> Vec<IpAddr> {
-    v.get("Answer")
-        .and_then(|a| a.as_array())
-        .map(|answers| {
-            answers
-                .iter()
-                .filter(|a| matches!(a.get("type").and_then(|t| t.as_i64()), Some(1 | 28)))
-                .filter_map(|a| {
-                    a.get("data")
-                        .and_then(|d| d.as_str())
-                        .and_then(|d| d.parse::<IpAddr>().ok())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Resolve via plain UDP DNS query (or system resolver when no server).
@@ -2853,21 +2927,34 @@ mod tests {
     }
 
     /// 测速探针走 JSON API：`DnsQueryJsonResponse.GetAddresses` 收下答案区
-    /// 所有 A/AAAA（不按所查询类型过滤），也不看 `Status`。
+    /// 所有 A/AAAA（不按所查询类型过滤），也不看 `Status`；任何反序列化失败
+    /// 都会让整个探针无效。
     #[test]
     fn the_json_probe_takes_every_address_family() {
-        let v: Value = serde_json::from_str(
+        assert!(doh_json_answered(
             r#"{"Status":0,"Answer":[
                 {"name":"a.test","type":1,"TTL":300,"data":"1.2.3.4"},
-                {"name":"a.test","type":28,"TTL":10,"data":"::1"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            parse_doh_json_addresses(&v),
-            vec![IpAddr::from([1, 2, 3, 4]), "::1".parse::<IpAddr>().unwrap()]
-        );
-        let no_answer: Value = serde_json::from_str(r#"{"Status":2}"#).unwrap();
-        assert!(parse_doh_json_addresses(&no_answer).is_empty());
+                {"name":"a.test","type":28,"TTL":10,"data":"::1"}]}"#
+        ));
+        assert!(!doh_json_answered(r#"{"Status":2}"#));
+        // CNAME-only (or any non-A/AAAA type) leaves no address slot.
+        assert!(!doh_json_answered(
+            r#"{"Status":0,"Answer":[{"name":"a.test","type":5,"TTL":60,"data":"b.test."}]}"#
+        ));
+        // Any A/AAAA slot counts, even when the address degrades to null.
+        assert!(doh_json_answered(
+            r#"{"Status":0,"Answer":[{"name":"a.test","type":1,"TTL":300,"data":""}]}"#
+        ));
+        assert!(doh_json_answered(
+            r#"{"Status":0,"Answer":[{"name":"a.test","type":28,"TTL":1,"data":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]}]}"#
+        ));
+        // A bad address string or a bad type fails the whole deserialization.
+        assert!(!doh_json_answered(
+            r#"{"Status":0,"Answer":[{"name":"a.test","type":1,"TTL":300,"data":"not-an-ip"}]}"#
+        ));
+        assert!(!doh_json_answered(
+            r#"{"Status":0,"Answer":[{"name":"a.test","type":"A","TTL":300,"data":"1.2.3.4"}]}"#
+        ));
     }
 
     /// 进程内日志捕获：“DoH 全失败回落明文时必须打 warn”这条要求的可验证出口。
