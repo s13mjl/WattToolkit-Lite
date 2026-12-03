@@ -173,6 +173,7 @@ fn proxy_bind_ip(configured: &str) -> IpAddr {
 async fn run_http_redirect_on(
     listener: tokio::net::TcpListener,
     domains: Arc<RwLock<Vec<String>>>,
+    log_tx: tokio::sync::mpsc::UnboundedSender<String>,
 ) {
     loop {
         let (mut tcp, _) = match listener.accept().await {
@@ -180,6 +181,7 @@ async fn run_http_redirect_on(
             Err(_) => break,
         };
         let domains = domains.clone();
+        let log_tx = log_tx.clone();
         tokio::spawn(async move {
             loop {
                 // Kestrel parses this listener's requests (the original binds it
@@ -190,6 +192,7 @@ async fn run_http_redirect_on(
                 else {
                     break;
                 };
+                let started = std::time::Instant::now();
                 let client_close = crate::http1::request_forces_close(&req, http10);
                 // HTTP/1.1 requires a Host (validated above); HTTP/1.0 without
                 // one has no name to redirect, so the connection closes silently
@@ -238,6 +241,20 @@ async fn run_http_redirect_on(
                 };
                 if tcp.write_all(response.as_bytes()).await.is_err() {
                     break;
+                }
+                // `RequestLoggingMiddleware` wraps the reverse middleware: the
+                // accelerated 302 is its answer and gets the standard line; the
+                // plain 404 stands in for the pipeline falling through past
+                // `DisableRequestLogging`, so it stays unlogged like the original.
+                if accelerated {
+                    let _ = log_tx.send(crate::fwd::request_log_line(
+                        &req.method,
+                        "http",
+                        req.header("Host").unwrap_or(hostname.as_str()),
+                        &req.path,
+                        302,
+                        started.elapsed(),
+                    ));
                 }
                 if client_close {
                     break;
@@ -960,8 +977,9 @@ impl ProxyManager {
                         Ok((listener, port)) => {
                             self.start_tcp_redirect(80u16, port);
                             let domains = domains_arc.clone();
+                            let redirect_log = log_tx.clone();
                             redirect_task = Some(tokio::spawn(async move {
-                                run_http_redirect_on(listener, domains).await
+                                run_http_redirect_on(listener, domains, redirect_log).await
                             }));
                         }
                         Err(e) => log::warn!(

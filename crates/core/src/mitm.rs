@@ -2462,6 +2462,17 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
                     let _ = write_half.write_all(b"\r\n0\r\n\r\n").await;
                 }
             }
+            // `RequestLoggingMiddleware` wraps the reverse middleware, so its
+            // finally block narrates the guard's own 500 like any other answer
+            // the middleware produced.
+            rt.send_log(crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                500,
+                started.elapsed(),
+            ));
             // The refusal did not read the request body; drain a streamed body
             // so the connection can serve the next request (a close-delimited 500
             // on HTTP/1.0 cannot keep it alive).

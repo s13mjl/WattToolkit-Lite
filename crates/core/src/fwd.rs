@@ -5367,6 +5367,17 @@ async fn handle_http_body(
                         .map_err(|e| e.to_string())?;
                 }
             }
+            // `RequestLoggingMiddleware` wraps the reverse middleware, so its
+            // finally block narrates the guard's own 500 like any other answer
+            // the middleware produced (the PAC answer runs earlier, unlogged).
+            rt.send_log(request_log_line(
+                &req2.method,
+                "http",
+                req2.header("Host").unwrap_or(req_host.as_str()),
+                &req2.path,
+                500,
+                started.elapsed(),
+            ));
             // The guarded answer did not read the request body; drain it so the
             // connection can serve the next request (a close-delimited 500 on
             // HTTP/1.0 cannot keep it alive).
