@@ -308,15 +308,13 @@ impl CertificateManager {
     }
 
     /// Remove our root certificate from the LocalMachine Root store (needs admin).
-    /// `DeleteRootCertificate`: only when the store really no longer holds the
-    /// certificate are the in-memory root and both files dropped, so the next setup
-    /// generates a fresh key; a certificate still present is a failure.
+    /// `DeleteRootCertificate`: with no root loaded the original returns true
+    /// without touching the store or the files; otherwise only when the store
+    /// really no longer holds the certificate are the in-memory root and both
+    /// files dropped, so the next setup generates a fresh key - a certificate
+    /// still present is a failure.
     pub fn remove(&self) -> Result<String, String> {
         let Some(rc) = self.load() else {
-            // Nothing usable in memory: drop whatever is on disk so the next
-            // setup regenerates, and forget the cached trust verdict.
-            let _ = std::fs::remove_file(cer_path());
-            let _ = std::fs::remove_file(key_path());
             self.trusted.store(2, Ordering::Relaxed);
             return Ok("removed".to_string());
         };
