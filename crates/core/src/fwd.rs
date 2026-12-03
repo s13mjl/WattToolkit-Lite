@@ -429,13 +429,6 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
 /// to the upstream (the original `HttpProxyMiddleware → UseTls →
 /// TunnelMiddleware` chain).
 async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Result<(), String> {
-    let (host, port) = match parse_host_port(target) {
-        Some(v) => v,
-        None => {
-            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-            return Ok(());
-        }
-    };
     // Answer the CONNECT immediately, exactly like the original
     // HttpProxyMiddleware does (`AdvanceTo(consumed)` then write 200) before
     // TunnelMiddleware connects upstream. Connecting first would leave the
@@ -445,6 +438,14 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
     tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| e.to_string())?;
+    let (host, port) = match parse_host_port(target) {
+        Some(v) => v,
+        None => {
+            // TunnelMiddleware reads `HostString.Host` only after the 200;
+            // an unparsable target throws there and the tunnel closes silently.
+            return Ok(());
+        }
+    };
     // `0x16 0x03` is the TLS handshake record the original `TlsInvadeMiddleware`
     // looks for: such a connection is decrypted here instead of tunnelled, which
     // is what gives the upstream SNI control, upstream certificate verification

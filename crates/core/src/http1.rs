@@ -234,47 +234,59 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let mut line_len = 0usize;
     let mut headers_seen = 0usize;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, stream.read(&mut byte)).await {
-            Err(_) if head_started => {
-                write_reject(stream, "408 Request Timeout").await;
-                return None;
+        if reject == HeadReject::ProxyBare {
+            // `HttpProxyMiddleware` reads the head itself, before Kestrel's
+            // request timers exist: a stalled or idle first request is never
+            // answered with 408 - only incoming bytes or the client closing
+            // end it.
+            match stream.read(&mut byte).await {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
             }
-            // The idle keep-alive window elapsed before a request began: Kestrel
-            // closes such a connection without answering it.
-            Err(_) => return None,
-            Ok(Ok(0)) | Ok(Err(_)) => return None,
-            Ok(Ok(_)) => {
-                if !head_started {
-                    head_started = true;
-                    deadline = tokio::time::Instant::now() + REQUEST_HEADERS_TIMEOUT;
+        } else {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, stream.read(&mut byte)).await {
+                Err(_) if head_started => {
+                    write_reject(stream, "408 Request Timeout").await;
+                    return None;
                 }
-                buf.push(byte[0]);
-                if !line_complete {
-                    if buf.ends_with(b"\n") {
-                        line_complete = true;
-                        line_len = buf.len();
-                        if line_len > MAX_REQUEST_LINE_SIZE {
-                            write_reject(stream, "414 URI Too Long").await;
-                            return None;
-                        }
-                    } else if buf.len() > MAX_REQUEST_LINE_SIZE {
+                // The idle keep-alive window elapsed before a request began:
+                // Kestrel closes such a connection without answering it.
+                Err(_) => return None,
+                Ok(Ok(0)) | Ok(Err(_)) => return None,
+                Ok(Ok(_)) => {}
+            }
+        }
+        {
+            if !head_started {
+                head_started = true;
+                deadline = tokio::time::Instant::now() + REQUEST_HEADERS_TIMEOUT;
+            }
+            buf.push(byte[0]);
+            if !line_complete {
+                if buf.ends_with(b"\n") {
+                    line_complete = true;
+                    line_len = buf.len();
+                    if line_len > MAX_REQUEST_LINE_SIZE {
                         write_reject(stream, "414 URI Too Long").await;
                         return None;
                     }
-                } else if head_is_complete(&buf) {
-                    break;
-                } else if buf.ends_with(b"\n") {
-                    headers_seen += 1;
-                    if headers_seen > MAX_REQUEST_HEADER_COUNT {
-                        write_reject(stream, "431 Request Header Fields Too Large").await;
-                        return None;
-                    }
+                } else if buf.len() > MAX_REQUEST_LINE_SIZE {
+                    write_reject(stream, "414 URI Too Long").await;
+                    return None;
                 }
-                if line_complete && buf.len() - line_len > MAX_REQUEST_HEADERS_TOTAL_SIZE {
+            } else if head_is_complete(&buf) {
+                break;
+            } else if buf.ends_with(b"\n") {
+                headers_seen += 1;
+                if headers_seen > MAX_REQUEST_HEADER_COUNT {
                     write_reject(stream, "431 Request Header Fields Too Large").await;
                     return None;
                 }
+            }
+            if line_complete && buf.len() - line_len > MAX_REQUEST_HEADERS_TOTAL_SIZE {
+                write_reject(stream, "431 Request Header Fields Too Large").await;
+                return None;
             }
         }
     }
@@ -336,19 +348,27 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // `:.-[]@A-Za-z0-9`; anything else is a parse-time 400) and only then
     // requires the method to be CONNECT (405 with `Allow: CONNECT`).
     if target != b"*" && !target.starts_with(b"/") && !starts_with_http_scheme(target) {
-        let authority_ok = target.iter().all(|&b| {
-            matches!(
-                b,
-                b':' | b'.' | b'-' | b'[' | b']' | b'@' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-            )
-        });
-        if !authority_ok {
-            reject_parse(stream, reject, "400 Bad Request").await;
-            return None;
-        }
-        if method != "CONNECT" {
-            write_reject_allow(stream, "405 Method Not Allowed", "CONNECT").await;
-            return None;
+        // The proxy port's pre-parser consumes a CONNECT before Kestrel can
+        // validate it (`HttpProxyMiddleware` only wraps the target in a
+        // `HostString`), so even an invalid authority still earns the 200 and
+        // fails at dial time. Every other shape reaches Kestrel, which applies
+        // the authority character set first (400) and then the method (405),
+        // both with the pipeline's headers.
+        if !(reject == HeadReject::ProxyBare && method == "CONNECT") {
+            let authority_ok = target.iter().all(|&b| {
+                matches!(
+                    b,
+                    b':' | b'.' | b'-' | b'[' | b']' | b'@' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+                )
+            });
+            if !authority_ok {
+                write_reject(stream, "400 Bad Request").await;
+                return None;
+            }
+            if method != "CONNECT" {
+                write_reject_allow(stream, "405 Method Not Allowed", "CONNECT").await;
+                return None;
+            }
         }
     }
     // Kestrel skips any run of spaces between the target and the version; at
@@ -474,7 +494,10 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // well. The original leaves `AllowHostHeaderOverride` off, so any other
     // mismatch is a 400; HTTP/1.0 without a Host has nothing to compare. An
     // absolute target `Uri.TryCreate` cannot parse is rejected on its own.
-    if starts_with_http_scheme(target) {
+    // The proxy port's pre-parser consumed a CONNECT before Kestrel's Host
+    // validation, so a proxy-port CONNECT with an absolute target is never
+    // compared either (its dial fails inside TunnelMiddleware instead).
+    if starts_with_http_scheme(target) && !(is_connect && reject == HeadReject::ProxyBare) {
         let target_text = String::from_utf8_lossy(target);
         let Some(authority) = absolute_target_authority(&target_text) else {
             write_reject(stream, "400 Bad Request").await;
@@ -3425,8 +3448,8 @@ fn raw_url_parts(target: &str) -> (String, Option<String>) {
     (path, query)
 }
 
-/// `GetKnownHttpScheme`: only `http://` and `https://` make a target
-/// absolute-form (`Uri` parses it), with the scheme comparison case-insensitive.
+/// `GetKnownHttpScheme`: only the literal lowercase `http://` and `https://`
+/// make a target absolute-form, exactly as Kestrel compares them.
 pub fn is_absolute_target(target: &str) -> bool {
     starts_with_http_scheme(target.as_bytes())
 }
@@ -3449,15 +3472,13 @@ pub fn absolute_target_path(target: &str) -> String {
     }
 }
 
-/// `GetKnownHttpScheme`: only `http://` and `https://` make a target
-/// absolute-form; the scheme comparison is case-insensitive like `Uri`.
+/// `GetKnownHttpScheme`: only the literal lowercase `http://` and `https://`
+/// make a target absolute-form. `Uri.TryCreate` in the proxy port's pre-parser
+/// accepts other spellings of the scheme, but Kestrel re-parses the request and
+/// compares these bytes exactly, so an `HTTP://` target lands in authority-form
+/// and fails its character set (a Kestrel 400).
 fn starts_with_http_scheme(target: &[u8]) -> bool {
-    target
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
-        || target
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    target.starts_with(b"http://") || target.starts_with(b"https://")
 }
 
 /// `GetKnownHttpScheme`: only `http://` and `https://` make a target
@@ -6869,6 +6890,82 @@ mod tests {
         assert_eq!(req.path, "foo:443");
 
         expect_400("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n").await;
+    }
+
+    /// A CONNECT whose authority fails Kestrel's character set is still a
+    /// tunnel on the proxy port: `HttpProxyMiddleware` consumes it before
+    /// Kestrel validates anything, so it passes the parser and only the dial
+    /// can fail.
+    #[tokio::test]
+    async fn a_proxy_connect_with_an_invalid_authority_is_still_a_tunnel() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT bad_host:443 HTTP/1.1\r\nHost: bad_host:443\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.path, "bad_host:443");
+    }
+
+    /// An absolute-form CONNECT is consumed by the pre-parser as well: no Host
+    /// comparison happens, the dial fails instead of a 400.
+    #[tokio::test]
+    async fn a_proxy_connect_with_an_absolute_target_skips_the_host_rule() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+        client
+            .write_all(b"CONNECT http://h/x HTTP/1.1\r\nHost: other\r\n\r\n")
+            .await
+            .unwrap();
+        let (req, _, _) = task.await.unwrap().unwrap();
+        assert_eq!(req.path, "http://h/x");
+    }
+
+    /// The same kind of target on a non-CONNECT reaches Kestrel's authority
+    /// rule and is answered with the pipeline's own 400, headers included.
+    /// `Uri.TryCreate` parses `HTTP://` as a scheme, but Kestrel compares the
+    /// bytes exactly, so that target is authority-form too.
+    #[tokio::test]
+    async fn a_proxy_authority_form_without_connect_is_a_kestrel_400() {
+        for wire in [
+            "GET bad_host:443 HTTP/1.1\r\nHost: bad_host:443\r\n\r\n",
+            "GET HTTP://h/x HTTP/1.1\r\nHost: h\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+            client.write_all(wire.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            let text = String::from_utf8_lossy(&answer);
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{wire:?}: {text}"
+            );
+            assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+            assert!(task.await.unwrap().is_none(), "{wire:?}");
+        }
+    }
+
+    /// The proxy port's first head is read before Kestrel's request timers
+    /// exist: a head that stalls is never answered with 408, only the client
+    /// closing ends it.
+    #[tokio::test]
+    async fn a_stalled_proxy_head_is_not_timed_out() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut task = tokio::spawn(async move { read_proxy_request_head(&mut server).await });
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
+                .await
+                .is_err(),
+            "the proxy port must wait for the rest of the head"
+        );
+        drop(client);
+        assert!(task.await.unwrap().is_none());
     }
 
     /// A CONNECT that reaches Kestrel's pipeline (the decrypted leg and any
