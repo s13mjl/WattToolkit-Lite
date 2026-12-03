@@ -1298,9 +1298,6 @@ const H2_HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(130);
 enum UpstreamFailure {
     Connect,
     NoResponse,
-    /// A request header name is not an RFC token: the `HttpRequestMessage`
-    /// header copy throws, reported as `RequestCreation`.
-    BadHeaderName,
     TooLarge,
     TimedOut,
     /// The activity window elapsed while reading the client body; YARP blames
@@ -3017,7 +3014,6 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
         // still be on the client stream, so the connection closes instead of
         // risking a desynchronized next request.
         Err(UpstreamFailure::NoResponse)
-        | Err(UpstreamFailure::BadHeaderName)
         | Err(UpstreamFailure::TooLarge)
         | Err(UpstreamFailure::TimedOut) => {
             !matches!(&body, BodySource::Streamed(framing) if http1::framing_has_body(Some(*framing)))
@@ -3139,11 +3135,6 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     502,
                     http1::ForwarderError::Request,
                     "An error occurred while sending the request.".to_string(),
-                ),
-                UpstreamFailure::BadHeaderName => (
-                    502,
-                    http1::ForwarderError::RequestCreation,
-                    http1::INVALID_HEADER_NAME_MESSAGE.to_string(),
                 ),
                 _ => (
                     502,

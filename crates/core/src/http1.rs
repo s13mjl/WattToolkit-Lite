@@ -1722,6 +1722,13 @@ pub(crate) const EXPECT_100_TIMEOUT: std::time::Duration = std::time::Duration::
 /// `ProduceContinueAsync` compares only the first `Expect` value, exactly
 /// `100-continue`; the header is still forwarded to the origin, whose reply
 /// decides whether the body is sent at all.
+pub(crate) fn expects_continue(req: &HttpRequest) -> bool {
+    req.headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Expect"))
+        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("100-continue"))
+}
+
 /// `FormatException` text .NET raises for a header name that is not an RFC
 /// token, when YARP copies the request headers onto the outgoing message.
 pub const INVALID_HEADER_NAME_MESSAGE: &str = "The header name format is invalid.";
@@ -1732,13 +1739,6 @@ pub fn header_names_are_tokens(headers: &[(String, String)]) -> bool {
     headers
         .iter()
         .all(|(name, _)| !name.is_empty() && name.bytes().all(is_token_byte))
-}
-
-pub(crate) fn expects_continue(req: &HttpRequest) -> bool {
-    req.headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("Expect"))
-        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("100-continue"))
 }
 
 /// Whether a request body still has bytes to send. A declared zero length and
@@ -6318,12 +6318,13 @@ mod tests {
         // HTTP/1.1 requires a Host header (an empty value is allowed).
         expect_400("GET / HTTP/1.1\r\n\r\n").await;
         expect_400("GET http://example.com/ HTTP/1.1\r\n\r\n").await;
-        // Header names are tokens, values cannot carry control bytes, obs-fold is
-        // rejected and only one Host header is allowed.
+        // Names reject SP/TAB/NUL, obs-fold is rejected and only one Host
+        // header is allowed.
         expect_400("GET / HTTP/1.1\r\nBad Name: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nX-Fold: 1\r\n continuation: x\r\n\r\n").await;
         expect_400("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
-        expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x01\r\n\r\n").await;
+        // Only NUL is fatal in a request value (Kestrel's decode).
+        expect_400("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: \x00\r\n\r\n").await;
     }
 
     /// `HttpProxyMiddleware` parses a CONNECT's headers with a no-op handler and
