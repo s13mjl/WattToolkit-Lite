@@ -3333,6 +3333,65 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         ));
         return keep;
     }
+    // Kestrel's `RejectInvalidHeaderForNonBodyResponse`: a 1xx or 204 response
+    // whose copied `Content-Length` is nonzero fails in `ProduceStart`. Zero
+    // lengths were dropped instead of rejected; the layering matches the 205
+    // rule above (502 through the body copy, 500 swapped in for HEAD).
+    if http1::nonzero_content_length_on_1xx_or_204(&head) {
+        let message = http1::header_not_allowed_on_response_message("Content-Length", head.status);
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            let keep = body_sent && !client_close && !http10;
+            let connection = if keep {
+                http1::connection_header(http10, client_close)
+                    .map(|value| format!("Connection: {value}\r\n"))
+                    .unwrap_or_default()
+            } else {
+                "Connection: close\r\n".to_string()
+            };
+            let _ = write_half
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
+                        http1::http_date_now()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            rt.send_log(crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                500,
+                started.elapsed(),
+            ));
+            return keep;
+        }
+        let keep = write_forwarder_error(
+            write_half,
+            http1::ForwarderError::ResponseBody,
+            &message,
+            crate::fwd::allow_private_network(req),
+            http10,
+            client_close || !body_sent,
+            body_sent,
+            false,
+        )
+        .await;
+        rt.send_log(format!(
+            "{}\n{}",
+            crate::fwd::request_log_line(
+                &req.method,
+                "https",
+                client_host(req, host),
+                &req.path,
+                502,
+                started.elapsed(),
+            ),
+            message,
+        ));
+        return keep;
+    }
     // A Private-Network-Access preflight is answered on the way through, then
     // forwarded like any other request (`HttpLocalRequestMiddleware` L39-L43).
     crate::fwd::apply_private_network_header(&mut head, crate::fwd::allow_private_network(req));

@@ -3876,6 +3876,42 @@ pub const REQUEST_BODY_FAILED_MESSAGE: &str = "One or more errors occurred.";
 pub const NONZERO_CONTENT_LENGTH_ON_205_MESSAGE: &str =
     "Responses with status code 205 cannot have a non-zero Content-Length value.";
 
+/// Kestrel `CoreStrings.HeaderNotAllowedOnResponse`: the
+/// `InvalidOperationException` `RejectInvalidHeaderForNonBodyResponse` throws
+/// from `ProduceStart` when a 1xx or 204 response carries a `Content-Length`
+/// Kestrel refuses to include. The template substitutes the header name and
+/// status code directly (no quotes).
+pub fn header_not_allowed_on_response_message(name: &str, status: u16) -> String {
+    format!("Setting the header {name} is not allowed on responses with status code {status}.")
+}
+
+/// `RejectInvalidHeaderForNonBodyResponse` for `Content-Length`:
+/// `CanIncludeResponseContentLengthHeader` is false for 1xx and 204 (a CONNECT
+/// 2xx is out of scope - the tunnel never reaches this relay), so a nonzero
+/// copied length fails in Kestrel's `ProduceStart`. A zero length is dropped
+/// instead (`ContentLength = null`), never rejected. YARP removes the length
+/// whenever a transfer coding is present, so only a coding-free response can
+/// trip it. The `ForwarderError`/status layering matches the 205 rule: a
+/// non-HEAD answer surfaces YARP's `ResponseBody` 502, a HEAD answer completes
+/// without a body first and Kestrel swaps in its error 500.
+pub fn nonzero_content_length_on_1xx_or_204(head: &ResponseHead) -> bool {
+    if !((100..200).contains(&head.status) || head.status == 204) {
+        return false;
+    }
+    if head
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+    {
+        return false;
+    }
+    head.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .is_some_and(|len| len > 0)
+}
+
 /// `RejectNonzeroContentLengthOn205Response`: a 205 whose copied
 /// `Content-Length` is nonzero fails in Kestrel's `ProduceStart`, whatever the
 /// method. YARP drops the length when a transfer coding is present, so only a
@@ -5865,6 +5901,30 @@ mod tests {
         assert!(!nonzero_content_length_on_205(&coded));
         let other = response_head(200, &[("Content-Length", "5")]);
         assert!(!nonzero_content_length_on_205(&other));
+    }
+
+    /// Kestrel's other non-body rule: 1xx and 204 cannot include a nonzero
+    /// `Content-Length` at all; a zero is dropped instead, and a 304 keeps its
+    /// length (resource metadata), so it stays out of this set.
+    #[test]
+    fn a_nonzero_1xx_or_204_length_is_rejected_like_kestrel() {
+        for status in [100, 103, 199, 204] {
+            let zero = response_head(status, &[("Content-Length", "0")]);
+            assert!(!nonzero_content_length_on_1xx_or_204(&zero), "{status}");
+            let five = response_head(status, &[("Content-Length", "5")]);
+            assert!(nonzero_content_length_on_1xx_or_204(&five), "{status}");
+            let coded = response_head(
+                status,
+                &[("Content-Length", "5"), ("Transfer-Encoding", "gzip")],
+            );
+            assert!(!nonzero_content_length_on_1xx_or_204(&coded), "{status}");
+        }
+        let ok = response_head(304, &[("Content-Length", "5")]);
+        assert!(!nonzero_content_length_on_1xx_or_204(&ok));
+        assert_eq!(
+            header_not_allowed_on_response_message("Content-Length", 204),
+            "Setting the header Content-Length is not allowed on responses with status code 204."
+        );
     }
 
     /// The pooling/framing predicate sees the transform's rule too: any

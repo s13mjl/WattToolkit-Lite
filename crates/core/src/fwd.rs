@@ -6602,6 +6602,67 @@ where
             reusable: false,
         });
     }
+    // Kestrel's `RejectInvalidHeaderForNonBodyResponse`: a 1xx or 204 response
+    // whose copied `Content-Length` is nonzero fails in `ProduceStart`. Zero
+    // lengths were dropped instead of rejected; the layering matches the 205
+    // rule above (502 through the body copy, 500 swapped in for HEAD).
+    if http1::nonzero_content_length_on_1xx_or_204(&head) {
+        let message = http1::header_not_allowed_on_response_message("Content-Length", head.status);
+        if method.eq_ignore_ascii_case("HEAD") {
+            let keep = body_sent && !client_close && !http10;
+            let connection = if keep {
+                http1::connection_header(http10, client_close)
+                    .map(|value| format!("Connection: {value}\r\n"))
+                    .unwrap_or_default()
+            } else {
+                "Connection: close\r\n".to_string()
+            };
+            let _ = tcp
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
+                        http1::http_date_now()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            rt.send_log(request_log_line(
+                method,
+                scheme,
+                req2.header("Host").unwrap_or(host),
+                &req2.path,
+                500,
+                started.elapsed(),
+            ));
+            return Ok(TransmitOutcome::Done {
+                keep,
+                reusable: false,
+            });
+        }
+        let keep = send_forwarder_error(
+            tcp,
+            http1::ForwarderError::ResponseBody,
+            &message,
+            allow_private_network(req2),
+            http10,
+            client_close || !body_sent,
+            body_sent,
+            false,
+        )
+        .await;
+        rt.send_log(request_log_line(
+            method,
+            scheme,
+            req2.header("Host").unwrap_or(host),
+            &req2.path,
+            502,
+            started.elapsed(),
+        ));
+        return Ok(TransmitOutcome::Done {
+            keep,
+            reusable: false,
+        });
+    }
     apply_private_network_header(&mut head, allow_private_network(req2));
     http1::append_server_product(&mut head);
     // The upstream connection can go back to the pool only when the body has a
