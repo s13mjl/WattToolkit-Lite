@@ -459,10 +459,11 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         }
     }
     // Kestrel's `ValidateNonOriginHostHeader`: an absolute-form target's
-    // authority must equal the Host header (a default port is elided on both
-    // sides). The original leaves `AllowHostHeaderOverride` off, so a mismatch
-    // is a 400; HTTP/1.0 without a Host has nothing to compare. An absolute
-    // target `Uri.TryCreate` cannot parse is rejected on its own.
+    // authority must equal the Host header exactly, and when `Uri.IsDefaultPort`
+    // the default port spelled out (`"{authority}:{Port}"`) is accepted as
+    // well. The original leaves `AllowHostHeaderOverride` off, so any other
+    // mismatch is a 400; HTTP/1.0 without a Host has nothing to compare. An
+    // absolute target `Uri.TryCreate` cannot parse is rejected on its own.
     if starts_with_http_scheme(target) {
         let Some(authority) = absolute_target_authority(&String::from_utf8_lossy(target)) else {
             write_reject(stream, "400 Bad Request").await;
@@ -472,7 +473,15 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
         {
-            if host_value != &authority {
+            let default_port = if target
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+            {
+                80
+            } else {
+                443
+            };
+            if host_value != &authority && host_value != &format!("{authority}:{default_port}") {
                 write_reject(stream, "400 Bad Request").await;
                 return None;
             }
@@ -6181,6 +6190,8 @@ mod tests {
     async fn an_absolute_target_must_match_the_host_header() {
         for head in [
             "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET http://example.com/x HTTP/1.1\r\nHost: example.com:80\r\n\r\n",
+            "GET https://example.com/x HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
             "GET http://example.com:80/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
             "GET https://example.com:443/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
             "GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",

@@ -411,8 +411,9 @@ async fn handle_conn(mut tcp: TcpStream, rt: FwdRuntime) -> Result<(), String> {
             handle_http_body(&mut tcp, req, Some(framing), &rt, http10, client_close).await?;
         // Kestrel keeps an HTTP/1.1 connection open for the next request unless
         // the client sent `Connection: close` or the response closed it. The local
-        // PAC/302/500 answers carry a length and report true; the 502 does not and
-        // reports false.
+        // PAC/302/500 answers carry a length and report true; a 502 keeps the
+        // connection when the request body was bodyless or drained, and closes
+        // otherwise.
         if client_close || !keep_alive {
             return Ok(());
         }
@@ -6249,8 +6250,21 @@ where
                     .await)
                 }
             }
+            // A flush that fails after the body moved is the same
+            // `RequestBodyDestination` failure as a stalled pump.
             if upstream.flush().await.is_err() {
-                return Ok(TransmitOutcome::ClientBroken);
+                return Ok(answer_pump_failure(
+                    tcp,
+                    rt,
+                    req2,
+                    host,
+                    method,
+                    scheme,
+                    started,
+                    http10,
+                    http1::PumpFailure::UpstreamFailed,
+                )
+                .await);
             }
         }
     }
