@@ -934,6 +934,33 @@ async fn pump_write<W: AsyncWriteExt + Unpin>(
 }
 
 /// [`read_chunk_line`] with the per-read activity window made observable.
+/// [`pump_read_chunk_line`]'s strict counterpart for request chunk framing:
+/// the line must end in CRLF with no other CR in it (Kestrel's
+/// `Http1ChunkedEncodingMessageBody` rejects bare-LF framing).
+async fn pump_read_strict_chunk_line<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    idle: std::time::Duration,
+) -> Result<Vec<u8>, PumpFailure> {
+    const MAX_CHUNK_LINE: usize = 16 * 1024;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if pump_read(reader, &mut byte, idle).await? == 0 {
+            return Err(PumpFailure::ClientFailed);
+        }
+        if byte[0] == b'\n' {
+            if line.pop() != Some(b'\r') || line.contains(&b'\r') {
+                return Err(PumpFailure::ClientFailed);
+            }
+            return Ok(line);
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_CHUNK_LINE {
+            return Err(PumpFailure::ClientFailed);
+        }
+    }
+}
+
 async fn pump_read_chunk_line<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     idle: std::time::Duration,
@@ -990,9 +1017,11 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
         BodyFraming::Chunked => {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
-                let size_line = pump_read_chunk_line(reader, idle).await?;
-                let size =
-                    parse_chunk_size_strict(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
+                // Kestrel parses request chunk framing itself: strict CRLF and
+                // the ten-byte `ParseChunkedPrefix` grammar.
+                let size_line = pump_read_strict_chunk_line(reader, idle).await?;
+                let size = parse_request_chunk_prefix(&size_line)
+                    .map_err(|_| PumpFailure::ClientFailed)?;
                 // YARP re-chunks the decoded body: the forwarded size is
                 // canonical hex, extensions and padding are dropped.
                 pump_write(writer, format!("{size:x}").as_bytes(), idle).await?;
@@ -1027,7 +1056,7 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                     pump_write(writer, &buf[..n], idle).await?;
                     left -= n;
                 }
-                let terminator = pump_read_chunk_line(reader, idle).await?;
+                let terminator = pump_read_strict_chunk_line(reader, idle).await?;
                 if !terminator.is_empty() {
                     return Err(PumpFailure::ClientFailed);
                 }
@@ -1094,8 +1123,10 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
     let mut body = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let size_line = pump_read_chunk_line(reader, idle).await?;
-        let size = parse_chunk_size_strict(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
+        // Kestrel's own request chunk state machine: strict CRLF and the
+        // ten-byte `ParseChunkedPrefix` grammar.
+        let size_line = pump_read_strict_chunk_line(reader, idle).await?;
+        let size = parse_request_chunk_prefix(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
         if size == 0 {
             // Consume the trailer section (or its empty terminator) under
             // Kestrel's header limits; the section continues the request's own
@@ -1124,7 +1155,7 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
             body.extend_from_slice(&buf[..n]);
             left -= n;
         }
-        let terminator = pump_read_chunk_line(reader, idle).await?;
+        let terminator = pump_read_strict_chunk_line(reader, idle).await?;
         if !terminator.is_empty() {
             return Err(PumpFailure::ClientFailed);
         }
@@ -2989,14 +3020,18 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     trailer_fields_left: usize,
 ) -> Result<(), ()> {
     loop {
-        let size_line = read_chunk_line(reader).await?;
-        let size = parse_chunk_size_strict(&size_line)?;
+        // Request chunk framing is parsed by Kestrel's own state machine, not
+        // by SocketsHttpHandler's tolerant reader: size and terminator lines
+        // need a real CRLF, and the size grammar is `ParseChunkedPrefix`.
+        let size_line = read_strict_chunk_line(reader).await?;
+        let size = parse_request_chunk_prefix(&size_line)?;
         // YARP re-chunks the decoded body: canonical hex, no extension/padding.
         write_body(writer, format!("{size:x}").as_bytes()).await?;
         write_body(writer, b"\r\n").await?;
         if size == 0 {
             // Trailer section under Kestrel's header limits, then the empty
-            // line that ends the request body.
+            // line that ends the request body. `ParseHeaders` itself still
+            // takes bare-LF lines.
             let mut budget = TrailerBudget::with_fields(trailer_fields_left);
             loop {
                 let line = read_chunk_line(reader).await?;
@@ -3014,7 +3049,7 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
             return Ok(());
         }
         stream_exact_n(reader, writer, size).await?;
-        let terminator = read_chunk_line(reader).await?;
+        let terminator = read_strict_chunk_line(reader).await?;
         if !terminator.is_empty() {
             return Err(());
         }
@@ -3367,6 +3402,31 @@ async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<
     }
 }
 
+/// One request chunk framing line (size + extension, or the data suffix), the
+/// way `Http1ChunkedEncodingMessageBody` reads it: the line must end in CRLF
+/// (only one CR, immediately before the LF) and may not be longer than the
+/// same 16 KiB memory bound the response reader uses.
+async fn read_strict_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
+    const MAX_CHUNK_LINE: usize = 16 * 1024;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if read_body(reader, &mut byte).await? == 0 {
+            return Err(());
+        }
+        if byte[0] == b'\n' {
+            if line.pop() != Some(b'\r') || line.contains(&b'\r') {
+                return Err(());
+            }
+            return Ok(line);
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_CHUNK_LINE {
+            return Err(());
+        }
+    }
+}
+
 /// The chunk size line: `Utf8Parser` with the `X` format consumes the leading
 /// hex digits, then `ValidateChunkExtension` allows only SP/HTAB up to the
 /// optional `;` (anything goes after it).
@@ -3391,6 +3451,34 @@ fn parse_chunk_size_strict(line: &[u8]) -> Result<usize, ()> {
         16,
     )
     .map_err(|_| ())
+}
+
+/// The request chunk size line, parsed like `ParseChunkedPrefix`: one to eight
+/// hex digits (the ten-byte prefix cap leaves room for a CRLF after eight), no
+/// interleaved whitespace before an optional `;` extension, and an accumulated
+/// value that still fits the signed 32-bit `int` Kestrel accumulates into.
+fn parse_request_chunk_prefix(line: &[u8]) -> Result<usize, ()> {
+    let digits_end = line
+        .iter()
+        .position(|byte| !byte.is_ascii_hexdigit())
+        .unwrap_or(line.len());
+    if digits_end == 0 || digits_end > 8 {
+        return Err(());
+    }
+    if let Some(&byte) = line.get(digits_end) {
+        if byte != b';' {
+            return Err(());
+        }
+    }
+    let value = u32::from_str_radix(
+        std::str::from_utf8(&line[..digits_end]).map_err(|_| ())?,
+        16,
+    )
+    .map_err(|_| ())?;
+    if value > i32::MAX as u32 {
+        return Err(());
+    }
+    Ok(value as usize)
 }
 
 fn parse_chunk_size(line: &[u8]) -> Result<usize, ()> {
@@ -5896,27 +5984,58 @@ mod tests {
         );
     }
 
-    /// Kestrel takes a bare LF in chunk framing too; the forwarded body is
-    /// re-framed with the canonical CRLF.
+    /// Kestrel's chunked-request state machine requires real CRLF framing and
+    /// its own prefix grammar; the tolerant SocketsHttpHandler reader only
+    /// belongs to the response side.
     #[tokio::test]
-    async fn an_lf_only_chunked_request_body_is_reframed() {
-        let mut reader = &b"5\nhello\n0\n\nNEXT"[..];
+    async fn a_relaxed_chunked_request_body_is_rejected() {
+        for raw in [
+            &b"5\nhello\n0\n\n"[..],
+            b"5 ;a=b\r\nhello\r\n0\r\n\r\n",
+            b"5\t;a=b\r\nhello\r\n0\r\n\r\n",
+            b"5\r\nhelloX0\r\n\r\n",
+            b"5\r\nhello\r\n0\r\n\r",
+        ] {
+            let mut reader = raw;
+            let mut out: Vec<u8> = Vec::new();
+            assert!(
+                pump_request_body(&mut reader, &mut out, BodyFraming::Chunked)
+                    .await
+                    .is_err(),
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        // An extension needs no padding and is still dropped.
+        let mut reader: &[u8] = b"5;x\r\nhello\r\n0\r\n\r\n";
         let mut out: Vec<u8> = Vec::new();
         pump_request_body(&mut reader, &mut out, BodyFraming::Chunked)
             .await
             .unwrap();
         assert_eq!(&out, b"5\r\nhello\r\n0\r\n\r\n");
-        let mut rest = Vec::new();
-        reader.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(&rest, b"NEXT");
+    }
 
-        // A size line with padding and an extension is canonicalised.
-        let mut reader = &b"5 ;a=b\nhello\n0\n\n"[..];
-        let mut out: Vec<u8> = Vec::new();
-        pump_request_body(&mut reader, &mut out, BodyFraming::Chunked)
-            .await
-            .unwrap();
-        assert_eq!(&out, b"5\r\nhello\r\n0\r\n\r\n");
+    /// Request chunk prefixes follow `ParseChunkedPrefix`: one to eight hex
+    /// digits, no whitespace before an optional `;` extension, and a value
+    /// that fits Kestrel's signed 32-bit accumulator.
+    #[test]
+    fn request_chunk_prefixes_follow_kestrel() {
+        assert_eq!(parse_request_chunk_prefix(b"5"), Ok(5));
+        assert_eq!(parse_request_chunk_prefix(b"f;ext=1"), Ok(15));
+        assert_eq!(parse_request_chunk_prefix(b"00000001"), Ok(1));
+        assert_eq!(parse_request_chunk_prefix(b"7fffffff"), Ok(0x7fff_ffff));
+        assert_eq!(parse_request_chunk_prefix(b"5;x=,()"), Ok(5));
+        for bad in [
+            &b""[..],
+            b";x",
+            b"5 ;x",
+            b"5\t;x",
+            b"5x",
+            b"80000000",
+            b"123456789",
+        ] {
+            assert!(parse_request_chunk_prefix(bad).is_err(), "{:?}", bad);
+        }
     }
 
     /// The checked pump reports YARP's activity timeout instead of a generic
