@@ -2542,18 +2542,17 @@ pub fn append_server_product(head: &mut ResponseHead) {
         .push(("Server".to_string(), PRODUCT.to_string()));
 }
 
-/// Whether the response is chunk-framed: `HttpHeaders.TransferEncodingChunked`
-/// is true only when the **last** transfer coding is `chunked` (`gzip, chunked`
-/// yes; `chunked, gzip` no - the body then runs to the connection close).
-fn transfer_coding_ends_with_chunked(headers: &[(String, String)]) -> bool {
+/// Whether the response is chunk-framed. `HttpGeneralHeaders.GetTransferEncodingChunked`
+/// is true when any parsed coding equals the parameterless `chunked` token -
+/// `TransferCodingHeaderValue.Equals` compares the value case-insensitively, so
+/// the position does not matter and `chunked, gzip` counts like `gzip, chunked`.
+fn transfer_coding_has_chunked(headers: &[(String, String)]) -> bool {
     headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
         .flat_map(|(_, v)| v.split(','))
         .map(|token| token.trim_matches(|c: char| c == ' ' || c == '\t'))
-        .filter(|token| !token.is_empty())
-        .last()
-        .is_some_and(|token| token.eq_ignore_ascii_case("chunked"))
+        .any(|token| token.eq_ignore_ascii_case("chunked"))
 }
 
 /// Whether the response body carries its own length - `Content-Length`,
@@ -2572,10 +2571,12 @@ pub fn response_is_framed(head: &ResponseHead, request_method: &str) -> bool {
         .headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
-    let chunked = transfer_coding_ends_with_chunked(&head.headers);
+    let chunked = transfer_coding_has_chunked(&head.headers);
     // `HttpTransformer.TransformResponseAsync` removes the copied
     // `Content-Length` whenever the origin sent any `Transfer-Encoding`, so a
-    // non-chunked coding leaves the body close-delimited.
+    // non-chunked coding leaves the relay without a length to advertise: the
+    // entity bytes are re-chunked for HTTP/1.1 or close-delimited for 1.0, and
+    // this predicate stays false because the copied head carries no framing.
     let content_length = !transfer_encoding
         && head
             .headers
@@ -2822,17 +2823,16 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         .headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
-    // With any transfer coding the copied `Content-Length` is dropped and the
-    // body is close-delimited; on `chunked` the framing comes from the chunks.
-    let content_length: Option<usize> = if transfer_encoding {
-        None
-    } else {
-        head.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-            .and_then(|(_, v)| v.trim().parse().ok())
-    };
-    let chunked = transfer_coding_ends_with_chunked(&head.headers);
+    // The origin read is framed the way `HttpConnection.ProcessResponse`
+    // orders it: chunked first, then the `Content-Length` value - a transfer
+    // coding only changes the *copied head* (YARP drops the length), not how
+    // the entity bytes are delimited on this side.
+    let content_length: Option<usize> = head
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.trim().parse().ok());
+    let chunked = transfer_coding_has_chunked(&head.headers);
     // YARP strips the upstream `Connection` header before the response reaches
     // the client; Kestrel then writes the connection headers from the *client's*
     // state. A close-delimited body cannot mark its end without closing, so an
@@ -2899,6 +2899,18 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     {
         keep_content_length = Some("0");
     }
+    // A zero length behind a (non-chunked) transfer coding: Kestrel never
+    // starts chunking an empty body - it appends `Content-Length: 0` when the
+    // response completes without a byte.
+    if keep_content_length.is_none()
+        && !bodyless
+        && !discard_205
+        && transfer_encoding
+        && !chunked
+        && content_length == Some(0)
+    {
+        keep_content_length = Some("0");
+    }
     if let Some(value) = keep_content_length {
         out.extend_from_slice(format!("Content-Length: {value}\r\n").as_bytes());
     }
@@ -2919,10 +2931,13 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     append_header_values(&mut out, head, "server", "Server");
     for lower in KNOWN_RESPONSE_ORDER {
         if lower == "transfer-encoding" {
-            if chunk_unframed {
+            // Kestrel writes its own canonical coding; the origin's header is
+            // excluded from the copy (YARP's `_headersToExclude`).
+            let chunk_framed = chunk_unframed || (chunked && !bodyless && !chunked_for_10);
+            let zero_length_coding =
+                transfer_encoding && !chunked && content_length == Some(0) && !bodyless;
+            if chunk_framed && !zero_length_coding {
                 out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-            } else if chunked && !bodyless && !chunked_for_10 {
-                append_header_values(&mut out, head, lower, "Transfer-Encoding");
             }
             continue;
         }
@@ -2993,7 +3008,13 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         }
     } else if let Some(len) = content_length {
         if len > 0 {
-            stream_exact_n(&mut reader, &mut writer, len).await?;
+            if transfer_encoding && client.is_some() && !http10 {
+                // The copied head lost its length to the coding; Kestrel sees
+                // an unknown-length entity and re-chunks the framed bytes.
+                relay_length_as_chunked(&mut reader, &mut writer, len).await?;
+            } else {
+                stream_exact_n(&mut reader, &mut writer, len).await?;
+            }
         }
     } else if chunk_unframed {
         relay_chunked_encode(&mut reader, &mut writer).await?;
@@ -3602,6 +3623,29 @@ async fn stream_exact_n<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
         n -= r;
     }
     Ok(())
+}
+
+/// Copy exactly `n` entity bytes as HTTP/1.1 chunks: the origin framed the
+/// body with a length the copied head had to drop (a transfer coding masks
+/// `Content-Length`), and Kestrel re-chunks the unknown-length content.
+async fn relay_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    mut n: usize,
+) -> Result<(), ()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    while n > 0 {
+        let to_read = n.min(buf.len());
+        let r = read_body(reader, &mut buf[..to_read]).await?;
+        if r == 0 {
+            return Err(());
+        }
+        write_body(writer, format!("{r:x}\r\n").as_bytes()).await?;
+        write_body(writer, &buf[..r]).await?;
+        write_body(writer, b"\r\n").await?;
+        n -= r;
+    }
+    write_body(writer, b"0\r\n\r\n").await
 }
 
 /// Per-endpoint connect budget, matching the original `TunnelMiddleware`
@@ -5644,9 +5688,10 @@ mod tests {
         assert!(response_is_framed(&length, "GET"));
         let bodyless = response_head(204, &[("Transfer-Encoding", "gzip")]);
         assert!(response_is_framed(&bodyless, "GET"));
-        // `TransferEncodingChunked` requires chunked to be the last coding.
+        // `TransferEncodingChunked` is true for a `chunked` coding in any
+        // position (`TransferCodingHeaderValue.Equals` compares the value).
         let gzip_last = response_head(200, &[("Transfer-Encoding", "chunked, gzip")]);
-        assert!(!response_is_framed(&gzip_last, "GET"));
+        assert!(response_is_framed(&gzip_last, "GET"));
         let chunked_last = response_head(200, &[("Transfer-Encoding", "gzip, chunked")]);
         assert!(response_is_framed(&chunked_last, "GET"));
     }
@@ -5692,13 +5737,14 @@ mod tests {
     }
 
     /// Any origin `Transfer-Encoding` makes YARP drop the copied
-    /// `Content-Length`; the app then has no length and Kestrel re-chunks the
-    /// close-delimited body for an HTTP/1.1 client (and closes for 1.0).
+    /// `Content-Length`, so Kestrel re-chunks the entity for an HTTP/1.1
+    /// client (and close-delimits it for 1.0). The origin read still follows
+    /// the length: `HttpConnection` frames by chunked, then Content-Length.
     #[tokio::test]
     async fn a_non_chunked_transfer_coding_drops_the_length_and_close_delimits() {
         let head = response_head(
             200,
-            &[("Transfer-Encoding", "gzip"), ("Content-Length", "100")],
+            &[("Transfer-Encoding", "gzip"), ("Content-Length", "5")],
         );
         let mut reader: &[u8] = b"hello";
         let mut writer = Vec::new();
@@ -5742,6 +5788,23 @@ mod tests {
         stream_response_body(&mut reader, &mut writer, &head205, "GET")
             .await
             .unwrap();
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+
+        // A zero length behind a coding finishes as `Content-Length: 0`:
+        // Kestrel never starts chunking an empty body.
+        let zero = response_head(
+            200,
+            &[("Transfer-Encoding", "gzip"), ("Content-Length", "0")],
+        );
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &zero, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
         assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
         assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");

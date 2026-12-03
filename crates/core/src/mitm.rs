@@ -6790,7 +6790,7 @@ mod tests {
     async fn an_h2_client_gets_a_close_delimited_transfer_coded_body() {
         let root = crate::cert::test_root();
         let (up_addr, seen) = test_tls_upstream_raw(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
         )
         .await;
         let agent = test_agent(Some(up_addr)).await;
