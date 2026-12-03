@@ -2307,19 +2307,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unmatched_domain_judges_the_doh_answer_and_dials_by_name() {
-        // The decoy answers a public TEST-NET-3 address, so the guard passes and
-        // the unmatched dial below still runs through the OS resolver
-        // (`localhost.` -> loopback from the hosts file), which is refused on the
-        // unbound port and answered 502 - the source split the original has
-        // between the analysis chain and `DomainResolver`.
-        let doh = doh_stub("203.0.113.7").await;
+    async fn an_unmatched_domain_dials_the_doh_answer() {
+        // The stub answers `0.0.0.0`, which the guard accepts (it is not a
+        // loopback literal) and `DomainResolver`'s default branch dials: the port
+        // is closed, so the attempt is refused and answered 502.
+        let doh = doh_stub("0.0.0.0").await;
         let cfg = ProxySettings {
             use_doh: true,
             custom_doh_address: doh,
             ..Default::default()
         };
-        let answer = handle_http_answer(cfg, "http://localhost./foo").await;
+        let answer = handle_http_answer(cfg, "http://probe.example.:1/foo").await;
         assert!(
             answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
             "unexpected answer: {answer}"
@@ -2354,20 +2352,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unmatched_domain_the_system_answers_is_forwarded() {
-        // A host the manifest does not know that *is* domain-like and whose DoH
-        // answer is public passes the guard, and the unmatched leg then dials the
-        // machine's own name through the OS resolver: the trailing dot keeps it
-        // out of `Ipv4Addr::from_str` while the hosts resolver still answers it
-        // offline with the local adapter addresses. The stand-in origin listens on
-        // `0.0.0.0:{port}`, so whichever of the addresses the OS yields is
-        // reachable, and no second-level agent intercepts the dial. The budget is
-        // 20s: the dial spends one connect attempt per endpoint, and the
-        // unreachable link-local ones cost ~2s each, which puts the measured ~4s
-        // uncomfortably close to the usual five.
-        let name = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .expect("no machine name in the environment");
+    async fn an_unmatched_domain_is_forwarded_at_the_doh_answer() {
+        // The guard and `DomainResolver`'s default branch both read the DoH stub,
+        // which answers `0.0.0.0`: the stand-in origin listens on `0.0.0.0:{port}`
+        // and any connect to the unspecified address reaches it locally. No
+        // second-level agent intercepts the dial.
         let upstream = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let port = upstream.local_addr().unwrap().port();
         let fake = tokio::spawn(async move {
@@ -2376,13 +2365,13 @@ mod tests {
                 let _ = sock.read(&mut buf).await;
                 let _ = sock
                     .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nvia-system-answer",
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nvia-doh-answer",
                     )
                     .await;
                 let _ = sock.flush().await;
             }
         });
-        let doh = doh_stub("203.0.113.7").await;
+        let doh = doh_stub("0.0.0.0").await;
         let answer = handle_http_with(
             ProxySettings {
                 use_doh: true,
@@ -2391,7 +2380,7 @@ mod tests {
             },
             Vec::new(),
             Vec::new(),
-            &format!("http://{name}.:{port}/foo"),
+            &format!("http://probe.example.:{port}/foo"),
             std::time::Duration::from_secs(20),
         )
         .await;
@@ -2400,7 +2389,7 @@ mod tests {
             "unexpected answer: {answer}"
         );
         assert!(
-            answer.contains("via-system-answer"),
+            answer.contains("via-doh-answer"),
             "unexpected answer: {answer}"
         );
         fake.abort();
@@ -5398,7 +5387,19 @@ async fn handle_http_body(
             }
             return Ok(!close_after);
         }
-        system_ips = system_addrs(&host, port).await;
+        // `DomainResolver`'s chain, with the settings the start-up seeder
+        // prepares: a configured / mode-defaulted server list (hosts and
+        // DNS-intercept modes seed `DNS_Dnspods`), otherwise the unconfigured
+        // branch - the OS answers followed by the default-client query. `UseDoh`
+        // sends either list through the DoH endpoint instead.
+        system_ips = dns::resolve_a_checked(
+            &host,
+            &cfg.proxy_master_dns,
+            cfg.use_doh,
+            &cfg.custom_doh_address,
+        )
+        .await
+        .ips;
     }
     // `CreateRequestMessageAsync` copies the headers onto the
     // `HttpRequestMessage` before any dial: a name that is not an RFC token
