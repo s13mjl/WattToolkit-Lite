@@ -506,7 +506,8 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     // Kestrel's pipeline rules for a CONNECT that reaches it
     // (`EnsureHostHeaderExists` + `ValidateNonOriginHostHeader`): the Host is
     // required on non-1.0, must be single, must equal the authority-form
-    // target verbatim, and must itself be well formed.
+    // target verbatim (the absolute form is compared by the block above), and
+    // must itself be well formed on every form.
     if is_connect && reject != HeadReject::ProxyBare {
         if hosts > 1 || (hosts == 0 && !http10) {
             write_reject(stream, "400 Bad Request").await;
@@ -516,8 +517,15 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
         {
-            let target_text = String::from_utf8_lossy(target);
-            if host_value.as_str() != target_text.as_ref() || !is_valid_host_header(host_value) {
+            let authority_form =
+                target != b"*" && !target.starts_with(b"/") && !starts_with_http_scheme(target);
+            let matches_target = if authority_form {
+                let target_text = String::from_utf8_lossy(target);
+                host_value.as_str() == target_text.as_ref()
+            } else {
+                true
+            };
+            if !matches_target || !is_valid_host_header(host_value) {
                 write_reject(stream, "400 Bad Request").await;
                 return None;
             }
@@ -6873,6 +6881,7 @@ mod tests {
             "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\n\r\n",
             "CONNECT foo:443 HTTP/1.0\r\n\r\n",
             "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nContent-Length: 0\r\n\r\n",
+            "CONNECT /x HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
         ] {
             let (mut client, mut server) = tokio::io::duplex(64 * 1024);
             let task = tokio::spawn(async move { read_request_head(&mut server).await });
@@ -6884,6 +6893,7 @@ mod tests {
             "CONNECT foo:443 HTTP/1.1\r\nHost: other\r\n\r\n",
             "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nHost: foo:443\r\n\r\n",
             "CONNECT foo:bar HTTP/1.1\r\nHost: foo:bar\r\n\r\n",
+            "CONNECT /x HTTP/1.1\r\nHost: bad_host:abc\r\n\r\n",
             "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nContent-Length: abc\r\n\r\n",
             "CONNECT foo:443 HTTP/1.1\r\nHost: foo:443\r\nTransfer-Encoding: gzip\r\n\r\n",
         ] {
