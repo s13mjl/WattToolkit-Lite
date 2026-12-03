@@ -1051,24 +1051,46 @@ async fn pump_write<W: AsyncWriteExt + Unpin>(
 async fn pump_read_strict_chunk_line<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     idle: std::time::Duration,
+    allow_extension: bool,
 ) -> Result<Vec<u8>, PumpFailure> {
     const MAX_CHUNK_LINE: usize = 16 * 1024;
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
+    let mut in_extension = false;
+    let mut skipping_extension = false;
+    let mut pending_cr = false;
     loop {
         if pump_read(reader, &mut byte, idle).await? == 0 {
             return Err(PumpFailure::ClientFailed);
         }
-        if byte[0] == b'\n' {
-            if line.pop() != Some(b'\r') || line.contains(&b'\r') {
+        let b = byte[0];
+        if pending_cr {
+            if b != b'\n' {
                 return Err(PumpFailure::ClientFailed);
             }
             return Ok(line);
         }
-        line.push(byte[0]);
-        if line.len() > MAX_CHUNK_LINE {
+        if b == b'\r' {
+            pending_cr = true;
+            continue;
+        }
+        if b == b'\n' {
             return Err(PumpFailure::ClientFailed);
         }
+        if allow_extension && b == b';' {
+            in_extension = true;
+        }
+        if skipping_extension {
+            continue;
+        }
+        if line.len() == MAX_CHUNK_LINE {
+            if in_extension {
+                skipping_extension = true;
+                continue;
+            }
+            return Err(PumpFailure::ClientFailed);
+        }
+        line.push(b);
     }
 }
 
@@ -1131,7 +1153,7 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
             loop {
                 // Kestrel parses request chunk framing itself: strict CRLF and
                 // the ten-byte `ParseChunkedPrefix` grammar.
-                let size_line = pump_read_strict_chunk_line(reader, idle).await?;
+                let size_line = pump_read_strict_chunk_line(reader, idle, true).await?;
                 let size = parse_request_chunk_prefix(&size_line)
                     .map_err(|_| PumpFailure::ClientFailed)?;
                 // YARP re-chunks the decoded body: the forwarded size is
@@ -1171,7 +1193,7 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                     pump_write(writer, &buf[..n], idle).await?;
                     left -= n;
                 }
-                let terminator = pump_read_strict_chunk_line(reader, idle).await?;
+                let terminator = pump_read_strict_chunk_line(reader, idle, false).await?;
                 if !terminator.is_empty() {
                     return Err(PumpFailure::ClientFailed);
                 }
@@ -1241,7 +1263,7 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
     loop {
         // Kestrel's own request chunk state machine: strict CRLF and the
         // ten-byte `ParseChunkedPrefix` grammar.
-        let size_line = pump_read_strict_chunk_line(reader, idle).await?;
+        let size_line = pump_read_strict_chunk_line(reader, idle, true).await?;
         let size = parse_request_chunk_prefix(&size_line).map_err(|_| PumpFailure::ClientFailed)?;
         if size == 0 {
             // Consume the trailer section (or its empty terminator) under
@@ -1274,7 +1296,7 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
             body.extend_from_slice(&buf[..n]);
             left -= n;
         }
-        let terminator = pump_read_strict_chunk_line(reader, idle).await?;
+        let terminator = pump_read_strict_chunk_line(reader, idle, false).await?;
         if !terminator.is_empty() {
             return Err(PumpFailure::ClientFailed);
         }
@@ -3208,7 +3230,7 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         // Request chunk framing is parsed by Kestrel's own state machine, not
         // by SocketsHttpHandler's tolerant reader: size and terminator lines
         // need a real CRLF, and the size grammar is `ParseChunkedPrefix`.
-        let size_line = read_strict_chunk_line(reader).await?;
+        let size_line = read_strict_chunk_line(reader, true).await?;
         let size = parse_request_chunk_prefix(&size_line)?;
         // YARP re-chunks the decoded body: canonical hex, no extension/padding.
         write_body(writer, format!("{size:x}").as_bytes()).await?;
@@ -3237,7 +3259,7 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
             return Ok(());
         }
         stream_exact_n(reader, writer, size).await?;
-        let terminator = read_strict_chunk_line(reader).await?;
+        let terminator = read_strict_chunk_line(reader, false).await?;
         if !terminator.is_empty() {
             return Err(());
         }
@@ -3602,24 +3624,53 @@ async fn read_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<
 /// way `Http1ChunkedEncodingMessageBody` reads it: the line must end in CRLF
 /// (only one CR, immediately before the LF) and may not be longer than the
 /// same 16 KiB memory bound the response reader uses.
-async fn read_strict_chunk_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
+async fn read_strict_chunk_line<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    allow_extension: bool,
+) -> Result<Vec<u8>, ()> {
     const MAX_CHUNK_LINE: usize = 16 * 1024;
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
+    let mut in_extension = false;
+    let mut skipping_extension = false;
+    let mut pending_cr = false;
     loop {
         if read_body(reader, &mut byte).await? == 0 {
             return Err(());
         }
-        if byte[0] == b'\n' {
-            if line.pop() != Some(b'\r') || line.contains(&b'\r') {
+        let b = byte[0];
+        if pending_cr {
+            // Only the CRLF that ends the line may carry a CR; any other byte
+            // after it is the lone-CR corruption the parsers reject.
+            if b != b'\n' {
                 return Err(());
             }
             return Ok(line);
         }
-        line.push(byte[0]);
-        if line.len() > MAX_CHUNK_LINE {
+        if b == b'\r' {
+            pending_cr = true;
+            continue;
+        }
+        if b == b'\n' {
             return Err(());
         }
+        if allow_extension && b == b';' {
+            in_extension = true;
+        }
+        if skipping_extension {
+            continue;
+        }
+        if line.len() == MAX_CHUNK_LINE {
+            // Kestrel reads a chunk extension without a length bound; keep the
+            // memory bounded by dropping the rest of the line once the
+            // extension has started, and reject anything else that grew this far.
+            if in_extension {
+                skipping_extension = true;
+                continue;
+            }
+            return Err(());
+        }
+        line.push(b);
     }
 }
 
@@ -6268,6 +6319,49 @@ mod tests {
         assert_eq!(
             sink, b"5\r\nhello\r\n0\r\n\r\n",
             "chunk framing is kept; the client's trailers are not forwarded"
+        );
+    }
+
+    /// Kestrel reads a chunk extension without a length bound. The reader keeps
+    /// the prefix and drops the rest of the line, still enforcing CRLF framing.
+    #[tokio::test]
+    async fn a_long_chunk_extension_is_skipped() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"1;");
+        raw.extend(std::iter::repeat(b'a').take(40 * 1024));
+        raw.extend_from_slice(b"\r\nX\r\n0\r\n\r\n");
+        let mut reader = raw.as_slice();
+        let mut out = Vec::new();
+        pump_request_body(&mut reader, &mut out, BodyFraming::Chunked)
+            .await
+            .unwrap();
+        assert_eq!(&out, b"1\r\nX\r\n0\r\n\r\n");
+
+        // A lone CR inside the skipped part is still framing corruption.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"1;");
+        raw.extend(std::iter::repeat(b'a').take(40 * 1024));
+        raw.extend_from_slice(b"\r\nb\r\nX\r\n0\r\n\r\n");
+        let mut reader = raw.as_slice();
+        assert!(
+            pump_request_body(&mut reader, &mut Vec::new(), BodyFraming::Chunked)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The terminator line is not an extension: it stays bounded.
+    #[tokio::test]
+    async fn an_oversized_chunk_terminator_is_rejected() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"1\r\nX\r\n");
+        raw.extend(std::iter::repeat(b'a').take(40 * 1024));
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut reader = raw.as_slice();
+        assert!(
+            pump_request_body(&mut reader, &mut Vec::new(), BodyFraming::Chunked)
+                .await
+                .is_err()
         );
     }
 
