@@ -1103,9 +1103,11 @@ impl ProxyManager {
                         }
                     };
                 self.start_tcp_redirect(443u16, mitm_port);
-                // The interceptor owns UDP:53, so the MITM's own upstream lookup
-                // must go through DoH — a plain UDP query would be intercepted back
-                // to 127.0.0.1 and the proxy would connect to itself.
+                // The interceptor answers matched domains with loopback, so the
+                // MITM's own upstream lookup goes through DoH (the original's
+                // default `UseDoh`, and the only leg a `UseDoh=false` run could
+                // not self-poison: its plain queries leave from ephemeral ports
+                // the hook captures, while ours keep the exempt 53453).
                 let mut intercept_cfg = config.read().unwrap().clone();
                 intercept_cfg.use_doh = true;
                 let intercept_cfg = Arc::new(RwLock::new(intercept_cfg));

@@ -648,15 +648,22 @@ fn modify_dns_packet(
 
     // Build the response payload: header + question + one answer record. A gets
     // 127.0.0.1, AAAA gets ::1, exactly like the original DnsInterceptor.
+    //
+    // `DNS.Protocol`'s `Response()` sets only the QR bit and `FromRequest`
+    // copies the id and questions - RD, RA, AA, AD and the opcode all stay
+    // clear in the synthesized answer. The library also has no name
+    // compression: the record name is the parsed question name re-encoded
+    // label by label. The wire name here is already uncompressed, so its bytes
+    // are the same sequence.
     let mut resp = Vec::new();
     resp.extend_from_slice(&packet[dns..dns + 2]); // transaction id
-    resp.extend_from_slice(&[0x81, 0x80]); // response, recursion available
+    resp.extend_from_slice(&[0x80, 0x00]);
     resp.extend_from_slice(&[0x00, 0x01]); // qdcount
     resp.extend_from_slice(&[0x00, 0x01]); // ancount = 1
     resp.extend_from_slice(&[0x00, 0x00]); // nscount
     resp.extend_from_slice(&[0x00, 0x00]); // arcount
     resp.extend_from_slice(&packet[dns + 12..qend]); // question
-    resp.extend_from_slice(&[0xC0, 0x0C]); // name pointer
+    resp.extend_from_slice(&packet[dns + 12..qend - 4]); // answer name
     resp.extend_from_slice(&qtype.to_be_bytes());
     resp.extend_from_slice(&[0x00, 0x01]); // class IN
     resp.extend_from_slice(&300u32.to_be_bytes()); // ttl 5 min (original)
@@ -836,8 +843,14 @@ mod tests {
             Some("store.steamcommunity.com")
         );
         let payload = &packet[28..len as usize];
-        assert_eq!(&payload[2..4], &[0x81, 0x80]); // NOERROR response, RA set
+        assert_eq!(&payload[2..4], &[0x80, 0x00]); // QR only, like DNS.Protocol
         assert_eq!(&payload[6..8], &[0x00, 0x01]); // ancount = 1
+
+        // The answer name is the question name re-encoded, not a 0xC00C pointer.
+        let qname_end = 12 + payload[12..].iter().position(|&b| b == 0).unwrap();
+        let qname = &payload[12..=qname_end];
+        let answer_name = qname_end + 5; // question name + qtype/qclass
+        assert_eq!(&payload[answer_name..answer_name + qname.len()], qname);
         assert_eq!(&payload[payload.len() - 4..], &[127, 0, 0, 1]); // the A record
     }
 
@@ -851,7 +864,7 @@ mod tests {
             Some("store.steamcommunity.com")
         );
         let payload = &packet[28..len as usize];
-        assert_eq!(&payload[2..4], &[0x81, 0x80]); // NOERROR response, RA set
+        assert_eq!(&payload[2..4], &[0x80, 0x00]); // QR only, like DNS.Protocol
         assert_eq!(&payload[6..8], &[0x00, 0x01]); // ancount = 1
         assert_eq!(
             &payload[payload.len() - 16..],
