@@ -1068,7 +1068,9 @@ pub async fn drain_request_body<R: AsyncReadExt + Unpin>(
 #[allow(clippy::result_unit_err)]
 pub async fn read_chunked_body<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
     let mut body = Vec::new();
-    relay_chunked_decoded(reader, &mut body, None).await?;
+    // No response head exists on this path, so the trailer section keeps the
+    // whole 64 KiB bound.
+    relay_chunked_decoded(reader, &mut body, None, MAX_RESPONSE_HEADERS_LENGTH).await?;
     Ok(body)
 }
 
@@ -1652,6 +1654,11 @@ pub struct ResponseHead {
     /// persistent connection by default: the stream may only be reused when
     /// the response explicitly carried `Connection: keep-alive`.
     pub http10: bool,
+    /// Wire bytes this head consumed, every skipped informational response
+    /// included. `HttpConnection` charges one 64 KiB budget per request and
+    /// spends it on the status line, the headers and later the trailers, so
+    /// the body relay needs what this head already took.
+    pub wire_len: usize,
 }
 
 pub async fn read_response_head<R: AsyncReadExt + Unpin>(
@@ -1681,12 +1688,17 @@ pub async fn read_response_head_checked_into<R: AsyncReadExt + Unpin>(
     buf: &mut Vec<u8>,
 ) -> Result<ResponseHead, HeadError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    // Every head on the way to the final response - informational ones
+    // included - spends the same per-request budget in `HttpConnection`; the
+    // reset happens once, before the first status line is parsed.
+    let mut charged = 0usize;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut too_large = false;
+        let limit = MAX_RESPONSE_HEADERS_LENGTH.saturating_sub(charged);
         let head = match tokio::time::timeout(
             left,
-            read_one_response_head_into(reader, &mut too_large, buf),
+            read_one_response_head_into(reader, &mut too_large, buf, limit),
         )
         .await
         {
@@ -1703,13 +1715,17 @@ pub async fn read_response_head_checked_into<R: AsyncReadExt + Unpin>(
             // malformed header.
             Err(_) => return Err(HeadError::TimedOut),
         };
+        charged += head.wire_len;
         // Every informational response except 101 is interim (HttpClient skips
         // 100, 102, 103 and any other 1xx alike, probe-confirmed with 104/199);
         // treating one as final made the real response look like a new one.
         if (100..200).contains(&head.status) && head.status != 101 {
             continue;
         }
-        return Ok(head);
+        return Ok(ResponseHead {
+            wire_len: charged,
+            ..head
+        });
     }
 }
 
@@ -1774,7 +1790,7 @@ pub async fn read_single_response_head_into<R: AsyncReadExt + Unpin>(
     let mut too_large = false;
     let head = tokio::time::timeout(
         timeout,
-        read_one_response_head_into(reader, &mut too_large, buf),
+        read_one_response_head_into(reader, &mut too_large, buf, MAX_RESPONSE_HEADERS_LENGTH),
     )
     .await
     .ok()
@@ -1811,6 +1827,7 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     too_large: &mut bool,
     buf: &mut Vec<u8>,
+    limit: usize,
 ) -> Option<ResponseHead> {
     let mut byte = [0u8; 1];
     loop {
@@ -1821,7 +1838,7 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
                 if head_is_complete(buf) {
                     break;
                 }
-                if buf.len() > MAX_RESPONSE_HEADERS_LENGTH {
+                if buf.len() > limit {
                     *too_large = true;
                     return None;
                 }
@@ -1829,6 +1846,7 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
             Err(_) => return None,
         }
     }
+    let wire_len = buf.len();
     let text = String::from_utf8_lossy(buf.as_slice()).to_string();
     let mut lines = text.lines();
     let _ = lines.next()?;
@@ -1911,6 +1929,7 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
         reason,
         headers,
         http10,
+        wire_len,
     })
 }
 
@@ -2648,6 +2667,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         inner: writer,
         moved: 0,
     };
+    // `HttpConnection` spends one 64 KiB budget per request: the status line
+    // and the header lines were charged when this head was read, so a chunked
+    // body's trailer section continues from what is left.
+    let trailer_budget = MAX_RESPONSE_HEADERS_LENGTH.saturating_sub(head.wire_len);
     // YARP's `IsBodylessStatusCode` (1xx, 204, 205, 304); `HEAD` adds no body
     // by method. A 205 is terminated by its headers, never by a close.
     let status_bodyless = (100..200).contains(&head.status)
@@ -2795,7 +2818,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     if discard_205 {
         let mut sink = tokio::io::sink();
         if chunked {
-            let _ = relay_chunked_decoded(&mut reader, &mut sink, None).await;
+            let _ = relay_chunked_decoded(&mut reader, &mut sink, None, trailer_budget).await;
         } else if let Some(len) = content_length {
             let _ = stream_exact_n(&mut reader, &mut sink, len).await;
         } else {
@@ -2813,13 +2836,20 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
 
     if chunked {
         if decode_chunked || chunked_for_10 {
-            relay_chunked_decoded(&mut reader, &mut writer, trailers.as_deref_mut()).await?;
+            relay_chunked_decoded(
+                &mut reader,
+                &mut writer,
+                trailers.as_deref_mut(),
+                trailer_budget,
+            )
+            .await?;
         } else {
             // A sink means the caller can deliver a trailer section (the h2
             // downstream): write it after the empty chunk. Without one the
             // section is dropped, like Kestrel's HTTP/1.1 output, which has no
             // writable response-trailer feature.
-            relay_chunked_rechunked(&mut reader, &mut writer, trailers.is_some()).await?;
+            relay_chunked_rechunked(&mut reader, &mut writer, trailers.is_some(), trailer_budget)
+                .await?;
         }
     } else if let Some(len) = content_length {
         if len > 0 {
@@ -2938,10 +2968,99 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     }
 }
 
-/// Maximum size of a response trailer section. .NET charges trailers against
-/// the response's 64 KiB header budget; the exact remaining-bytes sharing is
-/// not modelled here, so the whole section gets the full budget.
-const MAX_TRAILER_SECTION_BYTES: usize = 64 * 1024;
+/// Read one response trailer line, returning the line (CR stripped) and the
+/// wire bytes it consumed: `HttpConnection.ParseHeaders` charges the response
+/// budget by bytes consumed, CRLF or bare LF included. The read aborts once the
+/// line cannot complete within `remaining` bytes, which is where
+/// `FillForHeadersAsync` throws (`readLength >= _allowedReadLineBytes`).
+async fn read_trailer_line<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    remaining: usize,
+) -> Result<(Vec<u8>, usize), ()> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut cost = 0usize;
+    loop {
+        if read_body(reader, &mut byte).await? == 0 {
+            return Err(());
+        }
+        cost += 1;
+        if byte[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok((line, cost));
+        }
+        line.push(byte[0]);
+        if cost >= remaining {
+            return Err(());
+        }
+    }
+}
+
+/// Read one response trailer section the way `ParseHeaders(isFromTrailer:
+/// true)` does. The section spends what the head left of the request's 64 KiB
+/// budget; obsolete line folding joins a continuation line to the previous
+/// field value with two spaces in place of its CRLF; every field is validated
+/// as a header line, present sink or not. The fields come back in .NET's
+/// stored form: the name with trailing spaces dropped, the value
+/// fold-expanded and OWS-trimmed.
+async fn read_trailer_section<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    budget: usize,
+) -> Result<Vec<(String, String)>, ()> {
+    let mut remaining = budget;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut pending: Option<(String, String)> = None;
+    loop {
+        let (line, cost) = read_trailer_line(reader, remaining).await?;
+        if cost > remaining {
+            return Err(());
+        }
+        remaining -= cost;
+        if line.is_empty() {
+            if let Some(field) = pending.take() {
+                fields.push(finish_trailer_field(field));
+            }
+            return Ok(fields);
+        }
+        if line[0] == b' ' || line[0] == b'\t' {
+            // `ParseHeadersCore` replaces the CRLF with SPSP and keeps
+            // scanning; the continuation keeps its own leading OWS. With no
+            // field to continue the line has an invalid name.
+            let Some((_, value)) = pending.as_mut() else {
+                return Err(());
+            };
+            value.push_str("  ");
+            value.push_str(&String::from_utf8_lossy(&line));
+            continue;
+        }
+        if let Some(field) = pending.take() {
+            fields.push(finish_trailer_field(field));
+        }
+        // `AddResponseHeader`: a line without a colon is an invalid header
+        // line; the name drops trailing spaces (tabs stay and fail the token
+        // check), the value is stored unvalidated.
+        let colon = line.iter().position(|&b| b == b':').ok_or(())?;
+        let mut name = &line[..colon];
+        while name.last() == Some(&b' ') {
+            name = &name[..name.len() - 1];
+        }
+        if name.is_empty() || !name.iter().all(|&b| is_token_byte(b)) {
+            return Err(());
+        }
+        pending = Some((
+            String::from_utf8_lossy(name).into_owned(),
+            String::from_utf8_lossy(&line[colon + 1..]).into_owned(),
+        ));
+    }
+}
+
+/// `AddResponseHeader` trims leading and trailing OWS from the value once the
+/// field - folds included - is complete.
+fn finish_trailer_field((name, value): (String, String)) -> (String, String) {
+    (name, value.trim_matches([' ', '\t']).to_string())
+}
 
 /// Relay one chunked body the way Kestrel does for an HTTP/1.1 client: YARP
 /// hands Kestrel the decoded upstream content and Kestrel re-chunks it, so the
@@ -2954,56 +3073,25 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
     reader: &mut R,
     writer: &mut W,
     emit_trailers: bool,
+    trailer_budget: usize,
 ) -> Result<(), ()> {
     loop {
         let size_line = read_chunk_line(reader).await?;
         let size = parse_chunk_size_strict(&size_line)?;
         if size == 0 {
+            // The trailer section continues the response's header budget; it
+            // is always parsed and validated, delivered only when the caller
+            // has a writable trailer feature (the h2 downstream).
+            let fields = read_trailer_section(reader, trailer_budget).await?;
             if emit_trailers {
                 write_body(writer, b"0\r\n").await?;
-                let mut trailer_bytes = 0usize;
-                loop {
-                    let line = read_chunk_line(reader).await?;
-                    if line.is_empty() {
-                        break;
-                    }
-                    trailer_bytes += line.len() + 2;
-                    if trailer_bytes > MAX_TRAILER_SECTION_BYTES {
-                        return Err(());
-                    }
-                    // .NET parses every trailer as a header line; a malformed
-                    // one kills the response.
-                    let text = String::from_utf8_lossy(&line);
-                    match text.trim_end().split_once(':') {
-                        Some((name, _)) if name.trim().bytes().all(is_token_byte) => {}
-                        _ => return Err(()),
-                    }
-                    write_body(writer, line.as_slice()).await?;
-                    write_body(writer, b"\r\n").await?;
+                for (name, value) in &fields {
+                    write_body(writer, format!("{name}: {value}\r\n").as_bytes()).await?;
                 }
                 write_body(writer, b"\r\n").await?;
-                return Ok(());
+            } else {
+                write_body(writer, b"0\r\n\r\n").await?;
             }
-            // Trailer section, terminated by an empty line: consumed, never
-            // forwarded - but still bounded like any other header section.
-            let mut trailer_bytes = 0usize;
-            loop {
-                let line = read_chunk_line(reader).await?;
-                if line.is_empty() {
-                    break;
-                }
-                trailer_bytes += line.len() + 2;
-                if trailer_bytes > MAX_TRAILER_SECTION_BYTES {
-                    return Err(());
-                }
-                // Parsed (and validated) even when the fields go nowhere.
-                let text = String::from_utf8_lossy(&line);
-                match text.trim_end().split_once(':') {
-                    Some((name, _)) if name.trim().bytes().all(is_token_byte) => {}
-                    _ => return Err(()),
-                }
-            }
-            write_body(writer, b"0\r\n\r\n").await?;
             return Ok(());
         }
         write_body(writer, format!("{size:x}\r\n").as_bytes()).await?;
@@ -3043,35 +3131,21 @@ async fn relay_chunked_decoded<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
     reader: &mut R,
     writer: &mut W,
     mut trailers: Option<&mut Vec<(String, String)>>,
+    trailer_budget: usize,
 ) -> Result<(), ()> {
     loop {
         let size_line = read_chunk_line(reader).await?;
         let size = parse_chunk_size_strict(&size_line)?;
         if size == 0 {
-            // Consume the trailer section (or its empty terminator), bounded
-            // like the header section; values decode through the UTF-8
-            // selector (lossy), names are validated like .NET's trailer parser.
-            let mut trailer_bytes = 0usize;
-            loop {
-                let line = read_chunk_line(reader).await?;
-                if line.is_empty() {
-                    return Ok(());
-                }
-                trailer_bytes += line.len() + 2;
-                if trailer_bytes > MAX_TRAILER_SECTION_BYTES {
-                    return Err(());
-                }
-                if let Some(sink) = trailers.as_deref_mut() {
-                    let text = String::from_utf8_lossy(&line);
-                    if let Some((name, value)) = text.trim_end().split_once(':') {
-                        let name = name.trim();
-                        if !name.bytes().all(is_token_byte) {
-                            return Err(());
-                        }
-                        sink.push((name.to_string(), value.trim().to_string()));
-                    }
-                }
+            // Consume the trailer section under the response's remaining
+            // header budget; it is validated even when nobody receives it.
+            // Values decode through the UTF-8 selector (lossy), names are
+            // validated like .NET's trailer parser.
+            let fields = read_trailer_section(reader, trailer_budget).await?;
+            if let Some(sink) = trailers.as_deref_mut() {
+                sink.extend(fields);
             }
+            return Ok(());
         }
         stream_exact_n(reader, writer, size).await?;
         let terminator = read_chunk_line(reader).await?;
@@ -4402,6 +4476,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             http10: false,
+            wire_len: 0,
         }
     }
 
@@ -4592,6 +4667,100 @@ mod tests {
                 ("X-Two".to_string(), "2".to_string())
             ]
         );
+    }
+
+    /// `HttpConnection` spends one 64 KiB budget per request: the head's own
+    /// bytes - status line, header lines and the blank terminator - leave the
+    /// trailer section only the remainder, the blank terminator of the
+    /// trailer section included.
+    #[tokio::test]
+    async fn response_trailers_share_the_heads_header_budget() {
+        let body: &[u8] = b"0\r\nA: 1\r\n\r\n";
+        // "A: 1\r\n" costs 6 bytes, the terminating "\r\n" costs 2.
+        for (left, ok) in [(8usize, true), (7, false), (5, false)] {
+            let mut head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+            head.wire_len = MAX_RESPONSE_HEADERS_LENGTH - left;
+            let mut reader = body;
+            let mut writer: Vec<u8> = Vec::new();
+            let result = stream_response_body(&mut reader, &mut writer, &head, "GET").await;
+            assert_eq!(result.is_ok(), ok, "remaining {left}");
+        }
+    }
+
+    /// Chunk size lines are handled by `ChunkedEncodingReadStream`'s own state
+    /// machine, not by `ParseHeaders`, so their extensions never spend the
+    /// header budget.
+    #[tokio::test]
+    async fn chunk_size_lines_do_not_spend_the_header_budget() {
+        let body: &[u8] = b"1;ext=0123456789abcdef\r\na\r\n0\r\n\r\n";
+        let mut head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        head.wire_len = MAX_RESPONSE_HEADERS_LENGTH - 2;
+        let mut reader = body;
+        let mut writer: Vec<u8> = Vec::new();
+        stream_response_body(&mut reader, &mut writer, &head, "GET")
+            .await
+            .unwrap();
+        assert!(writer.ends_with(b"1\r\na\r\n0\r\n\r\n"), "{writer:?}");
+    }
+
+    /// `ParseHeadersCore` replaces an obsolete fold's CRLF with two spaces and
+    /// keeps scanning; the field reaches the h2 leg as one value.
+    #[tokio::test]
+    async fn folded_response_trailers_join_with_two_spaces() {
+        let body: &[u8] = b"0\r\nA: b\r\n c\r\n\r\n";
+        let mut reader = body;
+        let mut writer = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let (_, _, trailers) =
+            stream_response_body_decoded_with_trailers(&mut reader, &mut writer, &head, "GET")
+                .await
+                .unwrap();
+        assert_eq!(trailers, vec![("A".to_string(), "b   c".to_string())]);
+    }
+
+    /// A continuation line with no field to fold into has an invalid header
+    /// name, and a trailer section is validated even when its fields go
+    /// nowhere: the decoded relay used to skip the check without a sink.
+    #[tokio::test]
+    async fn malformed_response_trailers_fail_without_a_trailer_sink() {
+        for body in [
+            &b"0\r\n c: x\r\n\r\n"[..],
+            &b"0\r\nbad name: x\r\n\r\n"[..],
+            &b"0\r\nno-colon\r\n\r\n"[..],
+        ] {
+            let mut reader = body;
+            let mut writer = Vec::new();
+            let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+            assert!(
+                stream_response_body_decoded(&mut reader, &mut writer, &head, "GET")
+                    .await
+                    .is_err(),
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    /// Skipped informational responses spend the same per-request budget as
+    /// the final head.
+    #[tokio::test]
+    async fn informational_responses_share_the_head_budget() {
+        let raw: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX: y\r\n\r\n";
+        let mut cursor = raw;
+        let head = read_response_head(&mut cursor, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(head.wire_len, raw.len());
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nX-Pad: ");
+        raw.extend(std::iter::repeat(b'a').take(MAX_RESPONSE_HEADERS_LENGTH - 45));
+        raw.extend_from_slice(b"\r\n\r\nHTTP/1.1 200 OK\r\n\r\n");
+        let mut cursor = raw.as_slice();
+        let error = read_response_head_checked(&mut cursor, std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error, HeadError::TooLarge);
     }
 
     /// A plain `Content-Length` body is copied byte for byte.
@@ -6226,6 +6395,7 @@ mod tests {
             reason: "café".to_string(),
             headers: Vec::new(),
             http10: false,
+            wire_len: 0,
         };
         stream_response_body(&mut reader, &mut writer, &head, "GET")
             .await

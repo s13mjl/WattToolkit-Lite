@@ -4481,6 +4481,7 @@ mod tests {
                 ("x-unknown".to_string(), "u1".to_string()),
             ],
             http10: false,
+            wire_len: 0,
         };
         let mut out = Vec::new();
         write_upgrade_head(&mut out, &head).await.unwrap();
