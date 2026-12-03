@@ -733,7 +733,11 @@ pub async fn pump_request_body<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         BodyFraming::Length(n) => {
             stream_exact_n(reader, writer, usize::try_from(n).map_err(|_| ())?).await
         }
-        BodyFraming::Chunked => relay_chunked_request(reader, writer).await,
+        // The unchecked helper has no request context; the production paths
+        // use the checked pump with the request's remaining budget.
+        BodyFraming::Chunked => {
+            relay_chunked_request(reader, writer, MAX_REQUEST_HEADER_COUNT).await
+        }
     }
 }
 
