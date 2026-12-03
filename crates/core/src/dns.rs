@@ -618,10 +618,10 @@ pub async fn resolve_a_checked(
 /// the cached candidate list is exhausted; the live answer is written back to
 /// the cache exactly as the original does.
 ///
-/// The unconfigured plain leg has a lazy stage too, but a different one: after
-/// the OS resolver's answers fail, the machine's DNS servers are queried
-/// through DnsClient (cache-aware, exactly like `QueryAsync`), so this function
-/// runs that leg instead of repeating the OS lookup.
+/// The unconfigured plain leg has no lazy stage of its own: the first pass
+/// already appends the DnsClient answers after the OS ones. This function
+/// remains for direct callers and answers with the machine's DNS servers
+/// (cache-aware, exactly like `QueryAsync`).
 pub async fn resolve_a_live(
     host: &str,
     dns: &str,
@@ -767,24 +767,21 @@ fn valid_scheme(scheme: &str) -> bool {
 /// first resolution already queried the network and a second live pass would
 /// only repeat it.
 ///
-/// The plain leg with configured servers is one `LookupClient.QueryAsync`
-/// (`AnalysisDomainIpAsync`): its response is final and no continuation
-/// exists. Without configured servers the enumeration is lazy in another way:
-/// the OS resolver's answers come first and the machine's DNS servers are
-/// queried through DnsClient only after those fail - a continuation is owed
-/// only when the OS resolver actually answered. A failed OS lookup throws in
-/// the first resolution (no continuation), and an empty one already runs the
-/// DnsClient leg there. The check and the resolution that follows it are not
-/// atomic - a concurrent request can populate or expire an entry - which only
-/// decides whether one extra pass runs on an all-endpoints-failed path.
-pub async fn resolve_a_from_cache(host: &str, dns: &str, use_doh: bool, doh_address: &str) -> bool {
+/// The plain legs are exhaustive on the first pass: configured servers are one
+/// `LookupClient.QueryAsync` whose response is final, and the unconfigured
+/// enumeration yields the OS answers and then the DnsClient answers (both
+/// unconditionally, like `AnalysisDomainIpAsync`), so nothing is owed there.
+/// The check and the resolution that follows it are not atomic - a concurrent
+/// request can populate or expire an entry - which only decides whether one
+/// extra pass runs on an all-endpoints-failed path.
+pub async fn resolve_a_from_cache(
+    host: &str,
+    _dns: &str,
+    use_doh: bool,
+    doh_address: &str,
+) -> bool {
     if !use_doh {
-        if has_configured_servers(dns) {
-            return false;
-        }
-        return system_addresses(host)
-            .await
-            .is_ok_and(|ips| !ips.is_empty());
+        return false;
     }
     let v6 = ipv6_resolution_enabled() && is_support_ipv6().await;
     let doh = doh_endpoint(doh_address);
@@ -830,9 +827,9 @@ fn parse_servers(dns: &str) -> Vec<IpAddr> {
 ///
 /// With configured servers only those are asked. Without any, the original's
 /// `dnsServers == null` branch yields the **system resolver's** addresses first
-/// (both families, no filter) and only after they fail queries the machine's
-/// DNS servers; here the first part returns the OS answers and the DnsClient
-/// leg is the lazy continuation run by the dial layer (`resolve_a_live`).
+/// (both families, no filter) and then always continues with the machine's DNS
+/// servers through DnsClient - `AnalysisDomainIpAsync` does not return early -
+/// so both legs are concatenated here too.
 ///
 /// A thrown failure (socket/timeout errors exhausted on the last server, or a
 /// truncated TCP answer) ends the enumeration: the later family is not queried,
@@ -862,16 +859,17 @@ async fn plain_then_system(
         }
         return (ips, false);
     }
-    let ips = match system_addresses(host).await {
+    let mut ips = match system_addresses(host).await {
         Ok(ips) => ips,
         // `Dns.GetHostAddressesAsync` throws on a failed lookup; the original's
         // enumeration aborts before any DnsClient query.
         Err(()) => return (Vec::new(), true),
     };
-    if !ips.is_empty() {
-        return (ips, false);
-    }
-    plain_system_servers(host, v6, use_cache).await
+    // `AnalysisDomainIpAsync` does not stop at the OS answers: the DnsClient
+    // leg (the machine's DNS servers, AAAA then A) always follows them.
+    let (dns_ips, aborted) = plain_system_servers(host, v6, use_cache).await;
+    ips.extend(dns_ips);
+    (ips, aborted)
 }
 
 /// The machine's own resolver (`Dns.GetHostAddressesAsync`) without a family
@@ -3015,9 +3013,8 @@ mod tests {
     }
 
     /// 续查判据：DoH 端点键命中才算欠一次实时查询（空地址映射到内置默认端点）；
-    /// 未配置服务器的明文腿仅在系统解析器给出地址时欠一次“系统 DNS 服务器”
-    /// 续查（系统解析失败会在首轮中止，不再续查）；配置服务器的明文腿是一次
-    /// QueryAsync，没有续查。
+    /// 明文腿在首轮即穷尽（未配置时系统答案后无条件追加 DnsClient 腿，
+    /// 配置时是一次 QueryAsync），任何明文形态都不再续查。
     #[tokio::test]
     async fn the_live_continuation_matches_the_original_legs() {
         let host = "precheck.test";
@@ -3036,11 +3033,10 @@ mod tests {
         assert!(resolve_a_from_cache(host, "", true, doh).await);
         // An unset address selects the built-in default endpoint, not this one.
         assert!(!resolve_a_from_cache(host, "", true, "").await);
-        // The unconfigured plain leg owes its DnsClient continuation only when
-        // the OS resolver answered; a failed OS lookup aborts the first
-        // resolution (no continuation). Configured servers are a single
-        // `QueryAsync` with no continuation.
-        assert!(resolve_a_from_cache("localhost", "", false, "").await);
+        // The plain legs are exhaustive on the first pass, so no form owes a
+        // continuation (the OS answers and the DnsClient answers arrive
+        // together, and configured servers are a single `QueryAsync`).
+        assert!(!resolve_a_from_cache("localhost", "", false, "").await);
         assert!(!resolve_a_from_cache("no-such-host-for-dns-a6f3.invalid", "", false, "").await);
         assert!(!resolve_a_from_cache(host, "1.1.1.1", false, "").await);
     }
