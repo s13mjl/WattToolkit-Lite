@@ -860,17 +860,6 @@ pub async fn read_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     Some(req)
 }
 
-/// Kestrel parses a request trailer section under the header limits
-/// (`MaxRequestHeadersTotalSize` + 2 bytes, `MaxRequestHeaderCount` 100);
-/// without a cap a client could hold the connection open with endless trailer
-/// fields while the origin waits for the terminating empty line.
-struct TrailerBudget {
-    bytes: usize,
-    byte_limit: usize,
-    fields: usize,
-    field_limit: usize,
-}
-
 /// Kestrel's `MaxRequestHeaderCount`: every request header field counts
 /// against it and the request trailer fields continue the same count
 /// (`HttpProtocol.IncrementRequestHeadersCount`, called from `OnHeader` and
@@ -946,30 +935,6 @@ pub(crate) fn trailer_allowance(headers: &[(String, String)]) -> TrailerAllowanc
     TrailerAllowance {
         fields: trailer_fields_left(headers),
         bytes: (32 * 1024 + 2).saturating_sub(initial),
-    }
-}
-
-impl TrailerBudget {
-    fn with_limits(allowance: TrailerAllowance) -> Self {
-        TrailerBudget {
-            bytes: 0,
-            byte_limit: allowance.bytes,
-            fields: 0,
-            field_limit: allowance.fields,
-        }
-    }
-
-    fn accept(&mut self, line_len: usize) -> bool {
-        self.bytes += line_len + 2;
-        self.fields += 1;
-        self.bytes <= self.byte_limit && self.fields <= self.field_limit
-    }
-
-    /// The blank line closing the section is consumed by `ParseHeaders` and
-    /// charged like any other line.
-    fn accept_terminator(&mut self) -> bool {
-        self.bytes += 2;
-        self.bytes <= self.byte_limit
     }
 }
 
@@ -1094,6 +1059,33 @@ async fn pump_read_strict_chunk_line<R: AsyncReadExt + Unpin>(
     }
 }
 
+/// [`read_request_trailer_line`] with the activity timeout made observable.
+async fn pump_read_request_trailer_line<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    idle: std::time::Duration,
+    remaining: usize,
+) -> Result<(Vec<u8>, usize), PumpFailure> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut cost = 0usize;
+    loop {
+        if pump_read(reader, &mut byte, idle).await? == 0 {
+            return Err(PumpFailure::ClientFailed);
+        }
+        cost += 1;
+        if byte[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok((line, cost));
+        }
+        line.push(byte[0]);
+        if cost >= remaining {
+            return Err(PumpFailure::ClientFailed);
+        }
+    }
+}
+
 async fn pump_read_chunk_line<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     idle: std::time::Duration,
@@ -1163,22 +1155,24 @@ pub(crate) async fn pump_request_body_checked<R: AsyncReadExt + Unpin, W: AsyncW
                 if size == 0 {
                     // Trailer section: consumed and dropped (YARP never
                     // forwards request trailers); only the empty line is sent.
-                    // The section continues Kestrel's request-header count.
-                    let mut budget = TrailerBudget::with_limits(trailers);
+                    // The section continues Kestrel's request-header budget -
+                    // field count and bytes, charged as it is consumed.
+                    let mut remaining = trailers.bytes;
+                    let mut fields_left = trailers.fields;
                     loop {
-                        let line = pump_read_chunk_line(reader, idle).await?;
+                        let (line, cost) =
+                            pump_read_request_trailer_line(reader, idle, remaining).await?;
+                        if cost > remaining {
+                            return Err(PumpFailure::ClientFailed);
+                        }
+                        remaining -= cost;
                         if line.is_empty() {
-                            if !budget.accept_terminator() {
-                                return Err(PumpFailure::ClientFailed);
-                            }
                             break;
                         }
-                        if !request_trailer_line_ok(&line) {
+                        if fields_left == 0 || !request_trailer_line_ok(&line) {
                             return Err(PumpFailure::ClientFailed);
                         }
-                        if !budget.accept(line.len()) {
-                            return Err(PumpFailure::ClientFailed);
-                        }
+                        fields_left -= 1;
                     }
                     pump_write(writer, b"\r\n", idle).await?;
                     return Ok(());
@@ -1268,22 +1262,22 @@ pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
         if size == 0 {
             // Consume the trailer section (or its empty terminator) under
             // Kestrel's header limits; the section continues the request's own
-            // header count.
-            let mut budget = TrailerBudget::with_limits(trailers);
+            // header budget, field count and bytes alike.
+            let mut remaining = trailers.bytes;
+            let mut fields_left = trailers.fields;
             loop {
-                let line = pump_read_chunk_line(reader, idle).await?;
+                let (line, cost) = pump_read_request_trailer_line(reader, idle, remaining).await?;
+                if cost > remaining {
+                    return Err(PumpFailure::ClientFailed);
+                }
+                remaining -= cost;
                 if line.is_empty() {
-                    if !budget.accept_terminator() {
-                        return Err(PumpFailure::ClientFailed);
-                    }
                     return Ok(body);
                 }
-                if !request_trailer_line_ok(&line) {
+                if fields_left == 0 || !request_trailer_line_ok(&line) {
                     return Err(PumpFailure::ClientFailed);
                 }
-                if !budget.accept(line.len()) {
-                    return Err(PumpFailure::ClientFailed);
-                }
+                fields_left -= 1;
             }
         }
         let mut left = size;
@@ -3238,22 +3232,22 @@ async fn relay_chunked_request<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin
         if size == 0 {
             // Trailer section under Kestrel's header limits, then the empty
             // line that ends the request body. `ParseHeaders` itself still
-            // takes bare-LF lines.
-            let mut budget = TrailerBudget::with_limits(trailers);
+            // takes bare-LF lines and charges the budget by bytes consumed.
+            let mut remaining = trailers.bytes;
+            let mut fields_left = trailers.fields;
             loop {
-                let line = read_chunk_line(reader).await?;
+                let (line, cost) = read_request_trailer_line(reader, remaining).await?;
+                if cost > remaining {
+                    return Err(());
+                }
+                remaining -= cost;
                 if line.is_empty() {
-                    if !budget.accept_terminator() {
-                        return Err(());
-                    }
                     break;
                 }
-                if !request_trailer_line_ok(&line) {
+                if fields_left == 0 || !request_trailer_line_ok(&line) {
                     return Err(());
                 }
-                if !budget.accept(line.len()) {
-                    return Err(());
-                }
+                fields_left -= 1;
             }
             write_body(writer, b"\r\n").await?;
             return Ok(());
@@ -3673,6 +3667,35 @@ async fn read_strict_chunk_line<R: AsyncReadExt + Unpin>(
             return Err(());
         }
         line.push(b);
+    }
+}
+
+/// One request trailer line the way `ParseHeaders` reads it: the line ends at
+/// LF (an optional preceding CR is stripped) and the read returns the wire
+/// bytes it consumed. `TakeMessageHeaders` trims to the remaining budget, so a
+/// line that cannot complete within `remaining` bytes fails here.
+async fn read_request_trailer_line<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    remaining: usize,
+) -> Result<(Vec<u8>, usize), ()> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut cost = 0usize;
+    loop {
+        if read_body(reader, &mut byte).await? == 0 {
+            return Err(());
+        }
+        cost += 1;
+        if byte[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok((line, cost));
+        }
+        line.push(byte[0]);
+        if cost >= remaining {
+            return Err(());
+        }
     }
 }
 
@@ -6605,6 +6628,32 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error, PumpFailure::ClientFailed);
+    }
+
+    /// A trailer line longer than the old 16 KiB cap is legal while the byte
+    /// budget allows it; the section is charged by wire bytes, the terminator
+    /// included.
+    #[tokio::test]
+    async fn a_long_request_trailer_line_spends_the_byte_budget() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"0\r\nA: ");
+        raw.extend(std::iter::repeat(b'v').take(20 * 1024));
+        raw.extend_from_slice(b"\r\n\r\n");
+        // "A: " + 20 KiB + CRLF, then the blank terminator.
+        let total = 3 + 20 * 1024 + 2 + 2;
+        for (bytes, ok) in [(total, true), (total - 1, false)] {
+            let mut reader = raw.as_slice();
+            let mut sink: Vec<u8> = Vec::new();
+            let result = pump_request_body_checked(
+                &mut reader,
+                &mut sink,
+                BodyFraming::Chunked,
+                TrailerAllowance { fields: 100, bytes },
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(result.is_ok(), ok, "bytes {bytes}");
+        }
     }
 
     /// The trailer budget is what `MaxRequestHeaderCount` leaves after the
