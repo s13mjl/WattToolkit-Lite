@@ -2713,7 +2713,123 @@ pub(crate) fn origin_wants_close(head: &ResponseHead) -> bool {
             }
         }
     }
-    close || (head.http10 && !keep_alive)
+    // `HttpConnection.ProcessKeepAliveHeader`: `timeout=0/1` or `max=0`
+    // retire the connection; a `timeout>=2` only caps its idle reuse.
+    close || keep_alive_retires(head) || (head.http10 && !keep_alive)
+}
+
+/// `Keep-Alive: timeout=N` / `max=0` (`ProcessKeepAliveHeader`): a `timeout`
+/// of 0 or 1 closes the connection, `max=0` the same. The list parsing is
+/// `GetNameValueListLength`-style: a value the parser rejects is ignored
+/// wholesale (no effect), items are comma-separated and OWS-trimmed, the name
+/// is a token, and the value is a token or a quoted string.
+fn keep_alive_retires(head: &ResponseHead) -> bool {
+    for (k, v) in &head.headers {
+        if !k.eq_ignore_ascii_case("Keep-Alive") {
+            continue;
+        }
+        let Some(items) = parse_name_value_list(v) else {
+            continue;
+        };
+        for (name, value) in items {
+            if name.eq_ignore_ascii_case("timeout") {
+                if let Some(raw) = value.as_deref() {
+                    if let Some(seconds) = parse_int32_header(raw) {
+                        if (0..=1).contains(&seconds) {
+                            return true;
+                        }
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("max") && value.as_deref() == Some("0") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `NameValueHeaderValue` list parsing (`GetNameValueListLength`): commas
+/// separate items, empty items are skipped, each item is `token[=token|"quoted"]`
+/// with OWS around the separator and the `=`. `None` when any item is invalid.
+fn parse_name_value_list(value: &str) -> Option<Vec<(String, Option<String>)>> {
+    let bytes = value.as_bytes();
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    loop {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Some(items);
+        }
+        let start = i;
+        while i < bytes.len() && is_token_byte(bytes[i]) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        let mut parsed_value = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                // `NameValueHeaderValue.Value` keeps the quotes, so a quoted
+                // `"5"` fails both the integer parse and the `max=0` compare.
+                parsed_value = Some(format!(
+                    "\"{}\"",
+                    String::from_utf8_lossy(&bytes[vstart..i])
+                ));
+                i += 1;
+            } else {
+                let vstart = i;
+                while i < bytes.len() && is_token_byte(bytes[i]) {
+                    i += 1;
+                }
+                if i == vstart {
+                    return None;
+                }
+                parsed_value = Some(String::from_utf8_lossy(&bytes[vstart..i]).into_owned());
+            }
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+        }
+        items.push((name, parsed_value));
+        if i >= bytes.len() {
+            return Some(items);
+        }
+        if bytes[i] != b',' {
+            return None;
+        }
+        i += 1;
+    }
+}
+
+/// `HeaderUtilities.TryParseInt32`: `int.TryParse` with `NumberStyles.None` -
+/// digits only, no sign and no whitespace.
+fn parse_int32_header(value: &str) -> Option<i32> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<i32>().ok()
 }
 
 /// Stream the response (head already read) back to the client.
@@ -6438,6 +6554,27 @@ mod tests {
             .unwrap();
         assert!(!head.http10);
         assert!(!origin_wants_close(&head), "1.1 defaults to keep-alive");
+    }
+
+    /// `ProcessKeepAliveHeader`: `timeout=0/1` and `max=0` retire the origin
+    /// connection; other timeouts do not, and an unparsable list is ignored.
+    #[test]
+    fn a_keep_alive_timeout_can_retire_the_origin_connection() {
+        let close = |headers: &[(&str, &str)]| origin_wants_close(&response_head(200, headers));
+        assert!(close(&[("Keep-Alive", "timeout=0")]));
+        assert!(close(&[("Keep-Alive", "timeout=1")]));
+        assert!(close(&[("Keep-Alive", "max=0")]));
+        assert!(close(&[("Keep-Alive", "timeout=1, max=5")]));
+        assert!(!close(&[("Keep-Alive", "timeout=5")]));
+        // `NumberStyles.None`: a sign or quotes fail the integer parse.
+        assert!(!close(&[("Keep-Alive", "timeout=+1")]));
+        assert!(!close(&[("Keep-Alive", "timeout=\"1\"")]));
+        // `max` only compares literally against `0`.
+        assert!(!close(&[("Keep-Alive", "max=\"0\"")]));
+        assert!(!close(&[("Keep-Alive", "max=00")]));
+        // An unparsable list has no effect at all.
+        assert!(!close(&[("Keep-Alive", "bad item")]));
+        assert!(!close(&[("Keep-Alive", "timeout=1;")]));
     }
 
     /// Any origin `Transfer-Encoding` makes YARP drop the copied
