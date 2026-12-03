@@ -3759,6 +3759,102 @@ fn invalid_header_value_char(value: &str) -> Option<char> {
         .find(|c| matches!(*c as u32, 0x00..=0x08 | 0x0a..=0x1f | 0x7f))
 }
 
+/// The header names Kestrel keeps known descriptors for (`_internedHeaderNames`,
+/// 91 entries; from aspnetcore v10.0.9 `HeaderNames`): YARP's copy runs these
+/// through the validating setters.
+const KNOWN_HEADER_NAMES: &[&str] = &[
+    "accept",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "accept-ranges",
+    "access-control-allow-credentials",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-allow-origin",
+    "access-control-expose-headers",
+    "access-control-max-age",
+    "access-control-request-headers",
+    "access-control-request-method",
+    "age",
+    "allow",
+    "alt-svc",
+    "authorization",
+    "baggage",
+    "cache-control",
+    "connection",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-location",
+    "content-md5",
+    "content-range",
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "content-type",
+    "cookie",
+    "correlation-context",
+    "date",
+    "dnt",
+    "etag",
+    "expect",
+    "expires",
+    "from",
+    "grpc-accept-encoding",
+    "grpc-encoding",
+    "grpc-message",
+    "grpc-status",
+    "grpc-timeout",
+    "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "keep-alive",
+    "last-modified",
+    "link",
+    "location",
+    "max-forwards",
+    "origin",
+    "pragma",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "range",
+    "referer",
+    "request-id",
+    "retry-after",
+    "sec-websocket-accept",
+    "sec-websocket-extensions",
+    "sec-websocket-key",
+    "sec-websocket-protocol",
+    "sec-websocket-version",
+    "server",
+    "set-cookie",
+    "strict-transport-security",
+    "te",
+    "traceparent",
+    "tracestate",
+    "trailer",
+    "transfer-encoding",
+    "translate",
+    "upgrade",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "vary",
+    "via",
+    "warning",
+    "www-authenticate",
+    "x-content-type-options",
+    "x-frame-options",
+    "x-powered-by",
+    "x-requested-with",
+    "x-ua-compatible",
+    "x-xss-protection",
+];
+
 /// The rejection YARP's header copy raises, in header order: a known
 /// header's value validation (`ValidateHeaderValueCharacters`;
 /// `InvalidAsciiOrControlChar` reads "Invalid non-ASCII or control
@@ -3780,7 +3876,10 @@ pub fn response_head_rejection(head: &ResponseHead) -> Option<String> {
             }
             continue;
         }
-        if canonical_header_name(name).is_none() {
+        if !KNOWN_HEADER_NAMES
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+        {
             continue;
         }
         if let Some(ch) = invalid_header_value_char(value) {
@@ -6905,6 +7004,11 @@ mod tests {
         );
         let unknown = response_head(200, &[("X-Custom", "text\u{7}")]);
         assert_eq!(response_head_rejection(&unknown), None);
+        let known_other = response_head(200, &[("X-Frame-Options", "text\u{7}")]);
+        assert_eq!(
+            response_head_rejection(&known_other).as_deref(),
+            Some("Invalid non-ASCII or control character in header: 0x0007")
+        );
         let tabbed = response_head(200, &[("Content-Type", "text\tplain")]);
         assert_eq!(response_head_rejection(&tabbed), None);
     }
