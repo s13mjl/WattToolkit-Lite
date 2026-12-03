@@ -733,10 +733,26 @@ async fn handle_h2_request(
             return Ok(());
         }
         head = http1::read_response_head(&mut response_reader, H2_HEAD_WAIT) => match head {
-            Some(head) => head,
+            Some(head) => {
+                // A violation queued while the error head was being written
+                // wins the race: Kestrel resets the stream instead of
+                // answering it.
+                if violation_rx.try_recv().is_ok() {
+                    if let Some(handle) = task.take() {
+                        handle.abort();
+                    }
+                    let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    return Ok(());
+                }
+                head
+            }
             None => {
                 if let Some(handle) = task.take() {
                     handle.abort();
+                }
+                if violation_rx.try_recv().is_ok() {
+                    let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    return Ok(());
                 }
                 return send_h2_error(respond, 502).await;
             }
@@ -1000,21 +1016,21 @@ async fn handle_h2_websocket(
         let client_pump = tokio::spawn(async move {
             let mut body_stream = body_stream;
             let mut origin_tx = origin_tx;
-            let client_reset = loop {
+            loop {
                 match body_stream.data().await {
                     Some(Ok(chunk)) => {
                         let _ = body_stream.flow_control().release_capacity(chunk.len());
                         if origin_tx.write_all(&chunk).await.is_err() {
-                            break true;
+                            break;
                         }
                     }
-                    Some(Err(_)) => break true,
-                    None => break false,
+                    Some(Err(_)) | None => break,
                 }
-            };
-            if !client_reset {
-                let _ = origin_tx.shutdown().await;
             }
+            // Always half-close the upstream leg: a reset leaves the origin
+            // waiting for frames that will never come, and a dropped split half
+            // does not signal EOF on its own.
+            let _ = origin_tx.shutdown().await;
         });
         let mut buf = vec![0u8; 16 * 1024];
         loop {
@@ -2959,7 +2975,7 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
     write_half: &mut W,
     req: &http1::HttpRequest,
     host: &str,
-    connect_host: &str,
+    _connect_host: &str,
     port: u16,
     rt: &MitmRuntime,
     pool: &UpstreamPool,
@@ -3024,6 +3040,11 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     502,
                     http1::ForwarderError::RequestBodyDestination,
                     http1::REQUEST_BODY_FAILED_MESSAGE.to_string(),
+                ),
+                UpstreamFailure::NoResponse => (
+                    502,
+                    http1::ForwarderError::Request,
+                    "An error occurred while sending the request.".to_string(),
                 ),
                 _ => (
                     502,
@@ -5883,9 +5904,15 @@ mod tests {
             let connector = test_client(&root);
 
             let mut tls = connect_test_client(&connector, addr).await;
-            tls.write_all(b"GET /hello HTTP/1.1\r\nHost: upstream.test\r\n\r\n")
-                .await
-                .unwrap();
+            tls.write_all(
+                format!(
+                    "GET /hello HTTP/1.1\r\nHost: upstream.test:{}\r\n\r\n",
+                    up_addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
             let answer = read_until(&mut tls, Some(b"\r\n\r\nok")).await;
             assert!(
                 String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK\r\n"),
