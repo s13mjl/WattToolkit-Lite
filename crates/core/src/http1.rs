@@ -1207,20 +1207,10 @@ pub async fn drain_request_body<R: AsyncReadExt + Unpin>(
     .map_err(|_| ())?
 }
 
-/// Buffer a chunked body completely: .NET cannot chunk over HTTP/1.0, so
-/// SocketsHttpHandler reads the whole content and sends a `Content-Length`.
-#[allow(clippy::result_unit_err)]
-pub async fn read_chunked_body<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
-    let mut body = Vec::new();
-    // No response head exists on this path, so the trailer section keeps the
-    // whole 64 KiB bound.
-    relay_chunked_decoded(reader, &mut body, None, MAX_RESPONSE_HEADERS_LENGTH).await?;
-    Ok(body)
-}
-
-/// [`read_chunked_body`] with the per-read activity window made observable for
-/// the HTTP/1.0 buffering path: a stalled or malformed client body is
-/// `TimedOut`/`ClientFailed`, which the forwarding legs answer as 504/400.
+/// Buffer a chunked request body completely with the per-read activity window
+/// made observable for the HTTP/1.0 buffering path: a stalled or malformed
+/// client body is `TimedOut`/`ClientFailed`, which the forwarding legs answer
+/// as 504/400.
 pub(crate) async fn read_chunked_body_checked<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     trailers: impl Into<TrailerAllowance>,
