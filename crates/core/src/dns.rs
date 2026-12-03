@@ -1235,13 +1235,18 @@ async fn resolve_tcp_outcome(
         .unwrap_or_else(|e| Err(DnsQueryError::Failed(format!("dns task failed: {e}"))));
         match result {
             Ok(answer) => {
-                if answer.ips.is_empty() && !answer.cname {
+                if !answer.answered {
                     last = TcpOutcome::Empty;
                     continue;
                 }
                 let ttl = cache_ttl(&CacheSource::Plain, answer.min_ttl);
                 let key: CacheKey = (host.to_string(), CacheSource::Plain, qtype);
-                cache_put(key, &answer.ips, ttl, answer.cname);
+                cache_put(
+                    key,
+                    &answer.ips,
+                    ttl,
+                    answer.answered && answer.ips.is_empty(),
+                );
                 log::debug!(
                     "[dns] TCP lookup {host} ({}) via {srv} -> {:?}",
                     qtype.url_name(),
@@ -1361,11 +1366,13 @@ pub async fn resolve_doh_typed(
     qtype: QType,
     use_cache: bool,
 ) -> Vec<IpAddr> {
-    let ips = doh_query_once(host, doh_address, qtype, use_cache).await;
+    let ips = doh_query_once(host, doh_address, qtype, use_cache, true).await;
     if !ips.is_empty() || qtype == QType::A {
         return ips;
     }
-    let fallback = doh_query_once(host, doh_address, QType::A, use_cache).await;
+    // The stand-in A query is not stored under the A key by the original; the
+    // combined result is written under the AAAA key below instead.
+    let fallback = doh_query_once(host, doh_address, QType::A, use_cache, false).await;
     // `DohAnalysisDomainIpAsync` stores the combined result - the A answers that
     // stood in for the empty AAAA response - under the original (AAAA) cache
     // key, so the next AAAA lookup hits without asking the endpoint again. The
@@ -1451,6 +1458,7 @@ async fn doh_query_once(
     doh_address: &str,
     qtype: QType,
     use_cache: bool,
+    store_cache: bool,
 ) -> Vec<IpAddr> {
     let key: CacheKey = (
         host.to_string(),
@@ -1498,7 +1506,9 @@ async fn doh_query_once(
             Vec::new()
         }
     };
-    cache_put(key, &ips, CACHE_TTL_CAP, false);
+    if store_cache {
+        cache_put(key, &ips, CACHE_TTL_CAP, false);
+    }
     ips
 }
 
@@ -1725,9 +1735,9 @@ async fn resolve_udp_outcome(
     .unwrap_or_else(|e| Err(DnsQueryError::Failed(format!("dns task failed: {e}"))));
     match result {
         Ok(answer) => {
-            let answered = !answer.ips.is_empty() || answer.cname;
+            let answered = answer.answered;
             let ttl = cache_ttl(&CacheSource::Plain, answer.min_ttl);
-            cache_put(key, &answer.ips, ttl, answer.cname);
+            cache_put(key, &answer.ips, ttl, answered && answer.ips.is_empty());
             if answered {
                 UdpOutcome::Served(answer.ips)
             } else {
@@ -1864,6 +1874,10 @@ struct ParsedAnswer {
     ips: Vec<IpAddr>,
     min_ttl: u32,
     cname: bool,
+    /// `ProcessResponseMessage`: the answer section answers the question when a
+    /// record is owned by the question name, or when any CNAME appears there.
+    /// An answer section that only carries other owners is not served.
+    answered: bool,
 }
 
 fn dns_query_udp_with(
@@ -2024,15 +2038,16 @@ fn dns_query_udp_once(
     if n < 12 {
         return Err(DnsAttemptError::Truncated);
     }
-    // `ValidateResponse` runs right after the parse: the first datagram is the
-    // response, and a different XID throws so the query is retried.
+    // `ProcessResponseMessage` checks the TC flag before the XID and RCODE: a
+    // truncated answer switches the whole list to TCP, whatever its ID.
+    if buf[2] & 0x02 != 0 {
+        return Err(DnsAttemptError::Truncated);
+    }
+    // `ValidateResponse` follows: the first datagram is the response, and a
+    // different XID throws so the query is retried.
     let id_bytes = id.to_be_bytes();
     if buf[0] != id_bytes[0] || buf[1] != id_bytes[1] {
         return Err(DnsAttemptError::Transient("dns xid mismatch".into()));
-    }
-    // `ProcessResponseMessage` checks the TC flag before the RCODE.
-    if buf[2] & 0x02 != 0 {
-        return Err(DnsAttemptError::Truncated);
     }
     let rcode = u16::from(buf[3] & 0x0F);
     if rcode != 0 {
@@ -2226,6 +2241,48 @@ fn parse_probe_response(buf: &[u8]) -> Result<ParsedAnswer, String> {
     parse_response(buf, None, true)
 }
 
+/// Decode one (possibly compressed) name to lowercase dotted ASCII. The
+/// returned index is where the name at `start` ends (two bytes for a pointer).
+fn read_name_canonical(buf: &[u8], start: usize) -> Result<(Vec<u8>, usize), String> {
+    let mut i = start;
+    let mut end = None;
+    let mut jumps = 0;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let Some(&first) = buf.get(i) else {
+            return Err("truncated name".into());
+        };
+        if first == 0 {
+            return Ok((out, end.unwrap_or(i + 1)));
+        }
+        if first & 0xC0 == 0xC0 {
+            let Some(&low) = buf.get(i + 1) else {
+                return Err("truncated name".into());
+            };
+            if end.is_none() {
+                end = Some(i + 2);
+            }
+            jumps += 1;
+            if jumps > 8 {
+                return Err("compression loop".into());
+            }
+            i = ((usize::from(first & 0x3F)) << 8) | usize::from(low);
+            continue;
+        }
+        let len = usize::from(first);
+        if len > 63 || i + 1 + len > buf.len() {
+            return Err("truncated name".into());
+        }
+        if !out.is_empty() {
+            out.push(b'.');
+        }
+        for &byte in &buf[i + 1..i + 1 + len] {
+            out.push(byte.to_ascii_lowercase());
+        }
+        i += 1 + len;
+    }
+}
+
 fn parse_response(
     buf: &[u8],
     only: Option<QType>,
@@ -2238,14 +2295,25 @@ fn parse_response(
     let nscount = u16::from_be_bytes([buf[8], buf[9]]) as usize;
     let arcount = u16::from_be_bytes([buf[10], buf[11]]) as usize;
     let mut i = 12usize;
+    let mut question_name: Vec<u8> = Vec::new();
     while i < buf.len() && buf[i] != 0 {
-        let len = buf[i] as usize;
+        let len = usize::from(buf[i]);
+        if len > 63 || i + 1 + len > buf.len() {
+            return Err("truncated question".into());
+        }
+        if !question_name.is_empty() {
+            question_name.push(b'.');
+        }
+        for &byte in &buf[i + 1..i + 1 + len] {
+            question_name.push(byte.to_ascii_lowercase());
+        }
         i += 1 + len;
     }
     if i + 5 > buf.len() {
         return Err("truncated question".into());
     }
     i += 5;
+    let mut owner_answered = false;
     let want_a = only.is_none() || only == Some(QType::A);
     let want_aaaa = only.is_none() || only == Some(QType::Aaaa);
     let mut out = Vec::new();
@@ -2256,15 +2324,8 @@ fn parse_response(
         if i >= buf.len() {
             return Err("truncated record".into());
         }
-        if buf[i] & 0xC0 == 0xC0 {
-            i += 2;
-        } else {
-            while i < buf.len() && buf[i] != 0 {
-                let len = buf[i] as usize;
-                i += 1 + len;
-            }
-            i += 1;
-        }
+        let (owner, next) = read_name_canonical(buf, i)?;
+        i = next;
         if i + 10 > buf.len() {
             return Err("truncated record".into());
         }
@@ -2283,6 +2344,9 @@ fn parse_response(
         if in_answers && rtype == 5 {
             cname = true;
         }
+        if in_answers && owner == question_name {
+            owner_answered = true;
+        }
         if in_answers || all_sections {
             if want_a && rtype == 1 && rdlen == 4 && i + 4 <= buf.len() {
                 out.push(IpAddr::from([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]));
@@ -2299,6 +2363,7 @@ fn parse_response(
         ips: out,
         min_ttl: if min_ttl == u32::MAX { 0 } else { min_ttl },
         cname,
+        answered: owner_answered || cname,
     })
 }
 
@@ -2498,6 +2563,26 @@ mod tests {
             b.extend_from_slice(rdata);
         }
         b
+    }
+
+    /// `ProcessResponseMessage`: an answer section must answer the question.
+    /// A record owned by another name is a miss (the next server is asked),
+    /// while any CNAME in the answer section counts as answered.
+    #[test]
+    fn an_answer_for_another_owner_is_not_served() {
+        let mut buf = response_with(&[(300, 1, &[1, 2, 3, 4])]);
+        // header(12) + question name www.example.com(17) + qtype/qclass(4)
+        let answer_at = 33;
+        assert_eq!(&buf[answer_at..answer_at + 2], &[0xC0, 0x0C]);
+        let other = [1u8, b'b', 4, b't', b'e', b's', b't', 0];
+        buf.splice(answer_at..answer_at + 2, other.iter().copied());
+        let parsed = parse_a_response(&buf, QType::A).unwrap();
+        assert!(!parsed.answered);
+        assert_eq!(parsed.ips, vec![IpAddr::from([1, 2, 3, 4])]);
+
+        let cname = response_with(&[(30, 5, b"x")]);
+        let parsed = parse_a_response(&cname, QType::A).unwrap();
+        assert!(parsed.cname && parsed.answered);
     }
 
     #[test]
