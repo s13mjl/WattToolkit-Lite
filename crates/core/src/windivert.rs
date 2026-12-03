@@ -579,28 +579,82 @@ fn modify_dns_packet(
         return None;
     }
     // The original DnsInterceptor handles both IPv4 and IPv6 (`IPv4Header` /
-    // `IPv6Header` branches). IPv6 extension headers are not used by the Windows
-    // stub resolver, so the fixed 40-byte header is sufficient here.
+    // `IPv6Header` branches). The UDP header is located the way
+    // `WinDivertHelperParsePacket` locates it: IPv4 through the IHL, IPv6 by
+    // walking its extension chain (hop-by-hop, routing, fragment, destination
+    // options, authentication header).
     let version = packet[0] >> 4;
-    let ipv4_ihl = if version == 4 {
+    let udp = if version == 4 {
         if n < 28 || packet[9] != 17 {
             return None;
         }
+        // `WinDivertHelperParsePacket` rejects a packet whose IP length field
+        // disagrees with the captured size; without a successful parse the
+        // original answers nothing and reinjects the packet unchanged.
+        if usize::from(u16::from_be_bytes([packet[2], packet[3]])) != n {
+            return None;
+        }
         let ihl = ((packet[0] & 0x0f) as usize) * 4;
-        if n < ihl + 8 + 12 {
+        if ihl < 20 || n < ihl + 8 + 12 {
             return None;
         }
-        Some(ihl)
+        ihl
     } else if version == 6 {
-        // 40-byte fixed header + 8-byte UDP header + 12-byte DNS header.
-        if n < 60 || packet[6] != 17 {
+        if n < 48 {
             return None;
         }
-        None
+        if usize::from(u16::from_be_bytes([packet[4], packet[5]])) != n - 40 {
+            return None;
+        }
+        let mut next = packet[6];
+        let mut off = 40usize;
+        loop {
+            match next {
+                17 => break, // UDP
+                0 | 43 | 60 => {
+                    if off + 8 > n {
+                        return None;
+                    }
+                    let len = (usize::from(packet[off + 1]) + 1) * 8;
+                    if off + len > n {
+                        return None;
+                    }
+                    next = packet[off];
+                    off += len;
+                }
+                44 => {
+                    if off + 8 > n {
+                        return None;
+                    }
+                    next = packet[off];
+                    off += 8;
+                }
+                51 => {
+                    if off + 8 > n {
+                        return None;
+                    }
+                    let len = (usize::from(packet[off + 1]) + 2) * 4;
+                    if off + len > n {
+                        return None;
+                    }
+                    next = packet[off];
+                    off += len;
+                }
+                _ => return None,
+            }
+        }
+        if n < off + 8 + 12 {
+            return None;
+        }
+        off
     } else {
         return None;
     };
-    let udp = if let Some(ihl) = ipv4_ihl { ihl } else { 40 };
+    // Like `WinDivertHelperParsePacket`, the UDP length field must cover
+    // exactly the bytes that follow the extension chain.
+    if usize::from(u16::from_be_bytes([packet[udp + 4], packet[udp + 5]])) != n - udp {
+        return None;
+    }
     let dns = udp + 8;
     // Only answer standard queries (`Request.OperationCode == OperationCode.Query`
     // and `Questions.Count > 0` in the original DnsInterceptor).
@@ -707,7 +761,7 @@ fn modify_dns_packet(
 
     match version {
         4 => {
-            let ihl = ipv4_ihl.expect("IPv4 header length");
+            let ihl = udp;
             let mut src = [0u8; 4];
             let mut dst = [0u8; 4];
             src.copy_from_slice(&packet[12..16]);
@@ -726,10 +780,12 @@ fn modify_dns_packet(
             dst.copy_from_slice(&packet[24..40]);
             packet[8..24].copy_from_slice(&dst);
             packet[24..40].copy_from_slice(&src);
-            // IPv6 payload length excludes the fixed 40-byte header; IPv6 has
+            // IPv6 payload length excludes the fixed 40-byte header but covers
+            // the extension chain, the UDP header and the DNS payload; IPv6 has
             // no header checksum, and the UDP checksum is recomputed by
             // WinDivertHelperCalcChecksums after this function returns.
-            packet[4..6].copy_from_slice(&((resp.len() + 8) as u16).to_be_bytes());
+            let payload_len = udp - 40 + 8 + resp.len();
+            packet[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
         }
         _ => unreachable!(),
     }
@@ -843,7 +899,7 @@ mod tests {
         let udp = 40;
         packet[udp..udp + 2].copy_from_slice(&51000u16.to_be_bytes());
         packet[udp + 2..udp + 4].copy_from_slice(&53u16.to_be_bytes());
-        packet[udp + 4..udp + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        packet[udp + 4..udp + 6].copy_from_slice(&((udp_len + 8) as u16).to_be_bytes());
         let dns = udp + 8;
         packet[dns..dns + 2].copy_from_slice(&0x1234u16.to_be_bytes());
         packet[dns + 2..dns + 4].copy_from_slice(&[0x01, 0x00]);
@@ -955,6 +1011,34 @@ mod tests {
         assert_eq!(&payload[6..8], &[0x00, 0x01]);
         assert_eq!(&payload[payload.len() - 4..], &[127, 0, 0, 1]);
         assert_ne!(addr[9] & FLAG_IPV6, 0);
+    }
+
+    #[test]
+    fn an_ipv6_query_behind_a_hop_by_hop_header_is_answered() {
+        let domains = intercept_set();
+        let (mut packet, total, mut addr) = dns_query_v6("store.steamcommunity.com", 1);
+        // Insert an 8-byte hop-by-hop header between the IPv6 header and UDP,
+        // the way WinDivertHelperParsePacket expects packets to be located.
+        packet.copy_within(40..total as usize, 48);
+        packet[40] = 17; // next header: UDP
+        packet[41] = 0; // header length: 8 bytes
+        packet[6] = 0; // IPv6 next header: hop-by-hop options
+        let total = total + 8;
+        packet[4..6].copy_from_slice(&((total as u16 - 40) as u16));
+        let mut len = total;
+        assert_eq!(
+            windivert_modify_dns_packet(&mut packet, &mut len, &mut addr, &domains).as_deref(),
+            Some("store.steamcommunity.com")
+        );
+        let payload = &packet[56..len as usize];
+        assert_eq!(&payload[2..4], &[0x80, 0x00]);
+        assert_eq!(&payload[6..8], &[0x00, 0x01]);
+        assert_eq!(&payload[payload.len() - 4..], &[127, 0, 0, 1]);
+        // The payload length covers the extension header, UDP and the answer.
+        assert_eq!(
+            u16::from_be_bytes([packet[4], packet[5]]) as usize,
+            8 + 8 + (len as usize - 56)
+        );
     }
 
     #[test]
