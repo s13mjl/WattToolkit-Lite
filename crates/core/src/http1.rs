@@ -3348,11 +3348,9 @@ async fn read_trailer_section<R: AsyncReadExt + Unpin>(
         if line[0] == b' ' || line[0] == b'\t' {
             // `ParseHeadersCore` replaces the CRLF with SPSP and keeps
             // scanning; the continuation keeps its own leading OWS. With no
-            // field to continue the line has an invalid name.
+            // field to continue the fold is invalid.
             let Some((_, value)) = pending.as_mut() else {
-                return Err(BodyRelayFailure::InvalidHeaderName(
-                    String::from_utf8_lossy(&line).to_string(),
-                ));
+                return Err(BodyRelayFailure::FoldedHeaderInvalid);
             };
             value.push_str("  ");
             value.push_str(&String::from_utf8_lossy(&line));
@@ -3671,6 +3669,9 @@ pub(crate) enum BodyRelayFailure {
     /// A trailer line the parser rejects (`net_http_invalid_response_header_name`
     /// with the offending text).
     InvalidHeaderName(String),
+    /// A continuation line with no field to fold into
+    /// (`net_http_invalid_response_folded_header`).
+    FoldedHeaderInvalid,
     /// The copy was canceled (client write failure or the idle timeout); the
     /// connection is already gone and nothing is appended.
     Canceled,
@@ -3699,6 +3700,7 @@ impl BodyRelayFailure {
             BodyRelayFailure::InvalidHeaderName(text) => {
                 format!("The response contains an invalid header name: '{text}'.")
             }
+            BodyRelayFailure::FoldedHeaderInvalid => "Received an invalid folded header.".to_string(),
             BodyRelayFailure::Canceled => String::new(),
         }
     }
@@ -5458,6 +5460,19 @@ mod tests {
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
         let suffix = "ResponseBody:The response contains an invalid header name: 'bad name'.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(text.ends_with(&expected), "{text}");
+
+        // A fold with nothing to continue it is the folded-header text.
+        let mut reader: &[u8] = b"0\r\n x\r\n\r\n";
+        let mut writer = Vec::new();
+        let keep =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep.0);
+        let text = String::from_utf8_lossy(&writer);
+        let suffix = "ResponseBody:Received an invalid folded header.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
     }
