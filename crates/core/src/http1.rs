@@ -4561,8 +4561,9 @@ pub fn forwarder_error_with_status(
 }
 
 /// YARP rebuilds the outbound request from Kestrel's decoded path
-/// (`PathNormalizer.DecodePath`) and `EncodePath`; the query is forwarded raw
-/// except a literal `#`, which `QueryString.ToUriComponent` escapes.
+/// (`PathNormalizer.DecodePath`) and `EncodePath`; the query goes through
+/// `QueryString.ToUriComponent` and then the `Uri` the destination string
+/// builds (`uri_query_component`).
 pub fn outbound_path(raw_target: &str) -> String {
     let (raw_path, query) = match raw_target.split_once('?') {
         Some((path, query)) => (path, Some(query)),
@@ -4570,9 +4571,47 @@ pub fn outbound_path(raw_target: &str) -> String {
     };
     let path = encode_path(&remove_dot_segments(&decode_path(raw_path)));
     match query {
-        Some(query) => format!("{path}?{}", query.replace('#', "%23")),
+        Some(query) => format!("{path}?{}", uri_query_component(query)),
         None => path,
     }
+}
+
+/// `QueryString.ToUriComponent` only escapes `#`; the `Uri` built from the
+/// destination string canonicalizes the rest of the query (probe matrix): a
+/// valid `%HH` escape survives verbatim, hex case included, a stray `%`
+/// becomes `%25`, RFC 3986's query characters stay as they are, and every
+/// other byte - `[`, `]`, backtick, controls, `"`, `<`, `>`, `{`, `}`, `|`,
+/// `^`, `\` - is escaped as an upper-case UTF-8 octet.
+fn uri_query_component(raw: &str) -> String {
+    const LEGAL: &[u8] =
+        b"!$&'()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~";
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'#' {
+            out.push_str("%23");
+            i += 1;
+        } else if byte == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push_str(&raw[i..i + 3]);
+            i += 3;
+        } else if byte == b'%' {
+            out.push_str("%25");
+            i += 1;
+        } else if LEGAL.contains(&byte) {
+            out.push(byte as char);
+            i += 1;
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The origin-form outbound path: an asterisk-form target (`OPTIONS *`) has an
@@ -4594,12 +4633,17 @@ pub fn outbound_path_absolute(raw: &str) -> String {
         Some((path, rest)) => (path.split('#').next().unwrap_or(""), Some(rest)),
         None => (raw.split('#').next().unwrap_or(""), None),
     };
-    let mut path = encode_path(&remove_dot_segments(&decode_path_with(path_part, false)));
+    // `Uri` rewrites a raw backslash to a path separator before decoding and
+    // dot-removal (probe: "http://host/a\..\b" is "/b"); an escaped `%5C`
+    // stays a character. Origin-form targets keep the backslash, which YARP
+    // then escapes.
+    let path_part = path_part.replace('\\', "/");
+    let mut path = encode_path(&remove_dot_segments(&decode_path_with(&path_part, false)));
     if !path.starts_with('/') {
         path.insert(0, '/');
     }
     match query {
-        Some(query) => format!("{path}?{}", query.replace('#', "%23")),
+        Some(query) => format!("{path}?{}", uri_query_component(query)),
         None => path,
     }
 }
@@ -8664,6 +8708,17 @@ mod tests {
             ("/a?x=%2F&y=%20", "/a?x=%2F&y=%20"),
             ("/a?q=caf%C3%A9", "/a?q=caf%C3%A9"),
             ("/a?x=1#frag", "/a?x=1%23frag"),
+            // The destination `Uri` canonicalizes the query: valid escapes stay
+            // verbatim (hex case kept), a stray `%` becomes `%25`, and bytes
+            // outside the query set are escaped upper-case.
+            ("/a?x=[1]", "/a?x=%5B1%5D"),
+            ("/a?x={a}", "/a?x=%7Ba%7D"),
+            ("/a?x=a|b", "/a?x=a%7Cb"),
+            ("/a?x=%zz", "/a?x=%25zz"),
+            ("/a?x=%2f", "/a?x=%2f"),
+            ("/a?x=a`b", "/a?x=a%60b"),
+            ("/a?x=a\\b", "/a?x=a%5Cb"),
+            ("/a?x=a\tb", "/a?x=a%09b"),
             ("/%2e%2e/", "/"),
             ("/a/%2E%2E/b", "/b"),
             ("/a%3Fb", "/a%3Fb"),
@@ -8724,6 +8779,14 @@ mod tests {
             ("/%2e%2e/x", "/x"),
             ("/a/.", "/a/"),
             ("/a/..", "/"),
+            // `Uri` treats a raw backslash as a separator; `%5C` stays a byte.
+            ("/a\\b", "/a/b"),
+            ("/a\\..\\b", "/b"),
+            ("/a%5Cb", "/a%5Cb"),
+            // The query is canonicalized by the destination `Uri` as well.
+            ("/a?x=[1]", "/a?x=%5B1%5D"),
+            ("/a?x=%zz", "/a?x=%25zz"),
+            ("/a?x=a\\b", "/a?x=a%5Cb"),
         ] {
             assert_eq!(outbound_path_absolute(raw), expected, "raw: {raw:?}");
         }
