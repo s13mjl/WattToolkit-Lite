@@ -2052,6 +2052,114 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    /// Real-network smoke test for the System/PAC CONNECT leg: the plaintext
+    /// proxy answers the CONNECT, sniffs the TLS record, hands the tunnel to the
+    /// decrypting leg, and reaches the manifest's pinned GitHub address with a
+    /// client that trusts the test CA. Ignored: needs the public network.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn a_real_github_connect_tunnel_is_decrypted_and_forwarded() {
+        let root = crate::cert::test_root();
+        let entry: crate::model::AccelerateProject = serde_json::from_str(
+            r#"{"id":"gh","name":"GitHub","match_domain_names":"github.com",
+                 "forward_domain_names":"20.207.73.82",
+                 "ignore_ssl_cert_verification":true,"three_state_enable":true}"#,
+        )
+        .unwrap();
+        let tree = crate::manifest::test_tree(vec![entry]);
+        let cfg = ProxySettings {
+            use_doh: false,
+            ..Default::default()
+        };
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mitm_log_tx, _mitm_log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mitm_rt = crate::mitm::MitmRuntime {
+            cm: Arc::new(crate::cert::CertificateManager::with_root(root.clone())),
+            cache: Arc::new(crate::cert::LeafCache::default()),
+            root: root.clone(),
+            config: Arc::new(RwLock::new(cfg.clone())),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx: mitm_log_tx,
+            domains: Arc::new(RwLock::new(Vec::new())),
+            manifest: Arc::new(RwLock::new(tree.clone())),
+        };
+        let rt = FwdRuntime {
+            config: Arc::new(RwLock::new(cfg)),
+            domains: Arc::new(RwLock::new(vec!["github.com".to_string()])),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: Some(Arc::new(mitm_rt)),
+            upstream_pool: Arc::default(),
+            manifest: Arc::new(RwLock::new(tree)),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = client.read(&mut byte).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        crate::mitm::ensure_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root.der.clone()))
+            .unwrap();
+        let tls_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let mut tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("github.com").unwrap(),
+                client,
+            )
+            .await
+            .unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // The tunnel closes without a TLS `close_notify` after the response, which
+        // rustls reports as `UnexpectedEof`; the bytes already read are the answer.
+        let mut answer = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), tls.read(&mut buf)).await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => answer.extend_from_slice(&buf[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 200")
+                || text.starts_with("HTTP/1.1 301")
+                || text.starts_with("HTTP/1.1 302"),
+            "{}",
+            &text[..text.len().min(300)]
+        );
+        task.await.unwrap().unwrap();
+    }
+
     /// Kestrel keeps an HTTP/1.1 proxy connection open for the next request;
     /// two absolute-form requests over one client connection must each be
     /// forwarded. The upstream here answers `Connection: close` with a
