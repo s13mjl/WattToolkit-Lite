@@ -3574,19 +3574,37 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             }
         }
     } else if chunk_unframed {
-        if relay_chunked_encode(&mut reader, &mut writer)
-            .await
-            .is_err()
-        {
+        if let Err(failure) = relay_chunked_encode(&mut reader, &mut writer).await {
+            if client.is_some() && writer.head_pending() {
+                let keep =
+                    answer_body_failure_before_start(&mut writer, &failure, http10, client_close)
+                        .await?;
+                return Ok((keep, writer.moved, false));
+            }
             return abort_started_response(&mut writer).await;
         }
     } else {
         // No framing: the body runs until the upstream closes.
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = match read_body(&mut reader, &mut buf).await {
+            let n = match read_body_classified(&mut reader, &mut buf).await {
                 Ok(n) => n,
-                Err(()) => return abort_started_response(&mut writer).await,
+                Err(failure) => {
+                    // `HandleResponseBodyErrorAsync`: a copy failure before the
+                    // first body byte clears the response and answers 502 with
+                    // the copy's own text; one after it aborts the connection.
+                    if client.is_some() && writer.head_pending() {
+                        let keep = answer_body_failure_before_start(
+                            &mut writer,
+                            &failure,
+                            http10,
+                            client_close,
+                        )
+                        .await?;
+                        return Ok((keep, writer.moved, false));
+                    }
+                    return abort_started_response(&mut writer).await;
+                }
             };
             if n == 0 {
                 break;
@@ -3857,11 +3875,7 @@ async fn read_trailer_line<R: AsyncReadExt + Unpin>(
     let mut byte = [0u8; 1];
     let mut cost = 0usize;
     loop {
-        if read_body(reader, &mut byte)
-            .await
-            .map_err(|_| BodyRelayFailure::Canceled)?
-            == 0
-        {
+        if read_body_classified(reader, &mut byte).await? == 0 {
             return Err(BodyRelayFailure::PrematureEof);
         }
         cost += 1;
@@ -4012,17 +4026,31 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
             return Ok(());
         }
         relayed = true;
+        // Read the chunk's first entity bytes before announcing its size line:
+        // YARP starts the response on the first body write, so a failure with
+        // no entity byte must still take the unstarted-502 branch instead of
+        // leaving half a chunk on the wire.
+        let mut first = vec![0u8; size.min(16 * 1024)];
+        let n = read_body_classified(reader, &mut first).await?;
+        if n == 0 {
+            return Err(BodyRelayFailure::PrematureEof);
+        }
         write_body(writer, format!("{size:x}\r\n").as_bytes())
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        write_body(writer, &first[..n])
             .await
             .map_err(|_| BodyRelayFailure::Canceled)?;
         // Chunk data that ends early is the generic premature end; a canceled
         // copy stays canceled (no text is appended to a dead connection).
-        stream_exact_classified(reader, writer, size)
-            .await
-            .map_err(|failure| match failure {
-                BodyRelayFailure::LengthShortfall(_) => BodyRelayFailure::PrematureEof,
-                other => other,
-            })?;
+        if n < size {
+            stream_exact_classified(reader, writer, size - n)
+                .await
+                .map_err(|failure| match failure {
+                    BodyRelayFailure::LengthShortfall(_) => BodyRelayFailure::PrematureEof,
+                    other => other,
+                })?;
+        }
         // Kestrel writes the chunk's trailing CRLF together with its data; the
         // origin's own terminator is validated afterwards. A missing or invalid
         // terminator therefore still leaves a complete chunk on the client
@@ -4044,26 +4072,34 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
 async fn relay_chunked_encode<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     writer: &mut W,
-) -> Result<(), ()> {
+) -> Result<(), BodyRelayFailure> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut relayed = false;
     loop {
-        let n = read_body(reader, &mut buf).await?;
+        let n = read_body_classified(reader, &mut buf).await?;
         if n == 0 {
             break;
         }
         relayed = true;
         let size_line = format!("{n:x}\r\n");
-        write_body(writer, size_line.as_bytes()).await?;
-        write_body(writer, &buf[..n]).await?;
-        write_body(writer, b"\r\n").await?;
+        write_body(writer, size_line.as_bytes())
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        write_body(writer, &buf[..n])
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
+        write_body(writer, b"\r\n")
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
     }
     if !relayed {
         // An empty body completes with `Content-Length: 0` and no coding at
         // all, so no chunk terminator may be written.
         return Ok(());
     }
-    write_body(writer, b"0\r\n\r\n").await
+    write_body(writer, b"0\r\n\r\n")
+        .await
+        .map_err(|_| BodyRelayFailure::Canceled)
 }
 
 /// Relay one chunked body as decoded entity bytes: chunk sizes, CRLFs and the
@@ -4122,6 +4158,22 @@ async fn read_body<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> R
         .await
         .map_err(|_| ())?
         .map_err(|_| ())
+}
+
+/// [`read_body`] classified the way YARP's response copy reports a read
+/// failure: the activity window expiring cancels the copy
+/// (`OperationCanceledException` -> `ResponseBodyCanceled`), while any other
+/// transport failure is SocketsHttpHandler's `HttpIOException` with
+/// `HttpRequestError.ResponseEnded` - "The response ended prematurely."
+async fn read_body_classified<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> Result<usize, BodyRelayFailure> {
+    match tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read(buf)).await {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(_)) => Err(BodyRelayFailure::PrematureEof),
+        Err(_) => Err(BodyRelayFailure::Canceled),
+    }
 }
 
 /// Copy one body slice, bounding each individual write by the activity timeout.
@@ -4316,11 +4368,7 @@ async fn read_chunk_line_classified<R: AsyncReadExt + Unpin>(
     let mut byte = [0u8; 1];
     let mut consumed = 0usize;
     loop {
-        if read_body(reader, &mut byte)
-            .await
-            .map_err(|_| BodyRelayFailure::Canceled)?
-            == 0
-        {
+        if read_body_classified(reader, &mut byte).await? == 0 {
             return Err(BodyRelayFailure::PrematureEof);
         }
         consumed += 1;
@@ -4356,9 +4404,7 @@ async fn stream_exact_classified<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
     let mut buf = vec![0u8; 16 * 1024];
     while remaining > 0 {
         let want = remaining.min(buf.len());
-        let n = read_body(reader, &mut buf[..want])
-            .await
-            .map_err(|_| BodyRelayFailure::Canceled)?;
+        let n = read_body_classified(reader, &mut buf[..want]).await?;
         if n == 0 {
             return Err(BodyRelayFailure::LengthShortfall(remaining as u64));
         }
@@ -4551,9 +4597,7 @@ async fn relay_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
     let mut buf = vec![0u8; 64 * 1024];
     while n > 0 {
         let to_read = n.min(buf.len());
-        let r = read_body(reader, &mut buf[..to_read])
-            .await
-            .map_err(|_| BodyRelayFailure::Canceled)?;
+        let r = read_body_classified(reader, &mut buf[..to_read]).await?;
         if r == 0 {
             return Err(BodyRelayFailure::LengthShortfall(n as u64));
         }
@@ -7400,6 +7444,110 @@ mod tests {
         assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
         assert!(!text.to_lowercase().contains("connection:"), "{text}");
         assert!(text.ends_with("\r\n\r\n"), "{text}");
+    }
+
+    /// A reader that delivers `data` and then fails like a reset connection.
+    /// EOF would be a legal end for a close-delimited body, so the failure has
+    /// to be a transport error.
+    struct ResettingReader {
+        data: &'static [u8],
+    }
+
+    impl tokio::io::AsyncRead for ResettingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.data.is_empty() {
+                return std::task::Poll::Ready(Err(std::io::Error::other("connection reset")));
+            }
+            let n = this.data.len().min(buf.remaining());
+            buf.put_slice(&this.data[..n]);
+            this.data = &this.data[n..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A close-delimited origin that breaks before its first body byte fails
+    /// the copy while `Response.HasStarted` is still false: YARP clears the
+    /// head and answers 502 with the copy's own text instead of dropping the
+    /// connection with no status line. The chunked reader classifies the reset
+    /// the same way.
+    #[tokio::test]
+    async fn a_close_delimited_origin_reset_before_its_first_byte_answers_502() {
+        let mut reader = ResettingReader { data: b"" };
+        let mut writer = Vec::new();
+        let head = response_head(200, &[]);
+        let (keep, _moved, origin_clean) =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep);
+        assert!(!origin_clean);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        let suffix = "ResponseBodyDestination:The response ended prematurely.";
+        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
+        assert!(text.ends_with(&expected), "{text}");
+        assert!(!text.contains("200 OK"), "{text}");
+
+        // Once a chunk reached the client the response has started: abort, no
+        // text and no terminator.
+        let mut reader = ResettingReader { data: b"hi" };
+        let mut writer = Vec::new();
+        let result =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await;
+        assert!(result.is_err());
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.ends_with("\r\nhi\r\n"), "{text}");
+        assert!(!text.contains("ResponseBody"), "{text}");
+
+        // A chunked origin whose first chunk line hits the reset is the same
+        // unstarted failure.
+        let chunked = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let mut reader = ResettingReader { data: b"" };
+        let mut writer = Vec::new();
+        let (keep, _moved, origin_clean) = stream_response_body_for_client(
+            &mut reader,
+            &mut writer,
+            &chunked,
+            "GET",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(keep);
+        assert!(!origin_clean);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.ends_with(&expected), "{text}");
+
+        // A size line whose chunk data never arrives is still unstarted: the
+        // response head may only follow the first entity byte, so no `5\r\n`
+        // reaches the client.
+        let mut reader = ResettingReader { data: b"5\r\n" };
+        let mut writer = Vec::new();
+        let (keep, _moved, origin_clean) = stream_response_body_for_client(
+            &mut reader,
+            &mut writer,
+            &chunked,
+            "GET",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(keep);
+        assert!(!origin_clean);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.ends_with(&expected), "{text}");
+        assert!(!text.contains("200 OK"), "{text}");
     }
 
     /// YARP removes the client's `Content-Length` from the forwarded content
