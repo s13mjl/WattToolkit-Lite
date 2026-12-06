@@ -3485,10 +3485,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                     .await?;
                     return Ok((keep, writer.moved, false));
                 }
-                return Err(());
+                return abort_started_response(&mut writer).await;
             }
             if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
-                return Err(());
+                return abort_started_response(&mut writer).await;
             }
             // h2 downstream (registered): its HEADERS left before the body was
             // read, so the started-response error text rides DATA frames.
@@ -3502,7 +3502,8 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             if transfer_encoding && client.is_some() && !http10 {
                 // The copied head lost its length to the coding; Kestrel sees
                 // an unknown-length entity and re-chunks the framed bytes. A
-                // shortfall ends the chunked output with the forwarder text.
+                // shortfall is handled like any other body failure: a fresh 502
+                // before the first byte, an abort after it.
                 match relay_length_as_chunked(&mut reader, &mut writer, len).await {
                     Ok(()) => {}
                     Err(failure) => {
@@ -3517,10 +3518,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                                 .await?;
                                 return Ok((keep, writer.moved, false));
                             }
-                            return Err(());
+                            return abort_started_response(&mut writer).await;
                         }
                         if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
-                            return Err(());
+                            return abort_started_response(&mut writer).await;
                         }
                         append_body_failure_text(&mut writer, &failure, true).await?;
                         return Ok((keep_alive, writer.moved, false));
@@ -3541,10 +3542,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                                 .await?;
                                 return Ok((keep, writer.moved, false));
                             }
-                            return Err(());
+                            return abort_started_response(&mut writer).await;
                         }
                         if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
-                            return Err(());
+                            return abort_started_response(&mut writer).await;
                         }
                         append_body_failure_text(&mut writer, &failure, false).await?;
                         return Ok((keep_alive, writer.moved, false));
@@ -3553,12 +3554,20 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             }
         }
     } else if chunk_unframed {
-        relay_chunked_encode(&mut reader, &mut writer).await?;
+        if relay_chunked_encode(&mut reader, &mut writer)
+            .await
+            .is_err()
+        {
+            return abort_started_response(&mut writer).await;
+        }
     } else {
         // No framing: the body runs until the upstream closes.
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = read_body(&mut reader, &mut buf).await?;
+            let n = match read_body(&mut reader, &mut buf).await {
+                Ok(n) => n,
+                Err(()) => return abort_started_response(&mut writer).await,
+            };
             if n == 0 {
                 break;
             }
@@ -4498,6 +4507,19 @@ async fn append_body_failure_text<W: AsyncWriteExt + Unpin>(
         write_body(writer, text.as_bytes()).await?;
     }
     writer.flush().await
+}
+
+/// `ResetOrAbort` on a response that is being aborted: Kestrel flushed every
+/// body write as it was produced, so send the buffered tail and let the caller
+/// drop the connection. No text and no terminating chunk follow the abort. A
+/// held head means the response never started; aborting one never emits a
+/// status line, so it is dropped rather than flushed.
+async fn abort_started_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut CountedWrite<'_, W>,
+) -> Result<(), ()> {
+    writer.clear_head();
+    let _ = writer.flush().await;
+    Err(())
 }
 
 /// `HandleResponseBodyErrorAsync` for an HTTP/1.1 client whose response has not
