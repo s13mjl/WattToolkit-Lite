@@ -679,9 +679,8 @@ async fn resolve_a_for_family(
     if use_doh {
         let doh = doh_endpoint(doh_address);
         // One log line per leg, with its elapsed time: on a real machine the
-        // whole resolution used to be silent until the final "every DoH
-        // endpoint failed" warn, so the ~10 s burned by a dead configured
-        // endpoint and the 5 s race were invisible.
+        // whole resolution used to be silent until the failure warn, so the
+        // time burned by a dead endpoint was invisible.
         let t0 = Instant::now();
         let ips = resolve_doh_typed(host, doh, qtype, use_cache).await;
         if !ips.is_empty() {
@@ -1460,7 +1459,10 @@ fn doh_agent(doh_address: &str) -> ureq::Agent {
         .entry(canonical_doh_endpoint(doh_address))
         .or_insert_with(|| {
             ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(5)))
+                // `GetDnsHttpClient` creates a bare `HttpClient`, whose
+                // `Timeout` default is 100 s: a blocked endpoint may hold the
+                // resolution that long before the enumeration aborts.
+                .timeout_global(Some(Duration::from_secs(100)))
                 // `DnsDohAnalysisService.GetDnsHttpClient`: `UseProxy = false`
                 // with `Proxy = HttpNoProxy.Instance`. ureq's default config
                 // would pick proxies up from the environment, which the
@@ -1507,8 +1509,9 @@ async fn doh_query_once(
     // `DnsHttpClient.Query`: POST the wire query as `application/dns-message`
     // and read the wire answer back. `ureq` is blocking: running it directly
     // inside a task would occupy a runtime worker for the whole request (up to
-    // the 5s timeout), and the concurrent DoH probe launches several at once -
-    // that starves the runtime and stalls unrelated connections.
+    // the client's 100 s timeout), and the concurrent DoH probe launches
+    // several at once - that starves the runtime and stalls unrelated
+    // connections.
     let body: Result<Vec<u8>, String> = tokio::task::spawn_blocking(move || {
         let mut buf = [0u8; 512];
         let id = next_query_id();
