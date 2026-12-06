@@ -6215,7 +6215,11 @@ async fn handle_http_body(
             )
             .await?;
             match outcome {
-                TransmitOutcome::Done { keep, reusable } => {
+                TransmitOutcome::Done {
+                    keep,
+                    reusable,
+                    idle_limit,
+                } => {
                     if reusable {
                         if let Some((pool_host, pool_port)) = &pool_key {
                             rt.upstream_pool.put(
@@ -6224,7 +6228,7 @@ async fn handle_http_body(
                                 upstream,
                                 upstream_created_at,
                                 started,
-                                http1::keep_alive_idle_limit(&head),
+                                idle_limit,
                             );
                         }
                     }
@@ -6432,6 +6436,7 @@ async fn answer_pump_failure(
     TransmitOutcome::Done {
         keep,
         reusable: false,
+        idle_limit: None,
     }
 }
 
@@ -6739,8 +6744,13 @@ async fn answer_no_response(
 
 /// Result of one upstream attempt.
 enum TransmitOutcome {
-    /// A response was read and relayed to the client.
-    Done { keep: bool, reusable: bool },
+    /// A response was read and relayed to the client. `idle_limit` is the
+    /// origin's `Keep-Alive: timeout=N` cap on pooling this connection.
+    Done {
+        keep: bool,
+        reusable: bool,
+        idle_limit: Option<std::time::Duration>,
+    },
     /// The upstream failed before a response head; nothing has been written to
     /// the client yet, so a replayable request may be retried on a fresh
     /// connection (what `SocketsHttpHandler` does for a stale pooled one).
@@ -7041,6 +7051,7 @@ where
             return Ok(TransmitOutcome::Done {
                 keep,
                 reusable: false,
+                idle_limit: None,
             });
         }
         Err(http1::HeadError::TimedOut) => {
@@ -7075,6 +7086,7 @@ where
             return Ok(TransmitOutcome::Done {
                 keep,
                 reusable: false,
+                idle_limit: None,
             });
         }
         Err(http1::HeadError::Malformed) => return Ok(TransmitOutcome::NoResponse),
@@ -7108,6 +7120,7 @@ where
         return Ok(TransmitOutcome::Done {
             keep,
             reusable: false,
+            idle_limit: None,
         });
     }
     // Kestrel rejects a 205 whose copied `Content-Length` is nonzero
@@ -7147,6 +7160,7 @@ where
         return Ok(TransmitOutcome::Done {
             keep,
             reusable: false,
+            idle_limit: None,
         });
     }
     // Kestrel's `RejectInvalidHeaderForNonBodyResponse`: a 1xx or 204 response
@@ -7183,6 +7197,7 @@ where
         return Ok(TransmitOutcome::Done {
             keep,
             reusable: false,
+            idle_limit: None,
         });
     }
     apply_private_network_header(&mut head, allow_private_network(req2));
@@ -7221,6 +7236,7 @@ where
         return Ok(TransmitOutcome::Done {
             keep: false,
             reusable: false,
+            idle_limit: None,
         });
     }
     // `HandleResponseBodyErrorAsync` answers a body failure before the first
@@ -7267,5 +7283,9 @@ where
         answered,
         started.elapsed(),
     ));
-    Ok(TransmitOutcome::Done { keep, reusable })
+    Ok(TransmitOutcome::Done {
+        keep,
+        reusable,
+        idle_limit: http1::keep_alive_idle_limit(&head),
+    })
 }

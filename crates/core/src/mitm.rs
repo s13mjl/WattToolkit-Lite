@@ -761,7 +761,11 @@ async fn handle_h2_request(
     // and never sees a 100.
     let send_100 =
         body_mode.is_some() && !body_stream.is_end_stream() && http1::expects_continue(&req);
-    let (first_read_tx, mut first_read_rx) = tokio::sync::oneshot::channel::<()>();
+    let (first_read_tx, first_read_rx) = tokio::sync::oneshot::channel::<()>();
+    // The interim reply only waits for a body read when one is expected; the
+    // select arm is gated by `send_100`, and the helper parks forever without a
+    // receiver.
+    let mut first_read_rx = send_100.then_some(first_read_rx);
     // YARP forwards `TE: trailers` from an HTTP/2+ request to the h1 origin.
     let te_trailers = req.headers.iter().any(|(key, value)| {
         key.eq_ignore_ascii_case("TE")
@@ -840,59 +844,62 @@ async fn handle_h2_request(
     // simply ends the wait. The head future is pinned across iterations - a
     // cancelled `read_response_head` would drop the bytes it had already
     // consumed from the duplex.
-    let mut head_fut = std::pin::pin!(http1::read_response_head(
-        &mut response_reader,
-        H2_HEAD_WAIT
-    ));
-    let mut head = loop {
-        tokio::select! {
-            // Only a real report is a violation: the channel closes when the
-            // forwarding task ends (`None`), and that must not reset the stream.
-            Some(()) = violation_rx.recv() => {
-                if let Some(handle) = task.take() {
-                    handle.abort();
-                }
-                let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-                return Ok(());
-            }
-            _ = recv_first_read(&mut first_read_rx), if send_100 => {
-                let informational = http::Response::builder()
-                    .status(100)
-                    .body(())
-                    .map_err(|e| e.to_string())?;
-                if let Err(e) = respond.send_informational(informational) {
-                    rt.send_log(format!("[MITM:h2] 100-continue failed for {host}: {e}"));
-                    return Ok(());
-                }
-            }
-            head = &mut head_fut => match head {
-                Some(head) => {
-                    // A violation queued while the error head was being written
-                    // wins the race: Kestrel resets the stream instead of
-                    // answering it.
-                    if violation_rx.try_recv().is_ok() {
-                        if let Some(handle) = task.take() {
-                            handle.abort();
-                        }
-                        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
-                        return Ok(());
-                    }
-                    break head;
-                }
-                None => {
+    // The pinned future borrows the duplex until it is dropped, so the whole
+    // wait lives in its own block: the body relay below needs `response_reader`.
+    let mut head = {
+        let mut head_fut = std::pin::pin!(http1::read_response_head(
+            &mut response_reader,
+            H2_HEAD_WAIT
+        ));
+        loop {
+            tokio::select! {
+                // Only a real report is a violation: the channel closes when the
+                // forwarding task ends (`None`), and that must not reset the stream.
+                Some(()) = violation_rx.recv() => {
                     if let Some(handle) = task.take() {
                         handle.abort();
                     }
-                    if violation_rx.try_recv().is_ok() {
-                        let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    return Ok(());
+                }
+                _ = recv_first_read(&mut first_read_rx), if send_100 => {
+                    let informational = http::Response::builder()
+                        .status(100)
+                        .body(())
+                        .map_err(|e| e.to_string())?;
+                    if let Err(e) = respond.send_informational(informational) {
+                        rt.send_log(format!("[MITM:h2] 100-continue failed for {host}: {e}"));
                         return Ok(());
                     }
-                    return send_h2_error(respond, 502).await;
                 }
-            },
+                head = &mut head_fut => match head {
+                    Some(head) => {
+                        // A violation queued while the error head was being written
+                        // wins the race: Kestrel resets the stream instead of
+                        // answering it.
+                        if violation_rx.try_recv().is_ok() {
+                            if let Some(handle) = task.take() {
+                                handle.abort();
+                            }
+                            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                            return Ok(());
+                        }
+                        break head;
+                    }
+                    None => {
+                        if let Some(handle) = task.take() {
+                            handle.abort();
+                        }
+                        if violation_rx.try_recv().is_ok() {
+                            let _ = respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                            return Ok(());
+                        }
+                        return send_h2_error(respond, 502).await;
+                    }
+                },
+            }
         }
     };
-    drop(head_fut);
     // YARP treats any 101 from the destination as an upgrade. An h2 client has
     // no `IHttpUpgradeFeature`: `FixupUpgradeResponseHeaders` then compares the
     // (absent) `Sec-WebSocket-Accept` with the value derived from the request's
@@ -1009,11 +1016,15 @@ async fn handle_h2_request(
             // The h2 leg relays a decoded body, so the download count is the bytes
             // written to the client stream.
             Ok((_, moved, trailers)) => {
-                let now = std::time::Instant::now();
-                let mut s = rt.stats.lock().unwrap();
-                s.on_flow(crate::proxy::FlowType::Write, moved, now);
-                s.note_domain(&host, moved);
-                drop(s);
+                // The guard must not live across the `handle.await` below: a
+                // `std::sync::MutexGuard` is not `Send`, and holding it would
+                // make this whole spawned future non-`Send`. Scope it explicitly.
+                {
+                    let now = std::time::Instant::now();
+                    let mut s = rt.stats.lock().unwrap();
+                    s.on_flow(crate::proxy::FlowType::Write, moved, now);
+                    s.note_domain(&host, moved);
+                }
                 // The forwarding task is done once the body it wrote has been
                 // relayed; reaping it first means a length violation queued at
                 // the very end is still observed below.
@@ -3840,7 +3851,7 @@ fn fresh_sec_websocket_key() -> String {
 /// A fresh random value from the OS-randomized `RandomState`, advanced through
 /// a xorshift (the same source `dns::random_u64` uses).
 fn random_u64() -> u64 {
-    use std::hash::BuildHasher;
+    use std::hash::{BuildHasher, Hasher};
     let mut seed = std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
@@ -3989,11 +4000,9 @@ pub(crate) fn tls_connector_for_host(host: &str) -> tokio_rustls::TlsConnector {
     let inner = INNER
         .get_or_init(|| {
             ensure_crypto_provider();
-            Arc::new(
-                WebPkiServerVerifier::builder(trust_roots())
-                    .build()
-                    .expect("webpki verifier"),
-            )
+            WebPkiServerVerifier::builder(trust_roots())
+                .build()
+                .expect("webpki verifier")
         })
         .clone();
     let verifier = Arc::new(SanFallbackVerifier {
@@ -5799,11 +5808,11 @@ mod tests {
         let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
         let addr = test_mitm_listener(rt, 443).await;
         let (mut send, _driver) = test_h2_client(&root, addr).await;
-        let uri = http::Uri::from_parts(http::uri::Parts {
-            authority: Some("upstream.test:443".parse().unwrap()),
-            ..Default::default()
-        })
-        .unwrap();
+        // `uri::Parts` carries a private field, so a struct literal cannot be
+        // used; the public builder path fills the authority only.
+        let mut parts = http::uri::Parts::default();
+        parts.authority = Some("upstream.test:443".parse().unwrap());
+        let uri = http::Uri::from_parts(parts).unwrap();
         let request = http::Request::builder()
             .method("CONNECT")
             .uri(uri)
@@ -7765,7 +7774,7 @@ mod tests {
                 "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
                 "GET",
                 500u16,
-                None,
+                None::<&str>,
             ),
             (
                 "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",

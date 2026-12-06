@@ -928,7 +928,7 @@ pub(crate) fn trailer_allowance_wire(
 ) -> TrailerAllowance {
     TrailerAllowance {
         fields: trailer_fields_left(headers),
-        bytes: (32 * 1024 + 2).saturating_sub(consumed),
+        bytes: (32usize * 1024 + 2).saturating_sub(consumed),
     }
 }
 
@@ -958,7 +958,7 @@ pub(crate) fn trailer_allowance(headers: &[(String, String)]) -> TrailerAllowanc
         + 2;
     TrailerAllowance {
         fields: trailer_fields_left(headers),
-        bytes: (32 * 1024 + 2).saturating_sub(initial),
+        bytes: (32usize * 1024 + 2).saturating_sub(initial),
     }
 }
 
@@ -2102,7 +2102,7 @@ async fn read_one_response_head_into<R: AsyncReadExt + Unpin>(
     // outside 100-199 as the final response, and Kestrel copies the value
     // as-is (`StatusCode` has no range check), writing `HTTP/1.1 0 ` for an
     // origin that sent `HTTP/1.1 000`.
-    let mut headers = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -4624,7 +4624,7 @@ async fn relay_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
 /// status line, so it is dropped rather than flushed.
 async fn abort_started_response<W: AsyncWriteExt + Unpin>(
     writer: &mut CountedWrite<'_, W>,
-) -> Result<(), ()> {
+) -> Result<(bool, u64, bool), ()> {
     writer.clear_head();
     let _ = writer.flush().await;
     Err(())
@@ -4652,7 +4652,7 @@ async fn answer_body_failure_before_start<W: AsyncWriteExt + Unpin>(
     writer.clear_head();
     let head = forwarder_error(error, &message, false, http10, client_close, false);
     write_body(writer, &head).await?;
-    writer.flush().await?;
+    writer.flush().await.map_err(|_| ())?;
     // Kestrel keeps the connection for a cleanly framed 502; an HTTP/1.0 body
     // is close-delimited, and a client that asked to close ends it.
     Ok(!http10 && !client_close)
@@ -8236,8 +8236,12 @@ mod tests {
     #[tokio::test]
     async fn the_measured_head_records_the_wire_header_bytes() {
         let raw: &[u8] = b"GET / HTTP/1.1\r\nA:  b\r\n\r\n";
-        let mut cursor = raw;
-        let (req, _, _, wire) = read_request_head_measured(&mut cursor).await.unwrap();
+        // The measured reader may answer `Expect: 100-continue`, so the stream
+        // must be writable; a duplex carries the raw bytes and accepts any
+        // interim reply.
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        client.write_all(raw).await.unwrap();
+        let (req, _, _, wire) = read_request_head_measured(&mut server).await.unwrap();
         assert_eq!(wire, raw.len() - "GET / HTTP/1.1\r\n".len());
         assert_eq!(
             trailer_allowance_wire(&req.headers, wire).bytes,
@@ -10188,7 +10192,7 @@ mod tests {
         let head = response_head(200, &[("Content-Length", "2")]);
         let mut reader: &[u8] = b"ok";
         let mut writer = Vec::new();
-        let (keep, _) = stream_response_body_inner(
+        let (keep, _, _) = stream_response_body_inner(
             &mut reader,
             &mut writer,
             &head,
@@ -10209,7 +10213,7 @@ mod tests {
 
         let mut reader: &[u8] = b"ok";
         let mut writer = Vec::new();
-        let (keep, _) = stream_response_body_inner(
+        let (keep, _, _) = stream_response_body_inner(
             &mut reader,
             &mut writer,
             &head,
@@ -10226,7 +10230,7 @@ mod tests {
 
         let mut reader: &[u8] = b"ok";
         let mut writer = Vec::new();
-        let (keep, _) = stream_response_body_inner(
+        let (keep, _, _) = stream_response_body_inner(
             &mut reader,
             &mut writer,
             &head,

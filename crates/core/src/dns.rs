@@ -1890,7 +1890,7 @@ pub const OURS_DNS_SRC_PORT: u16 = 53453;
 /// A fresh random value from the OS-randomized `RandomState`, advanced through
 /// a xorshift so callers get cheap, non-repeating entropy.
 fn random_u64() -> u64 {
-    use std::hash::BuildHasher;
+    use std::hash::{BuildHasher, Hasher};
     let mut seed = std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
