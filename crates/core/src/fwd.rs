@@ -1994,6 +1994,64 @@ mod tests {
         String::from_utf8_lossy(&buf).to_string()
     }
 
+    /// Real-network smoke test for the plain HTTP forward leg: an absolute-form
+    /// request for github.com is dialled to the manifest's pinned address on
+    /// port 80 and the origin's redirect is relayed. Ignored: needs the public
+    /// network.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn a_real_github_http_request_is_forwarded_by_the_plain_proxy() {
+        let entry: crate::model::AccelerateProject = serde_json::from_str(
+            r#"{"id":"gh","name":"GitHub","match_domain_names":"github.com",
+                 "forward_domain_names":"20.207.73.82",
+                 "ignore_ssl_cert_verification":true,"three_state_enable":true}"#,
+        )
+        .unwrap();
+        let cfg = ProxySettings {
+            enable_http_proxy_to_https: false,
+            use_doh: false,
+            ..Default::default()
+        };
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = FwdRuntime {
+            config: Arc::new(RwLock::new(cfg)),
+            domains: Arc::new(RwLock::new(vec!["github.com".to_string()])),
+            stats: Arc::new(Mutex::new(crate::proxy::FlowStats::default())),
+            log_tx,
+            mitm: None,
+            upstream_pool: Arc::default(),
+            manifest: Arc::new(RwLock::new(crate::manifest::test_tree(vec![entry]))),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle_conn(server, rt));
+        client
+            .write_all(
+                b"GET http://github.com/ HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.read_to_end(&mut buf),
+        )
+        .await
+        .expect("the proxy did not answer within 15s")
+        .unwrap();
+        let head = String::from_utf8_lossy(&buf);
+        assert!(
+            head.starts_with("HTTP/1.1 301")
+                || head.starts_with("HTTP/1.1 302")
+                || head.starts_with("HTTP/1.1 200"),
+            "{}",
+            &head[..head.len().min(300)]
+        );
+        task.await.unwrap().unwrap();
+    }
+
     /// Kestrel keeps an HTTP/1.1 proxy connection open for the next request;
     /// two absolute-form requests over one client connection must each be
     /// forwarded. The upstream here answers `Connection: close` with a
