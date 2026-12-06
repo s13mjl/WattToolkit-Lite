@@ -3311,7 +3311,12 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     // HTTP/1.0 has no chunked transfer coding: Kestrel decodes such a body and
     // close-delimits it (TE stripped, connection closes).
     let chunked_for_10 = client.is_some() && http10 && chunked;
-    let chunk_unframed = client.is_some() && !framed && !http10 && !discard_205;
+    // A close-delimited body is re-chunked for a real HTTP/1.1 client (Kestrel's
+    // own framing); an h2 downstream (`trailers.is_some()`) receives the entity
+    // bytes raw, because DATA frames are self-delimiting and must not carry
+    // HTTP/1.1 chunk framing.
+    let chunk_unframed =
+        client.is_some() && !framed && !http10 && !discard_205 && trailers.is_none();
     // A zero length behind a non-chunked coding finishes as `Content-Length: 0`
     // (Kestrel never starts chunking an empty body), which also keeps an
     // HTTP/1.0 answer alive when the client asked to stay.
@@ -3559,6 +3564,9 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             }
             write_body(&mut writer, &buf[..n]).await?;
         }
+        // An empty close-delimited body wrote nothing, so the head must still
+        // be emitted at completion.
+        writer.flush().await.map_err(|_| ())?;
         return Ok((false, writer.moved, true));
     }
     writer.flush().await.map_err(|_| ())?;

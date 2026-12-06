@@ -7678,6 +7678,36 @@ mod tests {
         assert!(body.trailers().await.unwrap().is_none());
     }
 
+    /// A close-delimited origin body reaches an h2 client as raw DATA: DATA
+    /// frames are self-delimiting, so the h1 re-chunking that an HTTP/1.1
+    /// client receives must not be applied here.
+    #[tokio::test]
+    async fn a_close_delimited_origin_reaches_h2_as_raw_data() {
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) =
+            test_tls_upstream_raw(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello").await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/x")
+            .body(())
+            .unwrap();
+        let (response_fut, _body_send) = send.send_request(request, true).unwrap();
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received.as_slice(), b"hello");
+    }
+
     /// The destination header copy rejects Kestrel's non-body lengths before
     /// the h2 stream sees them: a nonzero `Content-Length` on 1xx/204 and on
     /// 205 is a completion-time validation, so Kestrel's own empty 500
