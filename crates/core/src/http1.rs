@@ -1033,8 +1033,8 @@ async fn pump_write<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// The strict counterpart of `read_chunk_line` for request chunk framing:
-/// the line must end in CRLF with no other CR in it (Kestrel's
+/// The strict counterpart of `read_chunk_line_classified` for request chunk
+/// framing: the line must end in CRLF with no other CR in it (Kestrel's
 /// `Http1ChunkedEncodingMessageBody` rejects bare-LF framing).
 async fn pump_read_strict_chunk_line<R: AsyncReadExt + Unpin>(
     reader: &mut R,
