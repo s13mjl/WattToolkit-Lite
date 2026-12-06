@@ -7642,11 +7642,11 @@ mod tests {
         assert_eq!(received.as_slice(), b"ok");
     }
 
-    /// A truncated origin body on an h2 stream cannot change the started
-    /// status either: the arrived bytes and `HandleErrorAsync`'s text ride the
-    /// DATA stream, which then ends normally (no reset).
+    /// A truncated origin body after the first DATA byte is a started response:
+    /// `ResetOrAbort` resets the h2 stream, so the client keeps the bytes that
+    /// arrived and gets no error text.
     #[tokio::test]
-    async fn an_h2_truncated_body_gets_the_responsebody_text_as_data() {
+    async fn an_h2_truncated_body_resets_after_the_delivered_bytes() {
         let root = crate::cert::test_root();
         let (up_addr, _seen) = test_tls_upstream_raw(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
@@ -7666,6 +7666,48 @@ mod tests {
         assert_eq!(response.status(), 200);
         let mut body = response.into_body();
         let mut received = Vec::new();
+        let mut reset = false;
+        while let Some(chunk) = body.data().await {
+            match chunk {
+                Ok(chunk) => {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                    received.extend_from_slice(&chunk);
+                }
+                Err(_) => {
+                    reset = true;
+                    break;
+                }
+            }
+        }
+        assert_eq!(received.as_slice(), b"hello");
+        assert!(reset, "the started stream is reset, not ended cleanly");
+    }
+
+    /// A failure before the first body byte leaves the h2 response unstarted:
+    /// YARP clears it and answers 502 with the `ResponseBodyDestination` text.
+    /// For h2 that 502 travels through the same duplex as the h1 answer, so the
+    /// handler parses and relays it like a normal origin response.
+    #[tokio::test]
+    async fn an_h2_body_failure_before_the_first_byte_answers_502() {
+        let root = crate::cert::test_root();
+        let (up_addr, _seen) = test_tls_upstream_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let agent = test_agent(Some(up_addr)).await;
+        let (rt, _log_rx) = test_mitm_runtime(agent, crate::model::ExternalProxyType::Http, &root);
+        let addr = test_mitm_listener(rt, up_addr.port()).await;
+        let (mut send, _driver) = test_h2_client(&root, addr).await;
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("https://upstream.test/x")
+            .body(())
+            .unwrap();
+        let (response_fut, _body_send) = send.send_request(request, true).unwrap();
+        let response = response_fut.await.unwrap();
+        assert_eq!(response.status(), 502);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk.unwrap();
             let _ = body.flow_control().release_capacity(chunk.len());
@@ -7673,9 +7715,8 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8_lossy(&received),
-            "helloResponseBodyDestination:The response ended prematurely."
+            "ResponseBodyDestination:The response ended prematurely, with at least 5 additional bytes expected."
         );
-        assert!(body.trailers().await.unwrap().is_none());
     }
 
     /// A close-delimited origin body reaches an h2 client as raw DATA: DATA

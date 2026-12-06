@@ -3471,10 +3471,12 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                 .await
         };
         if let Err(failure) = relayed {
-            // A real HTTP/1.1 client: an unstarted response is cleared and
-            // answered with YARP's 502 + text; a started one is aborted, like
-            // `ResetOrAbort` (`context.Abort()`), so no text is written.
-            if client.is_some() && trailers.is_none() {
+            // `HandleResponseBodyErrorAsync`: an unstarted response is cleared
+            // and answered with YARP's 502 + text; a started one is aborted by
+            // `ResetOrAbort` (h1 `context.Abort()`, h2 RST_STREAM), so no text
+            // is written. The h2 leg writes its 502 into the duplex the h2
+            // handler parses, which is exactly the h1 shape.
+            if client.is_some() {
                 if writer.head_pending() {
                     let keep = answer_body_failure_before_start(
                         &mut writer,
@@ -3485,17 +3487,8 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                     .await?;
                     return Ok((keep, writer.moved, false));
                 }
-                return abort_started_response(&mut writer).await;
             }
-            if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
-                return abort_started_response(&mut writer).await;
-            }
-            // h2 downstream (registered): its HEADERS left before the body was
-            // read, so the started-response error text rides DATA frames.
-            let chunked_output = !decode_chunked && !chunked_for_10;
-            append_body_failure_text(&mut writer, &failure, chunked_output).await?;
-            let keep = if http10 { false } else { keep_alive };
-            return Ok((keep, writer.moved, false));
+            return abort_started_response(&mut writer).await;
         }
     } else if let Some(len) = content_length {
         if len > 0 {
@@ -3507,48 +3500,34 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                 match relay_length_as_chunked(&mut reader, &mut writer, len).await {
                     Ok(()) => {}
                     Err(failure) => {
-                        if client.is_some() && trailers.is_none() {
-                            if writer.head_pending() {
-                                let keep = answer_body_failure_before_start(
-                                    &mut writer,
-                                    &failure,
-                                    http10,
-                                    client_close,
-                                )
-                                .await?;
-                                return Ok((keep, writer.moved, false));
-                            }
-                            return abort_started_response(&mut writer).await;
+                        if client.is_some() && writer.head_pending() {
+                            let keep = answer_body_failure_before_start(
+                                &mut writer,
+                                &failure,
+                                http10,
+                                client_close,
+                            )
+                            .await?;
+                            return Ok((keep, writer.moved, false));
                         }
-                        if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
-                            return abort_started_response(&mut writer).await;
-                        }
-                        append_body_failure_text(&mut writer, &failure, true).await?;
-                        return Ok((keep_alive, writer.moved, false));
+                        return abort_started_response(&mut writer).await;
                     }
                 }
             } else {
                 match stream_exact_classified(&mut reader, &mut writer, len).await {
                     Ok(()) => {}
                     Err(failure) => {
-                        if client.is_some() && trailers.is_none() {
-                            if writer.head_pending() {
-                                let keep = answer_body_failure_before_start(
-                                    &mut writer,
-                                    &failure,
-                                    http10,
-                                    client_close,
-                                )
-                                .await?;
-                                return Ok((keep, writer.moved, false));
-                            }
-                            return abort_started_response(&mut writer).await;
+                        if client.is_some() && writer.head_pending() {
+                            let keep = answer_body_failure_before_start(
+                                &mut writer,
+                                &failure,
+                                http10,
+                                client_close,
+                            )
+                            .await?;
+                            return Ok((keep, writer.moved, false));
                         }
-                        if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
-                            return abort_started_response(&mut writer).await;
-                        }
-                        append_body_failure_text(&mut writer, &failure, false).await?;
-                        return Ok((keep_alive, writer.moved, false));
+                        return abort_started_response(&mut writer).await;
                     }
                 }
             }
@@ -4488,32 +4467,6 @@ async fn relay_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
     write_body(writer, b"0\r\n\r\n")
         .await
         .map_err(|_| BodyRelayFailure::Canceled)
-}
-
-/// `HandleResponseBodyErrorAsync` after the response started, for the **h2
-/// downstream** only (registered): its HEADERS are sent by the caller before
-/// the body is read, so the started-response error text rides DATA frames.
-/// Every failure this relay classifies here is a read/parse failure on the
-/// origin side, so the name is always `ResponseBodyDestination`; one chunk plus
-/// a clean terminator for a chunked output, raw bytes for a decoded h2 data
-/// writer. The original resets the h2 stream (`ResetOrAbort`) and writes no
-/// text; modeling that needs the h2 HEADERS to be deferred as well.
-async fn append_body_failure_text<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    failure: &BodyRelayFailure,
-    chunked: bool,
-) -> Result<(), ()> {
-    let text = format!("ResponseBodyDestination:{}", failure.message());
-    if chunked {
-        write_body(
-            writer,
-            format!("{:x}\r\n{text}\r\n0\r\n\r\n", text.len()).as_bytes(),
-        )
-        .await?;
-    } else {
-        write_body(writer, text.as_bytes()).await?;
-    }
-    writer.flush().await
 }
 
 /// `ResetOrAbort` on a response that is being aborted: Kestrel flushed every
