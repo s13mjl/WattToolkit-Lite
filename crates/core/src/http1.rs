@@ -3265,6 +3265,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         inner: writer,
         moved: 0,
         pending_head: None,
+        empty_head: None,
     };
     // `HttpConnection` spends one 64 KiB budget per request: the status line
     // and the header lines were charged when this head was read, so a chunked
@@ -3332,19 +3333,6 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         }
     };
 
-    // Write the response head to the client in Kestrel's order: the framing
-    // headers, Content-Type, Date and Server take fixed slots, the known
-    // response headers follow in Kestrel's generated bit order, and unknown
-    // headers keep their insertion order.
-    let mut out = Vec::new();
-    out.extend_from_slice(
-        format!(
-            "HTTP/1.1 {} {}\r\n",
-            head.status,
-            reason_phrase(&head.reason, head.status)
-        )
-        .as_bytes(),
-    );
     let first_content_length = head
         .headers
         .iter()
@@ -3374,59 +3362,112 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     if keep_content_length.is_none() && zero_length_coding {
         keep_content_length = Some("0");
     }
-    if let Some(value) = keep_content_length {
-        out.extend_from_slice(format!("Content-Length: {value}\r\n").as_bytes());
-    }
-    let connection = if client.is_some() && http10 && keep_alive {
-        Some("keep-alive")
-    } else if !keep_alive {
-        Some("close")
-    } else {
-        None
+
+    // Write the response head to the client in Kestrel's order: the framing
+    // headers, Content-Type, Date and Server take fixed slots, the known
+    // response headers follow in Kestrel's generated bit order, and unknown
+    // headers keep their insertion order.
+    //
+    // A response that carries no length of its own and completes without a body
+    // byte is finished with `Content-Length: 0` instead of a transfer coding
+    // (`HttpProtocol.ProduceStart` ->
+    // `CanAutoSetContentLengthZeroResponseHeader`). Its exceptions: HEAD, 1xx,
+    // 204 and 304 are folded into `bodyless`, a 205 re-adds its zero length
+    // above, and `CanIncludeResponseContentLengthHeader` is false for a CONNECT
+    // answer in the 2xx range. Which shape is used is only known at completion,
+    // so both are built here and `CountedWrite` picks one.
+    let keep_alive_zero = match client {
+        Some(_) if client_close => false,
+        _ => true,
     };
-    if let Some(value) = connection {
-        out.extend_from_slice(format!("Connection: {value}\r\n").as_bytes());
-    }
-    append_header_values(&mut out, head, "content-type", "Content-Type");
-    if !append_header_values(&mut out, head, "date", "Date") {
-        out.extend_from_slice(format!("Date: {}\r\n", http_date_now()).as_bytes());
-    }
-    append_header_values(&mut out, head, "server", "Server");
-    for lower in KNOWN_RESPONSE_ORDER {
-        if lower == "transfer-encoding" {
-            // Kestrel writes its own canonical coding; the origin's header is
-            // excluded from the copy (YARP's `_headersToExclude`).
-            let chunk_framed = chunk_unframed || (chunked && !bodyless && !chunked_for_10);
-            if chunk_framed && !zero_length_coding {
-                out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    let auto_zero = !bodyless
+        && !discard_205
+        && !(request_method.eq_ignore_ascii_case("CONNECT") && (200..300).contains(&head.status))
+        && keep_content_length.is_none();
+    let build_head = |auto_zero: bool| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            format!(
+                "HTTP/1.1 {} {}\r\n",
+                head.status,
+                reason_phrase(&head.reason, head.status)
+            )
+            .as_bytes(),
+        );
+        let length = if auto_zero {
+            Some("0")
+        } else {
+            keep_content_length
+        };
+        if let Some(value) = length {
+            out.extend_from_slice(format!("Content-Length: {value}\r\n").as_bytes());
+        }
+        let keep = if auto_zero {
+            keep_alive_zero
+        } else {
+            keep_alive
+        };
+        let connection = if client.is_some() && http10 && keep {
+            Some("keep-alive")
+        } else if !keep {
+            Some("close")
+        } else {
+            None
+        };
+        if let Some(value) = connection {
+            out.extend_from_slice(format!("Connection: {value}\r\n").as_bytes());
+        }
+        append_header_values(&mut out, head, "content-type", "Content-Type");
+        if !append_header_values(&mut out, head, "date", "Date") {
+            out.extend_from_slice(format!("Date: {}\r\n", http_date_now()).as_bytes());
+        }
+        append_header_values(&mut out, head, "server", "Server");
+        for lower in KNOWN_RESPONSE_ORDER {
+            if lower == "transfer-encoding" {
+                // Kestrel writes its own canonical coding; the origin's header
+                // is excluded from the copy (YARP's `_headersToExclude`). The
+                // empty completion head of a real client drops the coding (its
+                // length is zero); the internal h2 duplex keeps it so its second
+                // stage can still read the trailer section.
+                let chunk_framed = chunk_unframed || (chunked && !bodyless && !chunked_for_10);
+                if chunk_framed && !zero_length_coding && (!auto_zero || trailers.is_some()) {
+                    out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+                }
+                continue;
             }
-            continue;
+            if is_excluded_header(lower) {
+                continue;
+            }
+            let name = canonical_header_name(lower).unwrap_or(lower);
+            append_header_values(&mut out, head, lower, name);
         }
-        if is_excluded_header(lower) {
-            continue;
+        for (name, value) in &head.headers {
+            let lower = name.to_lowercase();
+            if is_excluded_header(&lower)
+                || lower == "content-length"
+                || lower == "content-type"
+                || lower == "date"
+                || lower == "server"
+                || KNOWN_RESPONSE_ORDER.contains(&lower.as_str())
+            {
+                continue;
+            }
+            let name = canonical_header_name(name).unwrap_or(name.as_str());
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
-        let name = canonical_header_name(lower).unwrap_or(lower);
-        append_header_values(&mut out, head, lower, name);
-    }
-    for (name, value) in &head.headers {
-        let lower = name.to_lowercase();
-        if is_excluded_header(&lower)
-            || lower == "content-length"
-            || lower == "content-type"
-            || lower == "date"
-            || lower == "server"
-            || KNOWN_RESPONSE_ORDER.contains(&lower.as_str())
-        {
-            continue;
-        }
-        let name = canonical_header_name(name).unwrap_or(name.as_str());
-        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
-    }
-    out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(b"\r\n");
+        out
+    };
     // Kestrel emits the head on the first body write or at completion; hold it
     // so an origin failure before any body byte can still take the
     // `Response.Clear()` + 502 branch (`HandleResponseBodyErrorAsync`).
-    writer.set_head(out);
+    let out = build_head(false);
+    let empty_out = if auto_zero {
+        Some(build_head(true))
+    } else {
+        None
+    };
+    writer.set_head(out, empty_out);
 
     // `SocketsHttpHandler` does not treat a 205 as bodyless: it reads the
     // declared length, the chunked content or everything up to the close.
@@ -3553,12 +3594,30 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
             write_body(&mut writer, &buf[..n]).await?;
         }
         // An empty close-delimited body wrote nothing, so the head must still
-        // be emitted at completion.
+        // be emitted at completion - as the auto `Content-Length: 0` shape,
+        // which is also what turns the end-of-connection body into a framed
+        // one.
+        let zero_body = writer.complete();
         writer.flush().await.map_err(|_| ())?;
-        return Ok((false, writer.moved, true));
+        return Ok((
+            if zero_body { keep_alive_zero } else { false },
+            writer.moved,
+            true,
+        ));
     }
+    // Kestrel completes a body that never wrote a byte with `Content-Length: 0`
+    // instead of the chunked coding its head was built for.
+    let zero_body = writer.complete();
     writer.flush().await.map_err(|_| ())?;
-    Ok((keep_alive, writer.moved, true))
+    Ok((
+        if zero_body {
+            keep_alive_zero
+        } else {
+            keep_alive
+        },
+        writer.moved,
+        true,
+    ))
 }
 
 /// A write sink that counts the bytes it accepts - the counterpart of the
@@ -3577,14 +3636,19 @@ struct CountedWrite<'a, W> {
     moved: u64,
     /// The response head, and how much of it has already been written.
     pending_head: Option<(Vec<u8>, usize)>,
+    /// The completion shape of the same head when the body never writes a byte
+    /// (Kestrel's auto `Content-Length: 0`).
+    empty_head: Option<Vec<u8>>,
 }
 
 impl<W: Unpin> Unpin for CountedWrite<'_, W> {}
 
 impl<'a, W: tokio::io::AsyncWrite + Unpin> CountedWrite<'a, W> {
-    /// Hold `head` until the first body write or the final flush.
-    fn set_head(&mut self, head: Vec<u8>) {
+    /// Hold `head` until the first body write or the final flush; `empty` is
+    /// used instead when the body completes without a byte.
+    fn set_head(&mut self, head: Vec<u8>, empty: Option<Vec<u8>>) {
         self.pending_head = Some((head, 0));
+        self.empty_head = empty;
     }
 
     /// Whether Kestrel's response has not started yet.
@@ -3595,6 +3659,23 @@ impl<'a, W: tokio::io::AsyncWrite + Unpin> CountedWrite<'a, W> {
     /// `Response.Clear()`: drop the head the origin answered with.
     fn clear_head(&mut self) {
         self.pending_head = None;
+        self.empty_head = None;
+    }
+
+    /// Complete the response: when no body byte was written, the held head is
+    /// replaced by the empty-completion shape. Returns whether that shape is
+    /// the one the completion flush will emit.
+    fn complete(&mut self) -> bool {
+        if !self.head_pending() {
+            return false;
+        }
+        match self.empty_head.take() {
+            Some(head) => {
+                self.pending_head = Some((head, 0));
+                true
+            }
+            None => false,
+        }
     }
 
     /// Write the pending head into the underlying writer, driven from a poll.
@@ -3608,6 +3689,7 @@ impl<'a, W: tokio::io::AsyncWrite + Unpin> CountedWrite<'a, W> {
             inner,
             moved,
             pending_head,
+            ..
         } = self;
         let Some((bytes, written)) = pending_head.as_mut() else {
             return std::task::Poll::Ready(Ok(()));
@@ -3883,10 +3965,11 @@ fn finish_trailer_field((name, value): (String, String)) -> (String, String) {
 /// only `Http2Stream` implements `IHttpResponseTrailersFeature`.
 async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
-    writer: &mut W,
+    writer: &mut CountedWrite<'_, W>,
     emit_trailers: bool,
     trailer_budget: usize,
 ) -> Result<(), BodyRelayFailure> {
+    let mut relayed = false;
     loop {
         let size_line = read_chunk_line_classified(reader).await?;
         let size = parse_chunk_size_classified(&size_line)?;
@@ -3896,6 +3979,19 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
             // has a writable trailer feature (the h2 downstream). Its failure
             // classes carry their own messages.
             let fields = read_trailer_section(reader, trailer_budget).await?;
+            if !relayed && !emit_trailers {
+                // The body never produced a byte: Kestrel completes it with
+                // `Content-Length: 0`, so the completion head replaces this one
+                // and no chunk terminator follows.
+                return Ok(());
+            }
+            if !relayed {
+                // The same empty completion for the internal h2 duplex: its
+                // head gains `Content-Length: 0` but keeps the coding, and the
+                // second stage still reads the trailer section from this
+                // zero-chunk line.
+                writer.complete();
+            }
             if emit_trailers {
                 write_body(writer, b"0\r\n")
                     .await
@@ -3915,6 +4011,7 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
             }
             return Ok(());
         }
+        relayed = true;
         write_body(writer, format!("{size:x}\r\n").as_bytes())
             .await
             .map_err(|_| BodyRelayFailure::Canceled)?;
@@ -3949,15 +4046,22 @@ async fn relay_chunked_encode<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>
     writer: &mut W,
 ) -> Result<(), ()> {
     let mut buf = vec![0u8; 64 * 1024];
+    let mut relayed = false;
     loop {
         let n = read_body(reader, &mut buf).await?;
         if n == 0 {
             break;
         }
+        relayed = true;
         let size_line = format!("{n:x}\r\n");
         write_body(writer, size_line.as_bytes()).await?;
         write_body(writer, &buf[..n]).await?;
         write_body(writer, b"\r\n").await?;
+    }
+    if !relayed {
+        // An empty body completes with `Content-Length: 0` and no coding at
+        // all, so no chunk terminator may be written.
+        return Ok(());
     }
     write_body(writer, b"0\r\n\r\n").await
 }
@@ -7207,6 +7311,95 @@ mod tests {
         assert!(text.contains("Transfer-Encoding: chunked\r\n"), "{text}");
         assert!(text.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{text}");
         assert!(!text.to_lowercase().contains("connection:"), "{text}");
+    }
+
+    /// A chunked origin body that never carries an entity byte completes the
+    /// way `HttpProtocol.ProduceStart` completes an app that wrote nothing:
+    /// `Content-Length: 0` and no transfer coding, instead of a chunked body
+    /// whose terminator is the only content.
+    #[tokio::test]
+    async fn an_empty_chunked_body_completes_with_content_length_zero() {
+        let mut reader: &[u8] = b"0\r\nX-Trailer: yes\r\n\r\n";
+        let mut writer = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let (keep, _moved, _origin_clean) =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+        assert!(!text.contains("X-Trailer"), "{text}");
+
+        // The h2 downstream keeps the coding for the trailer section, but the
+        // empty body still advertises the zero length the h2 HEADERS carry.
+        let mut reader: &[u8] = b"0\r\nX-Trailer: yes\r\n\r\n";
+        let mut duplex = Vec::new();
+        stream_response_body_for_h2_downstream(
+            &mut reader,
+            &mut duplex,
+            &head,
+            "GET",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut cursor = duplex.as_slice();
+        let sent = read_response_head(&mut cursor, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            sent.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("Content-Length") && v == "0"),
+            "{sent:?}"
+        );
+        // The second stage still reads the trailer section after the zero
+        // length and hands it to the h2 leg, which sends it after an empty
+        // body.
+        let mut body = Vec::new();
+        let (_, _, trailers) =
+            stream_response_body_decoded_with_trailers_for_h2(&mut cursor, &mut body, &sent, "GET")
+                .await
+                .unwrap();
+        assert_eq!(trailers, vec![("X-Trailer".to_string(), "yes".to_string())]);
+    }
+
+    /// An empty close-delimited body is the same completion: the zero length
+    /// frames a body that had none, and it is what lets an HTTP/1.0 client
+    /// that asked to stay keep the connection.
+    #[tokio::test]
+    async fn an_empty_unframed_body_completes_with_content_length_zero() {
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let head = response_head(200, &[]);
+        let (keep, _moved, _origin_clean) =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", true, false)
+                .await
+                .unwrap();
+        assert!(keep);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(text.contains("\r\nConnection: keep-alive\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+
+        // HTTP/1.1: the same zero length, with no connection header at all.
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let (keep, _moved, _origin_clean) =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await
+                .unwrap();
+        assert!(keep);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+        assert!(!text.to_lowercase().contains("connection:"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
     }
 
     /// YARP removes the client's `Content-Length` from the forwarded content
