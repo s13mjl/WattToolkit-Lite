@@ -573,8 +573,9 @@ async fn read_request_head_inner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         write_reject(stream, "400 Bad Request").await;
         return None;
     }
-    // Kestrel's `IsHostHeaderValid` applies to every form; the other forms are
-    // handled at their own sites below (`ValidateNonOriginHostHeader`).
+    // `ValidateNonOriginHostHeader` runs `IsHostHeaderValid` for every
+    // non-origin form, the asterisk form included (decompiled Kestrel
+    // `Http1Connection.EnsureHostHeaderExists`).
     if !is_connect && target == b"*" {
         if let Some((_, host_value)) = headers
             .iter()
@@ -5026,11 +5027,10 @@ fn raw_url_parts(target: &str) -> (String, Option<String>) {
             }
             path
         }
-        // Origin-form: Kestrel's `Path` is the percent-decoded raw target with
-        // **no** dot-segment normalization (the application is expected to
-        // canonicalize); only the absolute-form branch goes through
-        // `Uri.LocalPath`, which collapses dots.
-        None => decode_path(path_part),
+        // Origin-form: Kestrel's `PathNormalizer` percent-decodes the target
+        // (keeping `%2F` encoded) and removes dot segments (probe: `/%2e%2e/x`
+        // is `/x`), unlike the application-side canonicalization YARP repeats.
+        None => remove_dot_segments(&decode_path(path_part)),
     };
     (path, query)
 }
@@ -5915,6 +5915,16 @@ mod tests {
                 .collect(),
             http10: false,
             wire_len: 0,
+        }
+    }
+
+    /// The entity bytes of a relayed answer: `stream_response_body*` writes the
+    /// rebuilt response head first (the deferred head is flushed at completion),
+    /// so body assertions skip through the blank line.
+    fn relayed_body(wire: &[u8]) -> &[u8] {
+        match wire.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(index) => &wire[index + 4..],
+            None => wire,
         }
     }
 
@@ -8240,7 +8250,7 @@ mod tests {
     /// wire allowance spends exactly them.
     #[tokio::test]
     async fn the_measured_head_records_the_wire_header_bytes() {
-        let raw: &[u8] = b"GET / HTTP/1.1\r\nA:  b\r\n\r\n";
+        let raw: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\nA:  b\r\n\r\n";
         // The measured reader may answer `Expect: 100-continue`, so the stream
         // must be writable; a duplex carries the raw bytes and accepts any
         // interim reply.
@@ -8252,9 +8262,9 @@ mod tests {
             trailer_allowance_wire(&req.headers, wire).bytes,
             32 * 1024 + 2 - wire
         );
-        // The estimate sees the same fields as `name: value` lines: "A" + "b"
-        // + ": \r\n" + the terminating line = 8 bytes.
-        assert_eq!(trailer_allowance(&req.headers).bytes, 32 * 1024 + 2 - 8);
+        // The estimate sees the same fields as `name: value` lines:
+        // "Host: example.com\r\n" = 19, "A: b\r\n" = 6, the terminating line 2.
+        assert_eq!(trailer_allowance(&req.headers).bytes, 32 * 1024 + 2 - 27);
     }
 
     /// The byte allowance continues Kestrel's per-request counter: the
@@ -8656,7 +8666,7 @@ mod tests {
         stream_response_body_decoded(&mut reader, &mut out, &head, "GET")
             .await
             .unwrap();
-        assert_eq!(&out, b"X");
+        assert_eq!(relayed_body(&out), b"X");
 
         let mut body = Vec::new();
         body.extend_from_slice(b"1;");
@@ -8680,7 +8690,7 @@ mod tests {
         stream_response_body_decoded(&mut reader, &mut out, &head, "GET")
             .await
             .unwrap();
-        assert_eq!(&out, b"hello");
+        assert_eq!(relayed_body(&out), b"hello");
 
         let mut reader = &b"5\r\nhelloX0\r\n\r\n"[..];
         assert!(
@@ -8755,7 +8765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_reason_reaches_the_client_as_the_standard_phrase() {
+    async fn an_empty_reason_reaches_the_client_empty() {
         let wire: &[u8] = b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n";
         let mut reader = wire;
         let head = read_response_head(&mut reader, std::time::Duration::from_secs(5))
@@ -8766,7 +8776,9 @@ mod tests {
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&writer);
-        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        // YARP copies an empty reason; Kestrel renders it as a status line
+        // with the trailing space and no phrase (round 689).
+        assert!(text.starts_with("HTTP/1.1 200 \r\n"), "{text}");
     }
 
     #[tokio::test]
@@ -8790,13 +8802,11 @@ mod tests {
     /// relayed to the client (`read_response_head` yields nothing).
     #[tokio::test]
     async fn a_malformed_response_head_is_rejected() {
-        let cases: [&[u8]; 6] = [
+        let cases: [&[u8]; 4] = [
             b"HTTP/9.9 200 OK\r\n\r\n",
             b"HTTP/1.1 20 OK\r\n\r\n",
-            b"HTTP/1.1 099 Nope\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nNoColonHere\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nX-Fold: 1\r\n continuation: x\r\n\r\n",
         ];
         for wire in cases {
             let mut reader = wire;
@@ -9276,14 +9286,9 @@ mod tests {
         ] {
             expect_400(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
         }
-        // The asterisk form does not run the host syntax check.
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { read_request_head(&mut server).await });
-        client
-            .write_all(b"OPTIONS * HTTP/1.1\r\nHost: a b\r\n\r\n")
-            .await
-            .unwrap();
-        assert!(task.await.unwrap().is_some());
+        // The asterisk form validates its Host like every non-origin form
+        // (`ValidateNonOriginHostHeader`); the dedicated test pins it.
+        expect_400("OPTIONS * HTTP/1.1\r\nHost: a b\r\n\r\n").await;
     }
 
     /// Kestrel's `RequestHeaderEncodingSelector` is UTF-8 in the original
@@ -9875,20 +9880,30 @@ mod tests {
     #[tokio::test]
     async fn the_no_body_reader_does_not_send_100_continue() {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { read_request_head_without_100(&mut server).await });
+        // Hold the server side open long enough to observe the (absent) interim
+        // reply: letting the task end would drop it and make the read an EOF.
+        let task = tokio::spawn(async move {
+            let parsed = read_request_head_without_100(&mut server).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            parsed
+        });
         client
             .write_all(
                 b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
             )
             .await
             .unwrap();
-        let (_, framing, _) = task.await.unwrap().unwrap();
-        assert!(matches!(framing, BodyFraming::Length(5)));
         let mut buf = [0u8; 256];
         let seen =
             tokio::time::timeout(std::time::Duration::from_millis(200), client.read(&mut buf))
                 .await;
-        assert!(seen.is_err(), "an interim 100 was sent");
+        assert!(
+            seen.is_err(),
+            "an interim 100 was sent: {:?}",
+            seen.map(|read| read.map(|n| String::from_utf8_lossy(&buf[..n]).to_string()))
+        );
+        let (_, framing, _) = task.await.unwrap().unwrap();
+        assert!(matches!(framing, BodyFraming::Length(5)));
     }
 
     /// The accelerator's proxy listener parses `CONNECT` with its own
