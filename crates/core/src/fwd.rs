@@ -7223,7 +7223,10 @@ where
             reusable: false,
         });
     }
-    let keep = match http1::stream_response_body_for_client(
+    // `HandleResponseBodyErrorAsync` answers a body failure before the first
+    // byte with a fresh 502 (the origin head is cleared), so the responded
+    // line carries 502 - the status the logging middleware sees after `next()`.
+    let (keep, answered) = match http1::stream_response_body_for_client(
         upstream,
         tcp,
         &head,
@@ -7246,13 +7249,14 @@ where
             if !origin_clean {
                 reusable = false;
             }
-            keep
+            (keep, if origin_clean { head.status } else { 502 })
         }
         Err(()) => {
             // The relay stopped mid-body: the origin stream is not at a
-            // message boundary, so it cannot go back to the pool.
+            // message boundary, so it cannot go back to the pool. The origin
+            // status was already on the wire.
             reusable = false;
-            false
+            (false, head.status)
         }
     };
     rt.send_log(request_log_line(
@@ -7260,7 +7264,7 @@ where
         scheme,
         req2.header("Host").unwrap_or(host),
         &req2.path,
-        head.status,
+        answered,
         started.elapsed(),
     ));
     Ok(TransmitOutcome::Done { keep, reusable })

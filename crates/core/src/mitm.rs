@@ -3709,12 +3709,16 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
             s.on_flow(crate::proxy::FlowType::Write, moved, now);
             s.note_domain(host, moved);
             drop(s);
+            // A body failure before the first byte was answered with a fresh
+            // 502 (the origin head was cleared), and that is the status the
+            // middleware logs after `next()`; an abort kept the origin status
+            // on the wire.
             rt.send_log(crate::fwd::request_log_line(
                 &req.method,
                 "https",
                 client_host(req, host),
                 &req.path,
-                head.status,
+                if origin_clean { head.status } else { 502 },
                 started.elapsed(),
             ));
             // The upstream connection may return to the pool when its request
