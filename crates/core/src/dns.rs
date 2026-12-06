@@ -3271,23 +3271,33 @@ mod tests {
         assert_eq!(ips, vec![IpAddr::from([203, 0, 113, 7])]);
     }
 
-    /// 配置端点返回空、其余端点也答不出来（`.invalid` 是 RFC 2606 保留域名）
-    /// 时必须落到明文腿，并且留下 warn：断言“结果等于关掉 DoH 的明文结果”
-    /// 直接证明确实走了明文，而不是恰好返回空。
+    /// `DnsAnalysisServiceSwitchImpl`: `UseDoh` 开启时只走 DoH 端点链，明文
+    /// 服务器列表被忽略。端点答空就是空结果，不能落到明文腿——用明文一定能
+    /// 解析的 `localhost` 断言结果为空，直接证明没有回退（旧实现会回退到
+    /// 127.0.0.1）。
     #[tokio::test]
-    async fn every_doh_endpoint_failing_falls_back_to_plain_dns_with_a_warning() {
+    async fn every_doh_endpoint_failing_yields_an_empty_answer_with_use_doh() {
         install_capture();
-        let host = "no-such-host-for-dns-a6f3.invalid";
+        let host = "localhost";
         let doh = doh_stub(&[], &[]).await;
         let ips = resolve_a(host, "System Default", true, &doh).await;
         let logged = CAPTURED.lock().unwrap().clone();
         assert!(
             logged
                 .iter()
-                .any(|l| l.contains(host) && l.contains("falling back to plain DNS")),
-            "missing the plain-DNS fallback warning; captured: {logged:?}"
+                .any(|l| l.contains(host) && l.contains("every DoH endpoint failed")),
+            "missing the every-endpoint-failed warning; captured: {logged:?}"
         );
-        assert_eq!(ips, resolve_a(host, "System Default", false, "").await);
+        assert!(
+            !logged
+                .iter()
+                .any(|l| l.contains(host) && l.contains("falling back to plain DNS")),
+            "UseDoh must not fall back to plain DNS; captured: {logged:?}"
+        );
+        assert!(
+            ips.is_empty(),
+            "UseDoh must ignore the plain server list; got {ips:?}"
+        );
     }
 
     /// “缓存只做先手、不阻断实时查询”：缓存命中时不发请求；拨号层在缓存端点
