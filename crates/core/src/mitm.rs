@@ -7573,8 +7573,17 @@ mod tests {
         tls.write_all(b"GET /x HTTP/1.1\r\nHost: upstream.test\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
+        // The abort closes the TLS transport without a close_notify, so the
+        // client keeps every byte read before the error.
         let mut answer = Vec::new();
-        tls.read_to_end(&mut answer).await.unwrap();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tls.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => answer.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
         assert!(text.ends_with("5\r\nhello\r\n"), "{text}");
