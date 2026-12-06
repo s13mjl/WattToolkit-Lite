@@ -354,12 +354,17 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
     // `insert_mark_datas`: mapping lines that were already inside the block.
     let mut block_kept: Vec<(String, String)> = Vec::new();
     let mut phase = Phase::Main;
+    // A block written by this program's predecessor (`# WattToolkit-Lite ...`)
+    // is replaced wholesale on upgrade: its mappings belonged to the old build
+    // and must not be carried into the block the original also manages.
+    let mut legacy_block = false;
 
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
         match phase {
             Phase::Main => {
                 if mark_kind(line) == Some(MarkKind::MainStart) {
+                    legacy_block = is_mark(line, LEGACY_MARK_START);
                     drop_trailing_blank(&mut main_lines);
                     phase = Phase::Block;
                 } else if mark_kind(line) == Some(MarkKind::BackupStart) {
@@ -390,6 +395,9 @@ fn update_hosts_at(path: &Path, entries: &[(String, String)]) -> Result<(), Stri
                     Some(MarkKind::MainEnd | MarkKind::BackupEnd)
                 ) {
                     phase = Phase::Main;
+                    legacy_block = false;
+                } else if legacy_block {
+                    // The predecessor's block is dropped as a whole.
                 } else {
                     match classify_hosts_line(line) {
                         // `insert_mark_datas`: a mapping line already inside
@@ -506,10 +514,12 @@ pub fn block_is_intact(entries: &[(String, String)]) -> bool {
 }
 
 fn block_is_intact_at(path: &Path, entries: &[(String, String)]) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
+    // Decode through the same reader the updater uses: the file starts with a
+    // UTF-8 BOM (and may be UTF-16), and a raw `from_utf8_lossy` would glue the
+    // BOM to the first line so a block at the top of the file never matched.
+    let Some(text) = read_hosts_at(path) else {
         return false;
     };
-    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let Some(start) = lines
         .iter()
