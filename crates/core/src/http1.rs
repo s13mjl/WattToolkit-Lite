@@ -2362,6 +2362,26 @@ fn valid_port_tail(bytes: &[u8], offset: usize) -> bool {
         && bytes[offset + 1..].iter().all(|byte| byte.is_ascii_digit())
 }
 
+/// `DomainNameHelper.IsValid` for the ASCII hosts `Uri` sees here (the reader
+/// rejects non-ASCII targets earlier, so the IRI branch cannot add anything):
+/// dot-separated labels of one to 63 characters over `[A-Za-z0-9_-]`, each
+/// starting with a letter or digit, with a single trailing dot allowed. A raw
+/// `%`, `!` or other punctuation, an empty label or a leading `-` makes
+/// `Uri.TryCreate` fail, which Kestrel answers with a 400.
+fn uri_dns_host_valid(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= 63
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        })
+}
+
 /// `Uri.Authority` for an absolute-form target: userinfo dropped, host
 /// lower-cased, and the port left out when it is the scheme's default. `None`
 /// when the target cannot be parsed (`Uri.TryCreate` failure), which Kestrel
@@ -2382,7 +2402,9 @@ pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    let authority = match authority.rfind('@') {
+    // `Uri` splits the userinfo at the *first* `@` (`CheckAuthorityHelper`),
+    // so a second one stays inside the host candidate and fails validation.
+    let authority = match authority.find('@') {
         Some(at) => &authority[at + 1..],
         None => authority,
     };
@@ -2415,6 +2437,13 @@ pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
         (authority, None)
     };
     if host.is_empty() {
+        return None;
+    }
+    // `Uri` rejects the authority before Kestrel ever looks at the Host header
+    // (probe: "ho!st", ".com", "x..y" and a 64-character label all fail
+    // `Uri.TryCreate`); a bracketed IPv6 literal is `IPv6AddressHelper`'s job
+    // and is left to the Host-header check that follows.
+    if !authority.starts_with('[') && !uri_dns_host_valid(host) {
         return None;
     }
     let host = host.to_ascii_lowercase();
@@ -8320,6 +8349,50 @@ mod tests {
         expect_400("GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com:8080:80\r\n\r\n")
             .await;
         expect_400("GET http:// HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+    }
+
+    /// `Uri.TryCreate` validates the authority before Kestrel's own Host rules:
+    /// characters Kestrel's host grammar allows (`!`, `$`, `(`, `~`) still fail
+    /// as a DNS name, an empty or leading-`-` label fails, a second `@` stays in
+    /// the host candidate, a host label stops at 63 characters, and a repeated
+    /// trailing dot fails. The Host header matches the authority in every case,
+    /// so only the URI itself can reject it.
+    #[tokio::test]
+    async fn an_absolute_target_host_fails_uri_validation_like_dotnet() {
+        for head in [
+            "GET http://ho!st/x HTTP/1.1\r\nHost: ho!st\r\n\r\n",
+            "GET http://ho$st/x HTTP/1.1\r\nHost: ho$st\r\n\r\n",
+            "GET http://ho(st/x HTTP/1.1\r\nHost: ho(st\r\n\r\n",
+            "GET http://ho~st/x HTTP/1.1\r\nHost: ho~st\r\n\r\n",
+            "GET http://.com/x HTTP/1.1\r\nHost: .com\r\n\r\n",
+            "GET http://x..y/x HTTP/1.1\r\nHost: x..y\r\n\r\n",
+            "GET http://host../x HTTP/1.1\r\nHost: host..\r\n\r\n",
+            "GET http://-bad-.com/x HTTP/1.1\r\nHost: -bad-.com\r\n\r\n",
+            "GET http://u@v@example.com/x HTTP/1.0\r\n\r\n",
+        ] {
+            expect_400(head).await;
+        }
+        let too_long = "a".repeat(64);
+        expect_400(&format!(
+            "GET http://{too_long}.com/x HTTP/1.1\r\nHost: {too_long}.com\r\n\r\n"
+        ))
+        .await;
+        for head in [
+            "GET http://exa_mple.com/x HTTP/1.1\r\nHost: exa_mple.com\r\n\r\n",
+            "GET http://a-b.com/x HTTP/1.1\r\nHost: a-b.com\r\n\r\n",
+            "GET http://host.:/x HTTP/1.1\r\nHost: host.\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client.write_all(head.as_bytes()).await.unwrap();
+            assert!(task.await.unwrap().is_some(), "rejected: {head}");
+        }
+        let label = "a".repeat(63);
+        let head = format!("GET http://{label}.com/x HTTP/1.1\r\nHost: {label}.com\r\n\r\n");
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move { read_request_head(&mut server).await });
+        client.write_all(head.as_bytes()).await.unwrap();
+        assert!(task.await.unwrap().is_some(), "rejected: {head}");
     }
 
     /// `Uri.TryCreate` accepts a written-but-empty port: "http://host:/" and
