@@ -5452,6 +5452,59 @@ mod tests {
         );
     }
 
+    /// Real-network smoke test for the Steam community acceleration path: the
+    /// built-in entry's alias (`steamcommunity.rmbgame.net`), substitute SNI
+    /// (`steamstore-a.akamaihd.net`) and User-Agent template are used verbatim,
+    /// with certificate validation kept on. Ignored: needs the public network.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn a_real_steam_community_page_is_accelerated_through_the_mitm() {
+        let root = crate::cert::test_root();
+        let (rt, _log_rx) = test_mitm_runtime(
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            crate::model::ExternalProxyType::Http,
+            &root,
+        );
+        {
+            let mut cfg = rt.config.write().unwrap();
+            *cfg = ProxySettings {
+                use_doh: false,
+                proxy_before_dns_check: false,
+                ..Default::default()
+            };
+        }
+        let entry: crate::model::AccelerateProject = serde_json::from_str(
+            r#"{"id":"steam","name":"Steam 社区",
+                 "match_domain_names":"steamcommunity.com;www.steamcommunity.com",
+                 "forward_domain_names":"steamcommunity.rmbgame.net",
+                 "fake_server_name":"steamstore-a.akamaihd.net",
+                 "fake_user_agent":"Chrome/150.0.6478.183; ${origin}",
+                 "three_state_enable":true}"#,
+        )
+        .unwrap();
+        *rt.manifest.write().unwrap() = crate::manifest::test_tree(vec![entry]);
+        let addr = test_mitm_listener(rt, 443).await;
+        let connector = test_client(&root);
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("steamcommunity.com").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: steamcommunity.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(&mut tls, None).await;
+        let head = String::from_utf8_lossy(&answer);
+        assert!(
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.1 302"),
+            "{}",
+            &head[..head.len().min(300)]
+        );
+    }
+
     /// End to end through the decrypting leg: a TLS client that trusts the test
     /// CA, the MITM listener, the manifest lookup, the agent-tunnelled dial and an
     /// upstream that answers. The POST's body is pumped, not assembled.
