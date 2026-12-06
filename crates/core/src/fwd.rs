@@ -1157,14 +1157,28 @@ pub(crate) fn agent_config(cfg: &ProxySettings) -> Option<AgentConfig> {
     if !cfg.two_level_agent_enable {
         return None;
     }
-    let host = cfg.two_level_agent_ip.trim().to_string();
-    if host.is_empty() {
+    let text = cfg.two_level_agent_ip.trim();
+    if text.is_empty() {
         log::warn!(
             target: "wtlite_core::proxy",
             "[AGENT] 二级代理已启用但地址为空，本次按未启用处理"
         );
         return None;
     }
+    // `ProxyService.Operate.cs` hands the subprocess
+    // `ReverseProxySettings.GetTwoLevelAgentIp(...)`, never the raw text: the
+    // literal "localhost" and "127.0.0.1" become the loopback address, any
+    // other IP keeps its canonical `IPAddress.ToString()` spelling, and
+    // anything that is not an IP silently becomes loopback, so the agent
+    // endpoint is never resolved by name.
+    let host = if text.eq_ignore_ascii_case("localhost") || text == "127.0.0.1" {
+        "127.0.0.1".to_string()
+    } else {
+        match text.parse::<IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) => "127.0.0.1".to_string(),
+        }
+    };
     let credentials =
         if cfg.two_level_agent_user.is_empty() && cfg.two_level_agent_password.is_empty() {
             None
@@ -1182,28 +1196,15 @@ pub(crate) fn agent_config(cfg: &ProxySettings) -> Option<AgentConfig> {
     })
 }
 
-/// The agent endpoint as addresses to dial.
-///
-/// A literal is used as it is; a configured name goes through `dns::resolve_a`,
-/// i.e. the same DoH-first chain (with its TTL cache) every other upstream uses -
-/// never a separate plaintext lookup. The original hands `DnsEndPoint` to
-/// `Socket.ConnectAsync` (L81-L83) and thus resolves the agent with the system
-/// resolver: deliberate deviation, so the agent name cannot leak a plaintext
-/// query.
-async fn agent_addrs(cfg: &ProxySettings, agent: &AgentConfig) -> Vec<SocketAddr> {
-    match agent.host.parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, agent.port)],
-        Err(_) => dns::resolve_a(
-            &agent.host,
-            &cfg.proxy_master_dns,
-            cfg.use_doh,
-            &cfg.custom_doh_address,
-        )
-        .await
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, agent.port))
-        .collect(),
-    }
+/// The agent endpoint as addresses to dial. `agent_config` applies the
+/// original's `GetTwoLevelAgentIp` mapping first, so the host already is an IP
+/// literal - the agent endpoint is never resolved by name.
+async fn agent_addrs(_cfg: &ProxySettings, agent: &AgentConfig) -> Vec<SocketAddr> {
+    agent
+        .host
+        .parse::<IpAddr>()
+        .map(|ip| vec![SocketAddr::new(ip, agent.port)])
+        .unwrap_or_default()
 }
 
 /// Turn a fresh connection to the agent into a tunnel to `target_host:target_port`.
@@ -5206,7 +5207,9 @@ mod tests {
         };
         let agent = agent_config(&cfg).expect("the agent should be configured");
         assert_eq!(agent.proxy_type, ExternalProxyType::Socks4);
-        assert_eq!(agent.host, "agent.example.com");
+        // Not an IP: the original's `GetTwoLevelAgentIp` silently maps it to
+        // loopback before the settings ever reach the proxy subprocess.
+        assert_eq!(agent.host, "127.0.0.1");
         assert_eq!(agent.port, 1080);
         // Neither field set: the original leaves `Credentials` unset.
         assert_eq!(agent.credentials, None);
@@ -5252,25 +5255,36 @@ mod tests {
         );
     }
 
-    /// A name goes through the very same `resolve_a` chain as any other upstream:
-    /// `.invalid` (RFC 2606) can never be answered by plain DNS, so an answer can
-    /// only have come from the configured DoH endpoint.
+    /// `ProxyService.Operate.cs` maps the agent address with
+    /// `ReverseProxySettings.GetTwoLevelAgentIp` before the settings reach the
+    /// proxy subprocess: "localhost" and "127.0.0.1" become the loopback
+    /// address, any other IP keeps its canonical `IPAddress.ToString()` spelling,
+    /// and text that is not an IP silently becomes loopback - the endpoint is
+    /// never resolved by name.
     #[tokio::test]
-    async fn a_named_agent_endpoint_is_resolved_through_the_dns_chain() {
-        let doh = doh_stub("127.0.0.1").await;
-        let cfg = ProxySettings {
-            two_level_agent_enable: true,
-            two_level_agent_ip: "agent.wtlite.invalid".to_string(),
-            two_level_agent_port: 7890,
-            use_doh: true,
-            custom_doh_address: doh,
-            ..Default::default()
-        };
-        let agent = agent_config(&cfg).expect("the agent should be configured");
-        assert_eq!(
-            agent_addrs(&cfg, &agent).await,
-            vec![SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 7890)]
-        );
+    async fn an_agent_address_is_mapped_like_get_two_level_agent_ip() {
+        for (text, expected) in [
+            ("localhost", "127.0.0.1"),
+            ("LOCALHOST", "127.0.0.1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("10.1.2.3", "10.1.2.3"),
+            ("0:0::1", "::1"),
+            ("agent.wtlite.invalid", "127.0.0.1"),
+        ] {
+            let cfg = ProxySettings {
+                two_level_agent_enable: true,
+                two_level_agent_ip: text.to_string(),
+                two_level_agent_port: 7890,
+                ..Default::default()
+            };
+            let agent = agent_config(&cfg).expect("the agent should be configured");
+            assert_eq!(agent.host, expected, "{text}");
+            assert_eq!(
+                agent_addrs(&cfg, &agent).await,
+                vec![SocketAddr::new(expected.parse().unwrap(), 7890)],
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]
