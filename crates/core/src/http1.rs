@@ -7446,6 +7446,67 @@ mod tests {
         assert!(text.ends_with("\r\n\r\n"), "{text}");
     }
 
+    /// The empty-completion rule is version-independent: an HTTP/1.0 client
+    /// that asked to stay gets `Content-Length: 0` and a reusable connection
+    /// from a chunked origin body that carried no chunk data.
+    #[tokio::test]
+    async fn an_empty_chunked_body_keeps_an_http10_connection() {
+        let mut reader: &[u8] = b"0\r\n\r\n";
+        let mut writer = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        let (keep, _moved, _origin_clean) =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", true, false)
+                .await
+                .unwrap();
+        assert!(keep);
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\r\nContent-Length: 0\r\n"), "{text}");
+        assert!(text.contains("\r\nConnection: keep-alive\r\n"), "{text}");
+        assert!(!text.to_lowercase().contains("transfer-encoding"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+    }
+
+    /// The hybrid empty head of the h2 duplex carries both the zero length and
+    /// the coding; a bodyless trailer section still reads back as no trailers.
+    #[tokio::test]
+    async fn an_empty_chunked_body_without_trailers_reaches_the_h2_leg_empty() {
+        let mut reader: &[u8] = b"0\r\n\r\n";
+        let mut duplex = Vec::new();
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        stream_response_body_for_h2_downstream(
+            &mut reader,
+            &mut duplex,
+            &head,
+            "GET",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut cursor = duplex.as_slice();
+        let sent = read_response_head(&mut cursor, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            sent.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("Content-Length") && v == "0"),
+            "{sent:?}"
+        );
+        assert!(
+            sent.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding")),
+            "{sent:?}"
+        );
+        let mut body = Vec::new();
+        let (_, _, trailers) =
+            stream_response_body_decoded_with_trailers_for_h2(&mut cursor, &mut body, &sent, "GET")
+                .await
+                .unwrap();
+        assert!(trailers.is_empty());
+    }
+
     /// A reader that delivers `data` and then fails like a reset connection.
     /// EOF would be a legal end for a close-delimited body, so the failure has
     /// to be a transport error.
