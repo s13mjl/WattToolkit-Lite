@@ -3081,7 +3081,8 @@ mod tests {
         ));
     }
 
-    /// 进程内日志捕获：“DoH 全失败回落明文时必须打 warn”这条要求的可验证出口。
+    /// 进程内日志捕获：让“DoH 失败必须留下 warn”与“UseDoh 不回退明文”这两条
+    /// 断言有可观察的出口（捕获 Warn 及更高级别的日志）。
     static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static LOGGER: CaptureLogger = CaptureLogger;
 
