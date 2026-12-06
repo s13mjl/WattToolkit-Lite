@@ -3623,23 +3623,30 @@ impl<'a, W: tokio::io::AsyncWrite + Unpin> CountedWrite<'a, W> {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        let Some((bytes, written)) = self.pending_head.as_mut() else {
+        // Split the fields explicitly so the head buffer, the counter and the
+        // underlying writer are disjoint borrows.
+        let CountedWrite {
+            inner,
+            moved,
+            pending_head,
+        } = self;
+        let Some((bytes, written)) = pending_head.as_mut() else {
             return std::task::Poll::Ready(Ok(()));
         };
         while *written < bytes.len() {
-            match std::pin::Pin::new(&mut *self.inner).poll_write(cx, &bytes[*written..]) {
+            match std::pin::Pin::new(&mut **inner).poll_write(cx, &bytes[*written..]) {
                 std::task::Poll::Ready(Ok(0)) => {
                     return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()))
                 }
                 std::task::Poll::Ready(Ok(n)) => {
-                    self.moved += n as u64;
+                    *moved += n as u64;
                     *written += n;
                 }
                 std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             }
         }
-        self.pending_head = None;
+        *pending_head = None;
         std::task::Poll::Ready(Ok(()))
     }
 }
