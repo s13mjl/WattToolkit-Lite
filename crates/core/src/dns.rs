@@ -573,12 +573,11 @@ fn cache_put(key: CacheKey, ips: &[IpAddr], ttl: Duration, store_empty: bool) {
 /// original's own default (`DnsDohAnalysisService.DefaultDohAddres =
 /// Dnspod_DohAddres2`), not to plain DNS.
 ///
-/// Deliberate deviation from the original: with `UseDoh` on, the original
-/// resolves through DoH alone (`DnsAnalysisServiceSwitchImpl` ignores
-/// `dnsServers`), so "every DoH endpoint blocked" yields no address at all and
-/// acceleration is dead rather than degraded. Here the remaining known DoH
-/// endpoints are raced first and plain DNS is the last resort - and that
-/// downgrade is always warn logged, so it can never be silent.
+/// With `UseDoh` on, `DnsAnalysisServiceSwitchImpl` resolves through the one
+/// configured (or default) DoH endpoint and ignores `dnsServers`;
+/// `DnsDohAnalysisService` queries only that endpoint, so a failed query aborts
+/// the original's enumeration. An empty answer here is therefore the same dead
+/// end - not a reason to race other endpoints or to query plain DNS.
 ///
 /// Endpoints are probed against the real hostname (the original resolves the
 /// actual host too); probing a fixed test domain instead would misjudge the
@@ -697,36 +696,14 @@ async fn resolve_a_for_family(
             };
         }
         log::warn!(
-            "[dns] DoH {doh} gave nothing for {host} in {:?}; racing the other endpoints",
+            "[dns] DoH {doh} gave nothing for {host} in {:?}; UseDoh ignores the plain server list",
             t0.elapsed()
         );
-        // The configured endpoint did not answer: race the endpoints that have
-        // not been tried yet before giving up on DoH entirely. An explicitly
-        // configured endpoint is authoritative - racing the built-in public
-        // resolvers would leak the query to servers the user did not choose and
-        // change the answer the configured endpoint just gave.
-        if !doh_address_is_explicit(doh_address) {
-            let t1 = Instant::now();
-            let ips = race_doh(host, doh, qtype, use_cache).await;
-            if !ips.is_empty() {
-                log::info!(
-                    "[dns] {host} -> {} addrs via raced DoH in {:?}",
-                    ips.len(),
-                    t1.elapsed()
-                );
-                return Resolved {
-                    ips,
-                    aborted: false,
-                };
-            }
-        }
-        log::warn!(
-            "[dns] every DoH endpoint failed for {host} (configured {doh}, {:?}); UseDoh ignores the plain server list",
-            t0.elapsed()
-        );
-        // `DnsAnalysisServiceSwitchImpl`: with `UseDoh` the DoH endpoint chain
-        // answers and the plain server list is ignored, so a failed DoH lookup
-        // is an empty answer - not a reason to query plain DNS.
+        // `DnsAnalysisServiceSwitchImpl` + `DnsDohAnalysisService`: with
+        // `UseDoh` the single configured (or default) endpoint decides, the
+        // plain server list is ignored, and a failed query aborts the
+        // original's enumeration. An empty answer is the same dead end - there
+        // is no second endpoint to race and no plain fallback.
         return Resolved {
             ips: Vec::new(),
             aborted: false,
@@ -1365,42 +1342,6 @@ async fn resolve_tcp_outcome(
         }
     }
     last
-}
-
-/// Race the known DoH endpoints other than `skip` - the configured one, which
-/// was already tried on its own - against `host`, and take the first non-empty
-/// answer.
-async fn race_doh(host: &str, skip: &str, qtype: QType, use_cache: bool) -> Vec<IpAddr> {
-    // Race every DoH endpoint concurrently, but cap the whole thing at 5s:
-    // if none has answered by then (all blocked/timeout in CN), give up so the
-    // caller can fall through to plain DNS instead of blocking for up to 50s
-    // (10 endpoints x 5s timeout each, awaited sequentially).
-    let timeout = Duration::from_secs(5);
-    tokio::time::timeout(timeout, async {
-        // First non-empty answer wins; awaiting the handles in spawn order
-        // would let one slow endpoint burn the whole budget.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<IpAddr>>(doh_addresses().len().max(1));
-        for addr in doh_addresses() {
-            if addr == skip {
-                continue;
-            }
-            let host = host.to_string();
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let ips = resolve_doh_typed(&host, addr, qtype, use_cache).await;
-                let _ = tx.send(ips).await;
-            });
-        }
-        drop(tx);
-        while let Some(ips) = rx.recv().await {
-            if !ips.is_empty() {
-                return ips;
-            }
-        }
-        Vec::new()
-    })
-    .await
-    .unwrap_or_default()
 }
 
 /// DNS servers tried for TCP fallback, in order:
@@ -3271,12 +3212,12 @@ mod tests {
         assert_eq!(ips, vec![IpAddr::from([203, 0, 113, 7])]);
     }
 
-    /// `DnsAnalysisServiceSwitchImpl`: `UseDoh` 开启时只走 DoH 端点链，明文
-    /// 服务器列表被忽略。端点答空就是空结果，不能落到明文腿——用明文一定能
-    /// 解析的 `localhost` 断言结果为空，直接证明没有回退（旧实现会回退到
-    /// 127.0.0.1）。
+    /// `DnsAnalysisServiceSwitchImpl` + `DnsDohAnalysisService`: `UseDoh` 开启
+    /// 时只问配置（或默认）的那一个 DoH 端点，明文服务器列表被忽略；查询失败
+    /// 就是空结果，既不换端点重试也不落到明文腿——用明文一定能解析的
+    /// `localhost` 断言结果为空，直接证明没有回退（旧实现会回退到 127.0.0.1）。
     #[tokio::test]
-    async fn every_doh_endpoint_failing_yields_an_empty_answer_with_use_doh() {
+    async fn a_failed_doh_query_yields_an_empty_answer_with_use_doh() {
         install_capture();
         let host = "localhost";
         let doh = doh_stub(&[], &[]).await;
@@ -3285,8 +3226,8 @@ mod tests {
         assert!(
             logged
                 .iter()
-                .any(|l| l.contains(host) && l.contains("every DoH endpoint failed")),
-            "missing the every-endpoint-failed warning; captured: {logged:?}"
+                .any(|l| l.contains(host) && l.contains("UseDoh ignores the plain server list")),
+            "missing the failed-DoH warning; captured: {logged:?}"
         );
         assert!(
             !logged
