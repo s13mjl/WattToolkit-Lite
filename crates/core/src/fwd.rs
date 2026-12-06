@@ -4441,11 +4441,11 @@ mod tests {
         fake.await.unwrap();
     }
 
-    /// A truncated chunked origin body cannot change the started status: the
-    /// client gets what arrived plus `HandleErrorAsync`'s text as one more
-    /// chunk and a clean terminator.
+    /// A truncated chunked origin body arrives after bytes were already relayed,
+    /// so the response has started: YARP's `ResetOrAbort` aborts the client and
+    /// no error text or terminating chunk follows.
     #[tokio::test]
-    async fn a_truncated_chunked_upstream_gets_the_responsebody_text() {
+    async fn a_truncated_chunked_upstream_is_aborted() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = upstream.local_addr().unwrap().port();
         let fake = tokio::spawn(async move {
@@ -4461,10 +4461,8 @@ mod tests {
         let target = format!("http://127.0.0.1:{upstream_port}/x");
         let answer = proxy_response(false, false, false, Vec::new(), &target).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
-        let suffix = "ResponseBodyDestination:The response ended prematurely.";
-        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
-        assert!(answer.contains("5\r\nhello\r\n"), "{answer}");
-        assert!(answer.ends_with(&expected), "{answer}");
+        assert!(answer.ends_with("5\r\nhello\r\n"), "{answer}");
+        assert!(!answer.contains("ResponseBody"), "{answer}");
         fake.await.unwrap();
     }
 

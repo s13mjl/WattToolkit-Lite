@@ -7540,10 +7540,11 @@ mod tests {
         );
     }
 
-    /// The decrypted h1 leg appends `HandleErrorAsync`'s text after a truncated
-    /// origin body, exactly like the plain leg.
+    /// A truncated origin body reaches the decrypted h1 client only as far as
+    /// the bytes that arrived: the response has started, so `ResetOrAbort`
+    /// aborts it and no error text follows, exactly like the plain leg.
     #[tokio::test]
-    async fn a_truncated_upstream_gets_the_suffix_over_the_h1_tunnel() {
+    async fn a_truncated_upstream_is_aborted_over_the_h1_tunnel() {
         use tokio::io::AsyncWriteExt as _;
         let root = crate::cert::test_root();
         let (up_addr, _seen) = test_tls_upstream_raw(
@@ -7576,10 +7577,8 @@ mod tests {
         tls.read_to_end(&mut answer).await.unwrap();
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-        let suffix = "ResponseBodyDestination:The response ended prematurely.";
-        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
-        assert!(text.contains("5\r\nhello\r\n"), "{text}");
-        assert!(text.ends_with(&expected), "{text}");
+        assert!(text.ends_with("5\r\nhello\r\n"), "{text}");
+        assert!(!text.contains("ResponseBody"), "{text}");
     }
 
     /// Kestrel's h2 `ValidateHeaderContent`: a `connection` header or a `te`
@@ -7665,7 +7664,7 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8_lossy(&received),
-            "helloResponseBody:The response ended prematurely."
+            "helloResponseBodyDestination:The response ended prematurely."
         );
         assert!(body.trailers().await.unwrap().is_none());
     }

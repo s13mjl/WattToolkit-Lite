@@ -3246,8 +3246,9 @@ pub(crate) fn append_header_values(
 }
 
 /// Returns `(keep_client, moved, origin_clean)`: `origin_clean` is false when
-/// the origin body broke mid-stream (the appended `ResponseBody` text ends the
-/// client response cleanly, but the upstream connection must not be pooled).
+/// the origin body broke mid-stream. An HTTP/1.1 client is then aborted once
+/// the response had started (no clean end), or answered with a fresh 502 while
+/// it had not; either way the upstream connection must not be pooled.
 async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     mut reader: &mut R,
     writer: &mut W,
@@ -3263,6 +3264,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
     let mut writer = CountedWrite {
         inner: writer,
         moved: 0,
+        pending_head: None,
     };
     // `HttpConnection` spends one 64 KiB budget per request: the status line
     // and the header lines were charged when this head was read, so a chunked
@@ -3416,7 +3418,10 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    write_body(&mut writer, &out).await?;
+    // Kestrel emits the head on the first body write or at completion; hold it
+    // so an origin failure before any body byte can still take the
+    // `Response.Clear()` + 502 branch (`HandleResponseBodyErrorAsync`).
+    writer.set_head(out);
 
     // `SocketsHttpHandler` does not treat a 205 as bodyless: it reads the
     // declared length, the chunked content or everything up to the close.
@@ -3461,13 +3466,27 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                 .await
         };
         if let Err(failure) = relayed {
+            // A real HTTP/1.1 client: an unstarted response is cleared and
+            // answered with YARP's 502 + text; a started one is aborted, like
+            // `ResetOrAbort` (`context.Abort()`), so no text is written.
+            if client.is_some() && trailers.is_none() {
+                if writer.head_pending() {
+                    let keep = answer_body_failure_before_start(
+                        &mut writer,
+                        &failure,
+                        http10,
+                        client_close,
+                    )
+                    .await?;
+                    return Ok((keep, writer.moved, false));
+                }
+                return Err(());
+            }
             if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
                 return Err(());
             }
-            // A started response cannot change its status: `HandleErrorAsync`
-            // appends the forwarder text to the body. The chunked output gets
-            // one chunk plus a clean terminator (the connection survives); a
-            // close-delimited or h2 data writer gets raw bytes.
+            // h2 downstream (registered): its HEADERS left before the body was
+            // read, so the started-response error text rides DATA frames.
             let chunked_output = !decode_chunked && !chunked_for_10;
             append_body_failure_text(&mut writer, &failure, chunked_output).await?;
             let keep = if http10 { false } else { keep_alive };
@@ -3481,14 +3500,51 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
                 // shortfall ends the chunked output with the forwarder text.
                 match relay_length_as_chunked(&mut reader, &mut writer, len).await {
                     Ok(()) => {}
-                    Err(BodyRelayFailure::Canceled) => return Err(()),
                     Err(failure) => {
+                        if client.is_some() && trailers.is_none() {
+                            if writer.head_pending() {
+                                let keep = answer_body_failure_before_start(
+                                    &mut writer,
+                                    &failure,
+                                    http10,
+                                    client_close,
+                                )
+                                .await?;
+                                return Ok((keep, writer.moved, false));
+                            }
+                            return Err(());
+                        }
+                        if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
+                            return Err(());
+                        }
                         append_body_failure_text(&mut writer, &failure, true).await?;
                         return Ok((keep_alive, writer.moved, false));
                     }
                 }
             } else {
-                stream_exact_n(&mut reader, &mut writer, len).await?;
+                match stream_exact_classified(&mut reader, &mut writer, len).await {
+                    Ok(()) => {}
+                    Err(failure) => {
+                        if client.is_some() && trailers.is_none() {
+                            if writer.head_pending() {
+                                let keep = answer_body_failure_before_start(
+                                    &mut writer,
+                                    &failure,
+                                    http10,
+                                    client_close,
+                                )
+                                .await?;
+                                return Ok((keep, writer.moved, false));
+                            }
+                            return Err(());
+                        }
+                        if matches!(failure, BodyRelayFailure::Canceled) || client.is_none() {
+                            return Err(());
+                        }
+                        append_body_failure_text(&mut writer, &failure, false).await?;
+                        return Ok((keep_alive, writer.moved, false));
+                    }
+                }
             }
         }
     } else if chunk_unframed {
@@ -3513,12 +3569,63 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
 /// original's `FlowAnalyzeStream`, which reports every byte that crosses the
 /// client connection. `stream_response_body_inner` wraps the caller's writer in
 /// it so each relay branch adds up without repeating the arithmetic.
+///
+/// It also holds the response head until the first body byte (or the final
+/// flush). Kestrel starts a response when the application writes body bytes or
+/// completes it - not when YARP assigns the status and headers - and YARP's
+/// `HandleResponseBodyErrorAsync` branches on `Response.HasStarted`: an
+/// unstarted response is cleared and answered with a 502, a started one is
+/// aborted (`ResetOrAbort`) and no text can reach the client.
 struct CountedWrite<'a, W> {
     inner: &'a mut W,
     moved: u64,
+    /// The response head, and how much of it has already been written.
+    pending_head: Option<(Vec<u8>, usize)>,
 }
 
 impl<W: Unpin> Unpin for CountedWrite<'_, W> {}
+
+impl<'a, W: tokio::io::AsyncWrite + Unpin> CountedWrite<'a, W> {
+    /// Hold `head` until the first body write or the final flush.
+    fn set_head(&mut self, head: Vec<u8>) {
+        self.pending_head = Some((head, 0));
+    }
+
+    /// Whether Kestrel's response has not started yet.
+    fn head_pending(&self) -> bool {
+        self.pending_head.is_some()
+    }
+
+    /// `Response.Clear()`: drop the head the origin answered with.
+    fn clear_head(&mut self) {
+        self.pending_head = None;
+    }
+
+    /// Write the pending head into the underlying writer, driven from a poll.
+    fn poll_head(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let Some((bytes, written)) = self.pending_head.as_mut() else {
+            return std::task::Poll::Ready(Ok(()));
+        };
+        while *written < bytes.len() {
+            match std::pin::Pin::new(&mut *self.inner).poll_write(cx, &bytes[*written..]) {
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()))
+                }
+                std::task::Poll::Ready(Ok(n)) => {
+                    self.moved += n as u64;
+                    *written += n;
+                }
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        self.pending_head = None;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
 
 impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedWrite<'_, W> {
     fn poll_write(
@@ -3527,6 +3634,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedWrite<'_
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = std::pin::Pin::into_inner(self);
+        match this.poll_head(cx) {
+            std::task::Poll::Ready(Ok(())) => {}
+            std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
         match std::pin::Pin::new(&mut *this.inner).poll_write(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => {
                 this.moved += n as u64;
@@ -3540,6 +3652,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedWrite<'_
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        match self.poll_head(cx) {
+            std::task::Poll::Ready(Ok(())) => {}
+            std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
         std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
     }
 
@@ -3547,6 +3664,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedWrite<'_
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        match self.poll_head(cx) {
+            std::task::Poll::Ready(Ok(())) => {}
+            std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
         std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
@@ -3801,15 +3923,19 @@ async fn relay_chunked_rechunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
                 BodyRelayFailure::LengthShortfall(_) => BodyRelayFailure::PrematureEof,
                 other => other,
             })?;
+        // Kestrel writes the chunk's trailing CRLF together with its data; the
+        // origin's own terminator is validated afterwards. A missing or invalid
+        // terminator therefore still leaves a complete chunk on the client
+        // before the abort.
+        write_body(writer, b"\r\n")
+            .await
+            .map_err(|_| BodyRelayFailure::Canceled)?;
         let terminator = read_chunk_line_classified(reader).await?;
         if !terminator.is_empty() {
             return Err(BodyRelayFailure::ChunkTerminatorInvalid(
                 String::from_utf8_lossy(&terminator).to_string(),
             ));
         }
-        write_body(writer, b"\r\n")
-            .await
-            .map_err(|_| BodyRelayFailure::Canceled)?;
     }
 }
 
@@ -4008,9 +4134,10 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R, max: usize) -> Resul
 }
 
 /// The failure classes a streamed origin body can end with, named after the
-/// SocketsHttpHandler exception each one carries; YARP appends
-/// `ResponseBodyDestination:{message}` to the already started response for every one of
-/// them.
+/// SocketsHttpHandler exception each one carries. `HandleResponseBodyErrorAsync`
+/// turns them into `ResponseBodyDestination` (an origin read failure); an
+/// unstarted HTTP/1.1 response is cleared and answered with
+/// `502` + `{error}:{message}`, a started one is aborted by `ResetOrAbort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BodyRelayFailure {
     /// The origin closed before the body ended (or the read exhausted the
@@ -4339,15 +4466,14 @@ async fn relay_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
         .map_err(|_| BodyRelayFailure::Canceled)
 }
 
-/// `HandleResponseBodyErrorAsync` after the response started: YARP maps a
-/// source (origin) failure to `ForwarderError.ResponseBodyDestination` and the
-/// middleware writes `{error}:{message}` onto the response. Every failure this
-/// relay classifies here is a read/parse failure on the origin side, so the
-/// name is always `ResponseBodyDestination`; one chunk plus a clean terminator
-/// for a chunked output, raw bytes for a close-delimited or h2 data writer.
-/// (The original calls `ResetOrAbort` first, aborting an h1 client or
-/// resetting an h2 stream before that write - it can never un-send the head
-/// this leg already wrote, so the text stands in for the abort; registered.)
+/// `HandleResponseBodyErrorAsync` after the response started, for the **h2
+/// downstream** only (registered): its HEADERS are sent by the caller before
+/// the body is read, so the started-response error text rides DATA frames.
+/// Every failure this relay classifies here is a read/parse failure on the
+/// origin side, so the name is always `ResponseBodyDestination`; one chunk plus
+/// a clean terminator for a chunked output, raw bytes for a decoded h2 data
+/// writer. The original resets the h2 stream (`ResetOrAbort`) and writes no
+/// text; modeling that needs the h2 HEADERS to be deferred as well.
 async fn append_body_failure_text<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     failure: &BodyRelayFailure,
@@ -4364,6 +4490,34 @@ async fn append_body_failure_text<W: AsyncWriteExt + Unpin>(
         write_body(writer, text.as_bytes()).await?;
     }
     writer.flush().await
+}
+
+/// `HandleResponseBodyErrorAsync` for an HTTP/1.1 client whose response has not
+/// started yet: YARP clears the status and headers (the origin head this leg
+/// built never reaches the wire) and answers 502; the middleware's
+/// `HandleErrorAsync` then writes `{error}:{message}`. Kestrel frames that body
+/// exactly like [`forwarder_error`] does. Returns whether the connection can
+/// serve another request.
+async fn answer_body_failure_before_start<W: AsyncWriteExt + Unpin>(
+    writer: &mut CountedWrite<'_, W>,
+    failure: &BodyRelayFailure,
+    http10: bool,
+    client_close: bool,
+) -> Result<bool, ()> {
+    let (error, message) = match failure {
+        BodyRelayFailure::Canceled => (
+            ForwarderError::ResponseBodyCanceled,
+            REQUEST_TIMED_OUT_MESSAGE.to_string(),
+        ),
+        other => (ForwarderError::ResponseBodyDestination, other.message()),
+    };
+    writer.clear_head();
+    let head = forwarder_error(error, &message, false, http10, client_close, false);
+    write_body(writer, &head).await?;
+    writer.flush().await?;
+    // Kestrel keeps the connection for a cleanly framed 502; an HTTP/1.0 body
+    // is close-delimited, and a client that asked to close ends it.
+    Ok(!http10 && !client_close)
 }
 
 /// Per-endpoint connect budget, matching the original `TunnelMiddleware`
@@ -4387,6 +4541,11 @@ pub enum ForwarderError {
     RequestCreation,
     ResponseHeaders,
     ResponseBody,
+    /// `HandleResponseBodyErrorAsync`'s name for a response body that failed on
+    /// the origin side (SocketsHttpHandler's `InputError`).
+    ResponseBodyDestination,
+    /// The same failure name for a copy canceled by the activity timeout.
+    ResponseBodyCanceled,
     RequestTimedOut,
     RequestBodyClient,
     RequestBodyDestination,
@@ -4399,6 +4558,8 @@ impl std::fmt::Display for ForwarderError {
             ForwarderError::RequestCreation => "RequestCreation",
             ForwarderError::ResponseHeaders => "ResponseHeaders",
             ForwarderError::ResponseBody => "ResponseBody",
+            ForwarderError::ResponseBodyDestination => "ResponseBodyDestination",
+            ForwarderError::ResponseBodyCanceled => "ResponseBodyCanceled",
             ForwarderError::RequestTimedOut => "RequestTimedOut",
             ForwarderError::RequestBodyClient => "RequestBodyClient",
             ForwarderError::RequestBodyDestination => "RequestBodyDestination",
@@ -5803,82 +5964,104 @@ mod tests {
         );
     }
 
-    /// A mid-body origin failure cannot change the started status: YARP's
-    /// `HandleErrorAsync` appends `ResponseBodyDestination:{message}` to the body. On a
-    /// chunked output that is one more chunk plus a clean terminator, so the
-    /// HTTP/1.1 client connection survives.
+    /// A started response cannot change its status or receive YARP's text:
+    /// `HandleResponseBodyErrorAsync` calls `ResetOrAbort`, which aborts an
+    /// HTTP/1.1 client (`context.Abort()`), so the body already relayed stays
+    /// truncated and no terminator or error text follows.
     #[tokio::test]
-    async fn a_truncated_chunked_body_appends_the_responsebody_text() {
+    async fn a_truncated_chunked_body_aborts_a_started_response() {
         let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
         let mut reader: &[u8] = b"5\r\nhello\r\n";
         let mut writer = Vec::new();
-        let keep =
+        let result =
             stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
-                .await
-                .unwrap();
-        assert!(keep.0);
+                .await;
+        assert!(result.is_err(), "a started response is aborted");
         let text = String::from_utf8_lossy(&writer);
-        let suffix = "ResponseBodyDestination:The response ended prematurely.";
-        let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
-        assert!(text.contains("5\r\nhello\r\n"), "{text}");
-        assert!(text.ends_with(&expected), "{text}");
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.ends_with("5\r\nhello\r\n"), "{text}");
+        assert!(!text.contains("ResponseBody"), "{text}");
 
-        // An over-long chunk line is the `net_http_chunk_too_large` text.
+        // The same rule applies to an HTTP/1.0 client: abort, no raw text.
+        let mut reader: &[u8] = b"5\r\nhello\r\n";
+        let mut writer = Vec::new();
+        let result =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", true, false)
+                .await;
+        assert!(result.is_err());
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.ends_with("hello"), "{text}");
+        assert!(!text.contains("ResponseBody"), "{text}");
+    }
+
+    /// A failure before any body byte leaves `Response.HasStarted` false, so
+    /// YARP clears the response and answers 502; the middleware's
+    /// `HandleErrorAsync` writes `{error}:{message}` and Kestrel frames it with
+    /// chunked coding, keeping the connection.
+    #[tokio::test]
+    async fn a_body_failure_before_the_first_byte_answers_a_fresh_502() {
+        let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
+        // An over-long chunk line fails before any chunk data was relayed.
         let long_line = vec![b'a'; 16 * 1024];
         let mut reader: &[u8] = &long_line;
         let mut writer = Vec::new();
-        let keep =
+        let (keep, _moved, origin_clean) =
             stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
                 .await
                 .unwrap();
-        assert!(keep.0);
+        assert!(keep);
+        assert!(!origin_clean);
         let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         let suffix = "ResponseBodyDestination:The HTTP/1.1 response chunk was too large.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
-
-        // An HTTP/1.0 client gets the text raw and the connection closes.
-        let mut reader: &[u8] = b"5\r\nhello\r\n";
-        let mut writer = Vec::new();
-        let keep =
-            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", true, false)
-                .await
-                .unwrap();
-        assert!(!keep.0);
-        let text = String::from_utf8_lossy(&writer);
-        assert!(
-            text.ends_with("helloResponseBody:The response ended prematurely."),
-            "{text}"
-        );
+        assert!(!text.contains("200 OK"), "{text}");
     }
 
     /// A length behind a dropped transfer coding re-chunks the entity for the
-    /// client; the shortfall carries the owed-byte count.
+    /// client. Delivered bytes start the response, so a later shortfall aborts
+    /// it; a shortfall before the first byte is answered with the fresh 502 and
+    /// the owed-byte count in the text.
     #[tokio::test]
-    async fn a_short_length_body_appends_the_shortfall_text() {
+    async fn a_short_length_body_aborts_or_answers_502_by_start_state() {
         let head = response_head(
             200,
             &[("Transfer-Encoding", "gzip"), ("Content-Length", "5")],
         );
         let mut reader: &[u8] = b"hel";
         let mut writer = Vec::new();
-        let keep =
+        let result =
+            stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
+                .await;
+        assert!(result.is_err(), "delivered bytes start the response");
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.ends_with("3\r\nhel\r\n"), "{text}");
+        assert!(!text.contains("ResponseBody"), "{text}");
+
+        // No byte was relayed: `Response.HasStarted` stays false and YARP
+        // answers its 502 with the shortfall text.
+        let mut reader: &[u8] = b"";
+        let mut writer = Vec::new();
+        let (keep, _moved, _origin_clean) =
             stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
                 .await
                 .unwrap();
-        assert!(keep.0);
+        assert!(keep);
         let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         let suffix =
-            "ResponseBodyDestination:The response ended prematurely, with at least 2 additional bytes expected.";
+            "ResponseBodyDestination:The response ended prematurely, with at least 5 additional bytes expected.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
-        assert!(text.contains("3\r\nhel\r\n"), "{text}");
         assert!(text.ends_with(&expected), "{text}");
     }
 
-    /// Trailer-section failures carry their own texts: the header budget and
-    /// invalid header names.
+    /// A trailer section fails before any entity byte was relayed, so the
+    /// response has not started: YARP clears it and the client gets a fresh 502
+    /// carrying the parser's own text.
     #[tokio::test]
-    async fn a_bad_trailer_section_appends_its_message() {
+    async fn a_bad_trailer_section_answers_a_fresh_502() {
         let head = response_head(200, &[("Transfer-Encoding", "chunked")]);
         // The fixture head charged no wire bytes, so the whole 64 KiB budget
         // remains for the trailer section.
@@ -5887,12 +6070,13 @@ mod tests {
         body.extend(std::iter::repeat(b'a').take(70000));
         let mut reader = body.as_slice();
         let mut writer = Vec::new();
-        let keep =
+        let (keep, _moved, _origin_clean) =
             stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
                 .await
                 .unwrap();
-        assert!(keep.0);
+        assert!(keep);
         let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         let suffix =
             "ResponseBodyDestination:The response headers length exceeded the set limit of 65536 bytes.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
@@ -5901,12 +6085,13 @@ mod tests {
         // An invalid trailer name (a space) is the parser's own text.
         let mut reader: &[u8] = b"0\r\nbad name: x\r\n\r\n";
         let mut writer = Vec::new();
-        let keep =
+        let (keep, _moved, _origin_clean) =
             stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
                 .await
                 .unwrap();
-        assert!(keep.0);
+        assert!(keep);
         let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         let suffix =
             "ResponseBodyDestination:The response contains an invalid header name: 'bad name'.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
@@ -5915,12 +6100,13 @@ mod tests {
         // A fold with nothing to continue it is the folded-header text.
         let mut reader: &[u8] = b"0\r\n x\r\n\r\n";
         let mut writer = Vec::new();
-        let keep =
+        let (keep, _moved, _origin_clean) =
             stream_response_body_for_client(&mut reader, &mut writer, &head, "GET", false, false)
                 .await
                 .unwrap();
-        assert!(keep.0);
+        assert!(keep);
         let text = String::from_utf8_lossy(&writer);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
         let suffix = "ResponseBodyDestination:Received an invalid folded header.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
