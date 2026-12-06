@@ -2382,16 +2382,80 @@ fn uri_dns_host_valid(host: &str) -> bool {
         })
 }
 
-/// `IPv6AddressHelper.IsValid` for the bracket contents `Uri` parses: a real
-/// IPv6 address (the grammar `Ipv6Addr` shares for the shapes a target can
-/// spell), optionally followed by `%` and a scope id, which the original skips
-/// up to the closing bracket without validating.
-fn uri_ipv6_host_valid(inside: &str) -> bool {
-    let address = match inside.split_once('%') {
-        Some((address, _scope)) => address,
-        None => inside,
-    };
-    address.parse::<std::net::Ipv6Addr>().is_ok()
+/// `IPv6AddressHelper.ParseCanonicalName`: lower-case hex groups, the *first*
+/// longest run of two or more zero groups compressed, an all-zero address as
+/// `::`, and the dotted-decimal tail `ShouldHaveIpv4Embedded` asks for. The
+/// Host comparison against `Uri.Authority` needs exactly this spelling, and
+/// the same parse rejects literals the Host grammar alone would accept (a
+/// group count over eight, a fifth hex digit, a second `::`).
+fn dotnet_ipv6_form(address: std::net::Ipv6Addr) -> String {
+    let groups = address.segments();
+    let mut compressed = None;
+    let mut run_len = 0;
+    let mut best_len = 0;
+    for (i, &group) in groups.iter().enumerate() {
+        if group == 0 {
+            run_len += 1;
+            if run_len > best_len {
+                best_len = run_len;
+                compressed = Some(i + 1 - run_len);
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    let compressed = compressed.filter(|_| best_len > 1);
+    let embedded = should_have_ipv4_embedded(&groups);
+    let mut out = String::from("[");
+    for (i, &group) in groups.iter().enumerate() {
+        if embedded && i == 6 {
+            out.push(':');
+            let low = groups[7];
+            out.push_str(&format!(
+                "{}.{}.{}.{}",
+                group >> 8,
+                group & 0xff,
+                low >> 8,
+                low & 0xff
+            ));
+            break;
+        }
+        if let Some(start) = compressed {
+            if i == start {
+                out.push(':');
+            }
+            if i >= start && start + best_len == 8 {
+                out.push(':');
+                break;
+            }
+            if i < start || i >= start + best_len {
+                if i != 0 {
+                    out.push(':');
+                }
+                out.push_str(&format!("{group:x}"));
+            }
+            continue;
+        }
+        if i != 0 {
+            out.push(':');
+        }
+        out.push_str(&format!("{group:x}"));
+    }
+    out.push(']');
+    out
+}
+
+/// `IPv6AddressHelper.ShouldHaveIpv4Embedded`: the IPv4-compatible and
+/// IPv4-mapped prefixes with a non-zero low half, plus the `…:0:5efe:` form.
+fn should_have_ipv4_embedded(groups: &[u16; 8]) -> bool {
+    let compatible_or_mapped = groups[0] == 0
+        && groups[1] == 0
+        && groups[2] == 0
+        && groups[3] == 0
+        && groups[6] != 0
+        && ((groups[4] == 0 && (groups[5] == 0 || groups[5] == u16::MAX))
+            || (groups[4] == u16::MAX && groups[5] == 0));
+    compatible_or_mapped || (groups[4] == 0 && groups[5] == 24318)
 }
 
 /// `Uri.Authority` for an absolute-form target: userinfo dropped, host
@@ -2420,20 +2484,10 @@ pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
         Some(at) => &authority[at + 1..],
         None => authority,
     };
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let close = rest.find(']')?;
-        let host = &authority[..close + 2];
-        match &authority[close + 2..] {
-            "" => (host, None),
-            rest => match rest.strip_prefix(':')? {
-                // `Uri` accepts an empty port (":" followed by the authority
-                // terminator or the end of the target): it keeps the scheme's
-                // default port, so "[::1]:" is the same authority as "[::1]".
-                "" => (host, None),
-                port => (host, Some(port)),
-            },
-        }
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
+    if let Some(braced) = authority.strip_prefix('[') {
+        return absolute_target_ipv6_authority(braced, default_port);
+    }
+    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
         if port.is_empty() {
             // "host:" is the same URI as "host": the empty port is the default
             // one. A host that itself carries a colon ("host:8080:") is not a
@@ -2453,17 +2507,50 @@ pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
     }
     // `Uri` rejects the authority before Kestrel ever looks at the Host header
     // (probe: "ho!st", ".com", "x..y" and a 64-character label all fail
-    // `Uri.TryCreate`); a bracketed IPv6 literal goes through
-    // `IPv6AddressHelper` instead, which rejects a group count over eight or a
-    // malformed literal the Host-header grammar alone would let through.
-    if authority.starts_with('[') {
-        if !uri_ipv6_host_valid(&host[1..host.len() - 1]) {
-            return None;
-        }
-    } else if !uri_dns_host_valid(host) {
+    // `Uri.TryCreate`).
+    if !uri_dns_host_valid(host) {
         return None;
     }
     let host = host.to_ascii_lowercase();
+    match port {
+        None => Some(host),
+        Some(port) => {
+            let port: u16 = port.parse().ok()?;
+            if port == default_port {
+                Some(host)
+            } else {
+                Some(format!("{host}:{port}"))
+            }
+        }
+    }
+}
+
+/// The bracketed branch of [`absolute_target_authority`]: `Uri` renders the
+/// canonical form (see [`dotnet_ipv6_form`]) and the Host has to spell the
+/// same. A scope id keeps `Ipv6AddressHelper`'s free-form text; a Host with
+/// `%` never passes Kestrel's grammar, so that spelling only reaches the
+/// pipeline when HTTP/1.0 leaves the header out.
+fn absolute_target_ipv6_authority(braced: &str, default_port: u16) -> Option<String> {
+    let close = braced.find(']')?;
+    let inside = &braced[..close];
+    let after = &braced[close + 1..];
+    let port = match after {
+        "" => None,
+        // `Uri` accepts an empty port here too ("[::1]:").
+        after => match after.strip_prefix(':')? {
+            "" => None,
+            port => Some(port),
+        },
+    };
+    let (address, scope) = match inside.split_once('%') {
+        Some((address, scope)) => (address, Some(scope)),
+        None => (inside, None),
+    };
+    let address: std::net::Ipv6Addr = address.parse().ok()?;
+    let host = match scope {
+        Some(scope) => format!("[{address}%{scope}]"),
+        None => dotnet_ipv6_form(address),
+    };
     match port {
         None => Some(host),
         Some(port) => {
@@ -8392,6 +8479,10 @@ mod tests {
             "GET http://[12345::]/x HTTP/1.1\r\nHost: [12345::]\r\n\r\n",
             "GET http://[1::2::3]/x HTTP/1.1\r\nHost: [1::2::3]\r\n\r\n",
             "GET http://[zzz]/x HTTP/1.0\r\n\r\n",
+            // `Uri.Authority` renders the canonical form; a Host that repeats a
+            // non-canonical spelling of the same address does not match.
+            "GET http://[0:0::1]/x HTTP/1.1\r\nHost: [0:0::1]\r\n\r\n",
+            "GET http://[1:0:0:2:0:0:3:4]/x HTTP/1.1\r\nHost: [1:0:0:2:0:0:3:4]\r\n\r\n",
         ] {
             expect_400(head).await;
         }
@@ -8406,6 +8497,8 @@ mod tests {
             "GET http://host.:/x HTTP/1.1\r\nHost: host.\r\n\r\n",
             "GET http://[1:2:3:4:5:6:7:8]/x HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8]\r\n\r\n",
             "GET http://[::ffff:1.2.3.4]/x HTTP/1.1\r\nHost: [::ffff:1.2.3.4]\r\n\r\n",
+            "GET http://[0:0::1]/x HTTP/1.1\r\nHost: [::1]\r\n\r\n",
+            "GET http://[::1.2.3.4]/x HTTP/1.1\r\nHost: [::1.2.3.4]\r\n\r\n",
             // The original only validates the address before `%`; the scope id
             // reaches the pipeline when HTTP/1.0 leaves the Host header out.
             "GET http://[fe80::1%25eth0]/x HTTP/1.0\r\n\r\n",
