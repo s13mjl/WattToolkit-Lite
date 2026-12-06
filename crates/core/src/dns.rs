@@ -701,27 +701,36 @@ async fn resolve_a_for_family(
             t0.elapsed()
         );
         // The configured endpoint did not answer: race the endpoints that have
-        // not been tried yet before giving up on DoH entirely.
-        let t1 = Instant::now();
-        let ips = race_doh(host, doh, qtype, use_cache).await;
-        if !ips.is_empty() {
-            log::info!(
-                "[dns] {host} -> {} addrs via raced DoH in {:?}",
-                ips.len(),
-                t1.elapsed()
-            );
-            return Resolved {
-                ips,
-                aborted: false,
-            };
+        // not been tried yet before giving up on DoH entirely. An explicitly
+        // configured endpoint is authoritative - racing the built-in public
+        // resolvers would leak the query to servers the user did not choose and
+        // change the answer the configured endpoint just gave.
+        if !doh_address_is_explicit(doh_address) {
+            let t1 = Instant::now();
+            let ips = race_doh(host, doh, qtype, use_cache).await;
+            if !ips.is_empty() {
+                log::info!(
+                    "[dns] {host} -> {} addrs via raced DoH in {:?}",
+                    ips.len(),
+                    t1.elapsed()
+                );
+                return Resolved {
+                    ips,
+                    aborted: false,
+                };
+            }
         }
         log::warn!(
-            "[dns] every DoH endpoint failed for {host} (configured {doh}, {:?}); falling back to plain DNS",
-            t1.elapsed()
+            "[dns] every DoH endpoint failed for {host} (configured {doh}, {:?}); UseDoh ignores the plain server list",
+            t0.elapsed()
         );
-        let (ips, aborted) = plain_then_system(host, &configured, v6, use_cache).await;
-        log::warn!("[dns] plain-DNS fallback for {host} -> {} addrs", ips.len());
-        return Resolved { ips, aborted };
+        // `DnsAnalysisServiceSwitchImpl`: with `UseDoh` the DoH endpoint chain
+        // answers and the plain server list is ignored, so a failed DoH lookup
+        // is an empty answer - not a reason to query plain DNS.
+        return Resolved {
+            ips: Vec::new(),
+            aborted: false,
+        };
     }
     let (ips, aborted) = plain_then_system(host, &configured, v6, use_cache).await;
     log::info!("[dns] {host} -> {} addrs via plain DNS", ips.len());
@@ -736,15 +745,20 @@ async fn resolve_a_for_family(
 /// scheme itself is not restricted (`new Uri` accepts non-HTTP schemes; the
 /// request then simply fails), so the check only requires `scheme://host`.
 fn doh_endpoint(doh_address: &str) -> &str {
-    let trimmed = doh_address.trim();
-    let absolute = trimmed.split_once("://").is_some_and(|(scheme, rest)| {
-        valid_scheme(scheme) && !rest.is_empty() && !rest.starts_with('/')
-    });
-    if absolute {
-        trimmed
+    if doh_address_is_explicit(doh_address) {
+        doh_address.trim()
     } else {
         dns_const::DNSPOD_DOH2
     }
+}
+
+/// Whether the setting names an absolute DoH endpoint (as opposed to empty or a
+/// bare host, which falls back to the built-in default).
+fn doh_address_is_explicit(doh_address: &str) -> bool {
+    let trimmed = doh_address.trim();
+    trimmed.split_once("://").is_some_and(|(scheme, rest)| {
+        valid_scheme(scheme) && !rest.is_empty() && !rest.starts_with('/')
+    })
 }
 
 /// RFC 3986 `scheme` (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`):
@@ -2217,6 +2231,11 @@ fn build_a_query_with_id<'a>(
     w += 1;
     buf[w] = if with_edns { 0x01 } else { 0x00 };
     w += 1; // ARCOUNT (1 when EDNS0 is used)
+            // A trailing dot is the standard FQDN spelling: `split('.')` would turn it
+            // into an extra empty label, whose zero byte duplicates the terminator and
+            // shifts QTYPE/QCLASS, so the answer no longer parses. .NET's `DnsQuery`
+            // encodes `host.` exactly like `host`.
+    let host = host.strip_suffix('.').unwrap_or(host);
     for label in host.split('.') {
         if w >= buf.len() {
             return Err("packet too large".into());

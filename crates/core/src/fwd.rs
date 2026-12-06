@@ -506,7 +506,7 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
         rt.send_log(format!(
             "[TUNNEL] upstream connect failed: {host}:{raw_port:?} (port out of range)"
         ));
-        let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        answer_raw_400(&mut tcp).await;
         return Ok(());
     }
     let upstream = match dial_tunnel_upstream(&host, port, rt).await {
@@ -516,7 +516,7 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
             // `CreateConnectionAsync` throws `AggregateException("Unable to
             // connect to ...")`; `HttpProxyMiddleware`'s catch answers the raw
             // 400 into the tunnel (after the 200) and drops the connection.
-            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            answer_raw_400(&mut tcp).await;
             return Ok(());
         }
     };
@@ -530,6 +530,26 @@ async fn handle_connect(mut tcp: TcpStream, target: &str, rt: &FwdRuntime) -> Re
     s.on_flow(crate::proxy::FlowType::Write, down, now);
     s.note_domain(&host, up + down);
     Ok(())
+}
+
+/// The proxy middleware's raw 400, followed by a clean close. The client may
+/// have sent bytes this side never reads (an early TLS hello or payload), and
+/// closing a socket with unread data makes Windows send RST instead of FIN:
+/// half-close the write side and drain what already arrived.
+async fn answer_raw_400(tcp: &mut TcpStream) {
+    let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+    let _ = tcp.flush().await;
+    let _ = tcp.shutdown().await;
+    let mut sink = [0u8; 1024];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        loop {
+            match tcp.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
 }
 
 /// The upstream dial sequence both TLS entry points share: the CONNECT tunnel
@@ -1439,8 +1459,9 @@ mod tests {
     }
 
     /// The preflight answer is a header added to the real response rather than a
-    /// response of its own: an origin's own value is replaced, every other header
-    /// stays, and a request without the hint is left exactly as it arrived.
+    /// response of its own: the preset `true` precedes the origin's own value
+    /// (YARP concatenates), every other header stays, and a request without the
+    /// hint is left exactly as it arrived.
     #[test]
     fn a_private_network_preflight_answers_with_a_header() {
         let preflight = http1::HttpRequest {
@@ -1475,6 +1496,10 @@ mod tests {
                 (
                     "Access-Control-Allow-Private-Network".to_string(),
                     "true".to_string()
+                ),
+                (
+                    "access-control-allow-private-network".to_string(),
+                    "false".to_string()
                 ),
             ]
         );
@@ -2351,8 +2376,9 @@ mod tests {
             ),
             "GET http://h/b/c responded 302 in 0 ms"
         );
-        // Origin-form keeps dot segments (`Request.Path` is only decoded);
-        // an absolute target goes through `Uri.LocalPath`, which collapses.
+        // Origin-form runs the same `PathNormalizer` as h2: decodes and removes
+        // dot segments (probed); only an absolute target goes through
+        // `Uri.LocalPath`, which collapses them as well.
         assert_eq!(
             request_log_line(
                 "GET",
@@ -2362,7 +2388,7 @@ mod tests {
                 200,
                 std::time::Duration::ZERO
             ),
-            "GET http://h/a/../b responded 200 in 0 ms"
+            "GET http://h/b responded 200 in 0 ms"
         );
         assert_eq!(
             request_log_line(
@@ -2646,11 +2672,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_unmatched_domain_is_forwarded_at_the_doh_answer() {
-        // The guard and `DomainResolver`'s default branch both read the DoH stub,
-        // which answers `0.0.0.0`: the stand-in origin listens on `0.0.0.0:{port}`
-        // and any connect to the unspecified address reaches it locally. No
-        // second-level agent intercepts the dial.
-        let upstream = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        // `DomainResolver`'s default branch reads the DoH stub, which answers
+        // `127.0.0.1`: the stand-in origin listens there and the dial reaches
+        // it locally. A dotless host keeps the pollution guard out of the way
+        // (it only covers domain-like names); no second-level agent is on.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = upstream.local_addr().unwrap().port();
         let fake = tokio::spawn(async move {
             while let Ok((mut sock, _)) = upstream.accept().await {
@@ -2664,7 +2690,7 @@ mod tests {
                 let _ = sock.flush().await;
             }
         });
-        let doh = doh_stub("0.0.0.0").await;
+        let doh = doh_stub("127.0.0.1").await;
         let answer = handle_http_with(
             ProxySettings {
                 use_doh: true,
@@ -2672,7 +2698,10 @@ mod tests {
                 enable_http_proxy_to_https: false,
                 ..Default::default()
             },
-            Vec::new(),
+            // The interception set makes the name accelerated, so the guard steps
+            // aside; there is no manifest entry, and the unmatched dial reads the
+            // DoH answer (`127.0.0.1`) instead of the OS resolver.
+            vec!["probe.example.".to_string()],
             Vec::new(),
             &format!("http://probe.example.:{port}/foo"),
             std::time::Duration::from_secs(20),
@@ -2800,7 +2829,15 @@ mod tests {
         // so the guard refuses it and the agent is never handed anything - a
         // second-level agent must not make a poisoned name reachable.
         let (agent_addr, _captured) = fake_http_agent(marker_upstream().await).await;
-        let cfg = agent_enabled(agent_addr);
+        // The analysis chain reads DoH (UseDoh) or the configured plain
+        // servers, never the OS hosts file; a stub answering loopback is the
+        // guard's exact shape, entirely offline.
+        let doh = doh_stub("127.0.0.1").await;
+        let cfg = ProxySettings {
+            use_doh: true,
+            custom_doh_address: doh,
+            ..agent_enabled(agent_addr)
+        };
         let answer = handle_http_answer(cfg, "http://localhost.:8080/foo").await;
         assert!(
             answer.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
@@ -2954,10 +2991,19 @@ mod tests {
             upstream_pool: Arc::default(),
             manifest: Arc::new(RwLock::new(tree)),
         };
+        // Kestrel requires the Host header of an absolute-form request to match
+        // the target authority, and the middleware's guard queries
+        // `Request.Host.Value`: a synthesized request must carry that authority,
+        // not the local listener's address.
+        let host = if target.starts_with("http://") || target.starts_with("https://") {
+            http1::absolute_target_authority(target).unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            "127.0.0.1".to_string()
+        };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
             path: target.to_string(),
-            headers: vec![("Host".to_string(), "127.0.0.1".to_string())],
+            headers: vec![("Host".to_string(), host)],
             body: Vec::new(),
         };
         let task = tokio::spawn(async move {
@@ -3045,10 +3091,19 @@ mod tests {
             upstream_pool: Arc::default(),
             manifest: Arc::new(RwLock::new(tree)),
         };
+        // Kestrel requires the Host header of an absolute-form request to match
+        // the target authority, and the middleware's guard queries
+        // `Request.Host.Value`: a synthesized request must carry that authority,
+        // not the local listener's address.
+        let host = if target.starts_with("http://") || target.starts_with("https://") {
+            http1::absolute_target_authority(target).unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            "127.0.0.1".to_string()
+        };
         let req = http1::HttpRequest {
             method: "GET".to_string(),
             path: target.to_string(),
-            headers: vec![("Host".to_string(), "127.0.0.1".to_string())],
+            headers: vec![("Host".to_string(), host)],
             body: Vec::new(),
         };
         let task = tokio::spawn(async move {
@@ -4268,12 +4323,18 @@ mod tests {
         let (server, _) = listener.accept().await.unwrap();
         let task = tokio::spawn(handle_conn(server, rt));
 
-        let target = format!("http://127.0.0.1:{}/x", up_addr.port());
+        // A port nothing listens on: the dial is refused before any origin is
+        // contacted, so the answer is the forwarder's 502.
+        let closed_port = {
+            let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = held.local_addr().unwrap().port();
+            drop(held);
+            port
+        };
         client
             .write_all(
                 format!(
-                    "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Test: café\r\n\r\n",
-                    up_addr.port()
+                    "GET http://127.0.0.1:{closed_port}/x HTTP/1.1\r\nHost: 127.0.0.1:{closed_port}\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -4297,6 +4358,7 @@ mod tests {
         );
         assert!(!first.contains("Connection: close"), "{first}");
 
+        let target = format!("http://127.0.0.1:{}/x", up_addr.port());
         client
             .write_all(
                 format!(
