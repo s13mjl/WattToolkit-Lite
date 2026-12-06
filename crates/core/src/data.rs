@@ -556,6 +556,28 @@ mod tests {
         assert_eq!(ids, vec!["g"]);
     }
 
+    /// `ListenDomainNames` is filtered with the same host rule as the match
+    /// patterns: an out-of-scope listen host would otherwise write a hosts-file
+    /// line (and be DNS-intercepted) for a site this build must not touch. An
+    /// in-scope `{ip} {host}` entry keeps its pinned address verbatim.
+    #[test]
+    fn out_of_scope_listen_hosts_are_dropped() {
+        let github = group(
+            "Github",
+            10,
+            false,
+            vec![Project::new("g", "Github", 1)
+                .domains("github.com")
+                .listen("github.com;img.youtube.com;1.2.3.4 raw.githubusercontent.com;*.github.com")
+                .done()],
+        );
+        let scoped = scope_groups(vec![github]);
+        assert_eq!(
+            scoped[0].items[0].listen_domain_names,
+            "github.com;1.2.3.4 raw.githubusercontent.com;*.github.com"
+        );
+    }
+
     #[test]
     fn url_and_wildcard_patterns_resolve_to_their_host() {
         assert_eq!(
