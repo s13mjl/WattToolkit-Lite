@@ -2391,10 +2391,26 @@ pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
         let host = &authority[..close + 2];
         match &authority[close + 2..] {
             "" => (host, None),
-            rest => (host, Some(rest.strip_prefix(':')?)),
+            rest => match rest.strip_prefix(':')? {
+                // `Uri` accepts an empty port (":" followed by the authority
+                // terminator or the end of the target): it keeps the scheme's
+                // default port, so "[::1]:" is the same authority as "[::1]".
+                "" => (host, None),
+                port => (host, Some(port)),
+            },
         }
     } else if let Some((host, port)) = authority.rsplit_once(':') {
-        (host, Some(port))
+        if port.is_empty() {
+            // "host:" is the same URI as "host": the empty port is the default
+            // one. A host that itself carries a colon ("host:8080:") is not a
+            // URI at all (`Uri` reports a bad port).
+            if host.contains(':') {
+                return None;
+            }
+            (host, None)
+        } else {
+            (host, Some(port))
+        }
     } else {
         (authority, None)
     };
@@ -2437,7 +2453,8 @@ fn absolute_target_is_default_port(target: &str, default_port: u16) -> bool {
     };
     match port {
         None => true,
-        Some(port) => port.parse::<u16>().ok() == Some(default_port),
+        // A written-but-empty port keeps the default one (`Uri.IsDefaultPort`).
+        Some(port) => port.is_empty() || port.parse::<u16>().ok() == Some(default_port),
     }
 }
 
@@ -8303,6 +8320,31 @@ mod tests {
         expect_400("GET http://example.com:8080/x HTTP/1.1\r\nHost: example.com:8080:80\r\n\r\n")
             .await;
         expect_400("GET http:// HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+    }
+
+    /// `Uri.TryCreate` accepts a written-but-empty port: "http://host:/" and
+    /// "https://host:#f" keep the scheme's default port, `IsDefaultPort` stays
+    /// true (the spelled default remains a legal Host) and the authority is
+    /// the bare host. "host:8080:" is still a parse failure (`BadPort`).
+    #[tokio::test]
+    async fn an_empty_port_in_an_absolute_target_is_the_default_port() {
+        for head in [
+            "GET http://example.com:/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET http://example.com:/x HTTP/1.1\r\nHost: example.com:80\r\n\r\n",
+            "GET https://example.com:#f HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            "GET http://example.com:?q HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET http://user:pw@example.com:/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET http://[::1]:/ HTTP/1.1\r\nHost: [::1]\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move { read_request_head(&mut server).await });
+            client.write_all(head.as_bytes()).await.unwrap();
+            assert!(task.await.unwrap().is_some(), "rejected: {head}");
+        }
+        expect_400("GET http://example.com:/x HTTP/1.1\r\nHost: other.com\r\n\r\n").await;
+        expect_400("GET http://example.com:/x HTTP/1.1\r\nHost: example.com:443\r\n\r\n").await;
+        expect_400("GET http://example.com:8080:/x HTTP/1.1\r\nHost: example.com:8080\r\n\r\n")
+            .await;
     }
 
     /// Kestrel's `IsHostHeaderValid` (probe-confirmed): the host character set,

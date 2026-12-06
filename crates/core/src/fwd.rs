@@ -1623,6 +1623,17 @@ mod tests {
             absolute_host_port("[::1]:8443", 443),
             Some(("::1".to_string(), 8443))
         );
+        // `Uri` reads a written-but-empty port as the scheme's default one;
+        // "host:8080:" carries a colon in the host and is no URI at all.
+        assert_eq!(
+            absolute_host_port("example.com:", 80),
+            Some(("example.com".to_string(), 80))
+        );
+        assert_eq!(
+            absolute_host_port("[::1]:", 443),
+            Some(("::1".to_string(), 443))
+        );
+        assert_eq!(absolute_host_port("example.com:8080:", 80), None);
     }
 
     /// `TunnelMiddleware` reads the CONNECT authority back out of the
@@ -5462,6 +5473,8 @@ fn absolute_host_port(target: &str, default_port: u16) -> Option<(String, u16)> 
         let host = rest[..end].to_string();
         let after = &rest[end + 1..];
         let port = match after.strip_prefix(':') {
+            // `Uri` reads "host:" as the default port, not as a parse failure.
+            Some(p) if p.trim().is_empty() => default_port,
             Some(p) => p.trim().parse().ok()?,
             None if after.is_empty() => default_port,
             None => return None,
@@ -5469,7 +5482,15 @@ fn absolute_host_port(target: &str, default_port: u16) -> Option<(String, u16)> 
         return Some((host, port));
     }
     match t.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+        Some((host, port)) if port.is_empty() => {
+            // "host:" is the same URI as "host"; "host:8080:" is not a URI
+            // (`Uri` reports a bad port), which the reader has already refused.
+            if host.contains(':') {
+                return None;
+            }
+            Some((host.to_string(), default_port))
+        }
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
             Some((host.to_string(), port.parse().ok()?))
         }
         _ => Some((t.to_string(), default_port)),
