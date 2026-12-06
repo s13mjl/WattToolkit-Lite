@@ -5285,6 +5285,7 @@ mod tests {
         proxy_type: crate::model::ExternalProxyType,
         root: &Arc<RootCertificate>,
     ) -> (MitmRuntime, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        clear_upstream_pool();
         let settings = ProxySettings {
             two_level_agent_enable: true,
             two_level_agent_type: proxy_type,
@@ -6907,7 +6908,8 @@ mod tests {
         assert_eq!(
             response.headers().get("trailer").map(|v| v.as_bytes()),
             Some(b"x-trailer".as_ref()),
-            "the origin's Trailer header must be forwarded on h2"
+            "the origin's Trailer header must be forwarded on h2: {:?}",
+            response.headers()
         );
         let mut body = response.into_body();
         let mut data = Vec::new();

@@ -3533,7 +3533,7 @@ async fn stream_response_body_inner<R: AsyncReadExt + Unpin, W: AsyncWriteExt + 
         }
     } else if let Some(len) = content_length {
         if len > 0 {
-            if transfer_encoding && client.is_some() && !http10 {
+            if transfer_encoding && client.is_some() && !http10 && trailers.is_none() {
                 // The copied head lost its length to the coding; Kestrel sees
                 // an unknown-length entity and re-chunks the framed bytes. A
                 // shortfall is handled like any other body failure: a fresh 502
@@ -4171,6 +4171,11 @@ async fn read_body_classified<R: AsyncReadExt + Unpin>(
 ) -> Result<usize, BodyRelayFailure> {
     match tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read(buf)).await {
         Ok(Ok(n)) => Ok(n),
+        // A peer closing the transport without the TLS `close_notify` is an EOF,
+        // not a mid-body failure: the framing decides what it means (a
+        // `Content-Length` shortfall, a premature chunked end, or the normal end
+        // of a close-delimited body). `SocketsHttpHandler` reads the same bytes.
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
         Ok(Err(_)) => Err(BodyRelayFailure::PrematureEof),
         Err(_) => Err(BodyRelayFailure::Canceled),
     }
