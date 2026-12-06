@@ -7650,7 +7650,7 @@ mod tests {
         tls.read_to_end(&mut answer).await.unwrap();
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-        let suffix = "ResponseBody:The response ended prematurely.";
+        let suffix = "ResponseBodyDestination:The response ended prematurely.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.contains("5\r\nhello\r\n"), "{text}");
         assert!(text.ends_with(&expected), "{text}");

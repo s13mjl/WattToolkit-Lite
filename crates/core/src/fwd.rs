@@ -4453,7 +4453,7 @@ mod tests {
         let target = format!("http://127.0.0.1:{upstream_port}/x");
         let answer = proxy_response(false, false, false, Vec::new(), &target).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
-        let suffix = "ResponseBody:The response ended prematurely.";
+        let suffix = "ResponseBodyDestination:The response ended prematurely.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(answer.contains("5\r\nhello\r\n"), "{answer}");
         assert!(answer.ends_with(&expected), "{answer}");

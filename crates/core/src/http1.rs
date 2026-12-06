@@ -3985,7 +3985,7 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R, max: usize) -> Resul
 
 /// The failure classes a streamed origin body can end with, named after the
 /// SocketsHttpHandler exception each one carries; YARP appends
-/// `ResponseBody:{message}` to the already started response for every one of
+/// `ResponseBodyDestination:{message}` to the already started response for every one of
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BodyRelayFailure {
@@ -4315,15 +4315,21 @@ async fn relay_length_as_chunked<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unp
         .map_err(|_| BodyRelayFailure::Canceled)
 }
 
-/// `HandleErrorAsync` after the response started: the `{error}:{message}` text
-/// rides the ongoing response - one chunk plus a clean terminator for a
-/// chunked output, raw bytes for a close-delimited or h2 data writer.
+/// `HandleResponseBodyErrorAsync` after the response started: YARP maps a
+/// source (origin) failure to `ForwarderError.ResponseBodyDestination` and the
+/// middleware writes `{error}:{message}` onto the response. Every failure this
+/// relay classifies here is a read/parse failure on the origin side, so the
+/// name is always `ResponseBodyDestination`; one chunk plus a clean terminator
+/// for a chunked output, raw bytes for a close-delimited or h2 data writer.
+/// (The original calls `ResetOrAbort` first, aborting an h1 client or
+/// resetting an h2 stream before that write - it can never un-send the head
+/// this leg already wrote, so the text stands in for the abort; registered.)
 async fn append_body_failure_text<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     failure: &BodyRelayFailure,
     chunked: bool,
 ) -> Result<(), ()> {
-    let text = format!("ResponseBody:{}", failure.message());
+    let text = format!("ResponseBodyDestination:{}", failure.message());
     if chunked {
         write_body(
             writer,
@@ -5742,7 +5748,7 @@ mod tests {
     }
 
     /// A mid-body origin failure cannot change the started status: YARP's
-    /// `HandleErrorAsync` appends `ResponseBody:{message}` to the body. On a
+    /// `HandleErrorAsync` appends `ResponseBodyDestination:{message}` to the body. On a
     /// chunked output that is one more chunk plus a clean terminator, so the
     /// HTTP/1.1 client connection survives.
     #[tokio::test]
@@ -5756,7 +5762,7 @@ mod tests {
                 .unwrap();
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
-        let suffix = "ResponseBody:The response ended prematurely.";
+        let suffix = "ResponseBodyDestination:The response ended prematurely.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.contains("5\r\nhello\r\n"), "{text}");
         assert!(text.ends_with(&expected), "{text}");
@@ -5771,7 +5777,7 @@ mod tests {
                 .unwrap();
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
-        let suffix = "ResponseBody:The HTTP/1.1 response chunk was too large.";
+        let suffix = "ResponseBodyDestination:The HTTP/1.1 response chunk was too large.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
 
@@ -5807,7 +5813,7 @@ mod tests {
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
         let suffix =
-            "ResponseBody:The response ended prematurely, with at least 2 additional bytes expected.";
+            "ResponseBodyDestination:The response ended prematurely, with at least 2 additional bytes expected.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.contains("3\r\nhel\r\n"), "{text}");
         assert!(text.ends_with(&expected), "{text}");
@@ -5832,7 +5838,7 @@ mod tests {
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
         let suffix =
-            "ResponseBody:The response headers length exceeded the set limit of 65536 bytes.";
+            "ResponseBodyDestination:The response headers length exceeded the set limit of 65536 bytes.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
 
@@ -5845,7 +5851,8 @@ mod tests {
                 .unwrap();
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
-        let suffix = "ResponseBody:The response contains an invalid header name: 'bad name'.";
+        let suffix =
+            "ResponseBodyDestination:The response contains an invalid header name: 'bad name'.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
 
@@ -5858,7 +5865,7 @@ mod tests {
                 .unwrap();
         assert!(keep.0);
         let text = String::from_utf8_lossy(&writer);
-        let suffix = "ResponseBody:Received an invalid folded header.";
+        let suffix = "ResponseBodyDestination:Received an invalid folded header.";
         let expected = format!("{:x}\r\n{suffix}\r\n0\r\n\r\n", suffix.len());
         assert!(text.ends_with(&expected), "{text}");
     }
