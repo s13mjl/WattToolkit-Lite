@@ -231,6 +231,10 @@ async fn handle_conn(
                 break;
             }
         };
+        // The manifest subject carries a port only when the Host header spelled
+        // one (`GetDisplayUrl` uses `Request.Host.Value` verbatim, default port
+        // included); the dial port above is the defaulted one.
+        let subject_port = req.host_port_hint();
         // Dial a substitute hostname when one is configured for this host
         // (the original `ForwardDestination` + `TlsSni` pair).
         let connect_host = {
@@ -239,7 +243,7 @@ async fn handle_conn(
             crate::fwd::select_manifest(
                 &cfg,
                 &table,
-                &crate::fwd::url_subject(&host, request_port, &http1::redirect_raw_path(&req.path)),
+                &crate::fwd::url_subject(&host, subject_port, &http1::redirect_raw_path(&req.path)),
                 Some("https"),
             )
             .and_then(|found| found.alias)
@@ -704,13 +708,15 @@ async fn handle_h2_request(
             return Ok(());
         }
     };
+    // Only an explicitly written port belongs in the display-URL subject.
+    let subject_port = req.host_port_hint();
     let connect_host = {
         let cfg = rt.config.read().unwrap();
         let table = rt.manifest.read().unwrap();
         crate::fwd::select_manifest(
             &cfg,
             &table,
-            &crate::fwd::url_subject(&host, request_port, &http1::redirect_raw_path(&req.path)),
+            &crate::fwd::url_subject(&host, subject_port, &http1::redirect_raw_path(&req.path)),
             Some("https"),
         )
         .and_then(|found| found.alias)
@@ -2632,7 +2638,13 @@ async fn forward_one<W: AsyncRead + AsyncWrite + Unpin>(
     // `TryGetDomainConfig` receives `host[:port]/path?query`
     // (`HttpReverseProxyMiddleware` L77) - so a path-scoped entry only applies to
     // the requests under it.
-    let subject = crate::fwd::url_subject(host, port, &http1::redirect_raw_path(&req.path));
+    // The subject's authority is `Request.Host.Value`: a written default port
+    // stays in it, so the explicit hint (not the defaulted dial port) is used.
+    let subject = crate::fwd::url_subject(
+        host,
+        req.host_port_hint(),
+        &http1::redirect_raw_path(&req.path),
+    );
     // The one entry the original would forward with: its `UserAgent`
     // (`HttpReverseProxyMiddleware` L134-L137), `TlsIgnoreNameMismatch`,
     // `TlsSniPattern`, `Destination` and `IPAddress` are all read from here, under

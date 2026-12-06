@@ -56,6 +56,30 @@ impl HttpRequest {
             }
         })
     }
+
+    /// The port the Host header **spells out**, for the manifest's display-URL
+    /// subject.
+    ///
+    /// `GetDisplayUrl` concatenates `Request.Host.Value` verbatim, and
+    /// `HostString.FromUriComponent` keeps the written port - including one that
+    /// equals the scheme's default (`Host: github.com:443` displays as
+    /// `github.com:443`). A missing, empty or non-numeric port is dropped by the
+    /// parser, so it contributes nothing.
+    pub fn host_port_hint(&self) -> Option<u16> {
+        let h = self.header("Host")?;
+        if let Some(rest) = h.strip_prefix('[') {
+            let end = rest.find(']')?;
+            return rest[end + 1..]
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty())
+                .and_then(|p| p.trim().parse().ok());
+        }
+        let (_, port) = h.rsplit_once(':')?;
+        if port.is_empty() {
+            return None;
+        }
+        port.trim().parse().ok()
+    }
 }
 
 /// Whether the connection must end after this request's response. The client
@@ -5255,6 +5279,38 @@ pub async fn connect_upstream_tls_no_sni(
 mod tests {
     use super::*;
     use std::net::{IpAddr, SocketAddr};
+
+    /// `HostString.FromUriComponent` keeps a written port in `Value` - the
+    /// display URL's authority - even when it equals the scheme default, and
+    /// drops an empty or non-numeric tail. `host_port_hint` answers exactly
+    /// that presence, which is what the manifest subject needs.
+    #[test]
+    fn the_host_port_hint_reads_only_a_written_port() {
+        let req = |host: &str| HttpRequest {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: vec![("Host".into(), host.into())],
+            body: Vec::new(),
+        };
+        assert_eq!(req("example.com").host_port_hint(), None);
+        assert_eq!(req("example.com:443").host_port_hint(), Some(443));
+        assert_eq!(req("example.com:80").host_port_hint(), Some(80));
+        assert_eq!(req("example.com:8443").host_port_hint(), Some(8443));
+        // An empty or non-numeric tail makes `FromUriComponent` fall back to the
+        // bare host text, so no port reaches `Value`.
+        assert_eq!(req("example.com:").host_port_hint(), None);
+        assert_eq!(req("example.com:abc").host_port_hint(), None);
+        assert_eq!(req("[::1]").host_port_hint(), None);
+        assert_eq!(req("[::1]:8443").host_port_hint(), Some(8443));
+        assert_eq!(req("[::1]:").host_port_hint(), None);
+        let no_host = HttpRequest {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(no_host.host_port_hint(), None);
+    }
 
     /// A failed forward carries YARP's 502 and `HandleErrorAsync`'s
     /// `{ForwarderError}:{exception message}` body - no content type, no

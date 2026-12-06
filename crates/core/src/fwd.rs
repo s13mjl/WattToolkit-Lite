@@ -865,15 +865,18 @@ async fn pump<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
 /// The subject the original matches its manifest patterns against.
 ///
 /// `HttpReverseProxyMiddleware` L77 passes `url.Remove(0, Request.Scheme.Length +
-/// 3)` to `TryGetDomainConfig`, i.e. the request line's authority **with its port
-/// when non-default**, plus the path and query - and `GetDisplayUrl` omits the port
-/// only for the scheme's default. A pattern may therefore be path-scoped
-/// (`github.com/assets`), which a host-only comparison cannot express.
-pub(crate) fn url_subject(host: &str, port: u16, path: &str) -> String {
-    if port == 80 || port == 443 {
-        format!("{host}{path}")
-    } else {
-        format!("{host}:{port}{path}")
+/// 3)` to `TryGetDomainConfig`, i.e. `Request.GetDisplayUrl()` without the
+/// scheme: `Request.Host.Value` + the path and query. `GetDisplayUrl` writes
+/// the Host header's value verbatim (it does not normalise default ports), so
+/// the authority carries a port **exactly when the client spelled one** -
+/// `Host: github.com:443` yields `github.com:443/path` even though 443 is the
+/// https default. `port` below is therefore the Host header's explicit port,
+/// never a defaulted one. A pattern may be path-scoped (`github.com/assets`),
+/// which a host-only comparison cannot express.
+pub(crate) fn url_subject(host: &str, port: Option<u16>, path: &str) -> String {
+    match port {
+        Some(port) => format!("{host}:{port}{path}"),
+        None => format!("{host}{path}"),
     }
 }
 
@@ -1845,17 +1848,22 @@ mod tests {
     }
 
     /// The subject is the URL minus the scheme (`GetDisplayUrl` semantics): the
-    /// authority with its port only when the port is not the scheme default, then
-    /// the path and query.
+    /// Host header's value verbatim - a port is there exactly when the client
+    /// wrote one, a written default port included - then the path and query.
     #[test]
     fn the_match_subject_carries_the_authority_and_the_path() {
         assert_eq!(
-            url_subject("example.com", 443, "/x?y=1"),
+            url_subject("example.com", None, "/x?y=1"),
             "example.com/x?y=1"
         );
-        assert_eq!(url_subject("example.com", 80, "/"), "example.com/");
         assert_eq!(
-            url_subject("example.com", 8443, ""),
+            url_subject("example.com", Some(443), "/x?y=1"),
+            "example.com:443/x?y=1",
+            "GetDisplayUrl keeps a written default port"
+        );
+        assert_eq!(url_subject("example.com", Some(80), "/"), "example.com:80/");
+        assert_eq!(
+            url_subject("example.com", Some(8443), ""),
             "example.com:8443",
             "a non-default port stays in the authority"
         );
@@ -5684,8 +5692,13 @@ async fn handle_http_body(
     let req_host = host.clone();
     // The manifest patterns are matched against the request URL, not the host:
     // `TryGetDomainConfig` receives `host[:port]/path?query` (L77), built from
-    // Kestrel's decoded path and the raw query (`Request.GetDisplayUrl`).
-    let subject = url_subject(&req_host, port, &crate::http1::redirect_raw_path(&req.path));
+    // Kestrel's decoded path and the raw query (`Request.GetDisplayUrl`). Its
+    // authority is the Host header's value, so a written default port stays.
+    let subject = url_subject(
+        &req_host,
+        req.host_port_hint(),
+        &crate::http1::redirect_raw_path(&req.path),
+    );
 
     // The one entry the original would forward with. `TryGetDomainConfig` is
     // consulted before the guard and the redirect, so the selection moves up
