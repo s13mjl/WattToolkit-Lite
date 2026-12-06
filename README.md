@@ -22,8 +22,8 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
   - PAC / 系统代理模式：CONNECT 到 TLS 且根证书已被系统信任时同样在本地解密后转发（上游 SNI 可控、按端点回退），否则退回裸 TCP 隧道（`ForwardDestination` 别名仍优先拨号）
   - 系统代理 / PAC 模式：正向代理（CONNECT 隧道 + 绝对 URI 转发），加速域名优先拨号清单 `ipAddress` 配置的上游地址，再按自定义 DNS/DoH 解析
   - 加速项目数据：**Steam 服务**、**Github**（对齐官方客户端的加速清单）
-- **证书管理**：生成 / 安装 / 删除 / 查看本地根证书（WattToolkit-Lite Certificate，有效期 300 天，ECDSA P-256）
-- **Hosts 管理**：编辑 / 重置 / 打开，使用独立的 WattToolkit-Lite 标记块，不与原程序冲突
+- **证书管理**：生成 / 安装 / 删除 / 查看本地根证书（沿用原项目硬编码名 `SteamTools Certificate`，RSA-2048/SHA-256，有效期 300 天；旧版 ECDSA 根仍可读取）
+- **Hosts 管理**：编辑 / 重置 / 打开，使用与原项目一致的 `# Steam++ Start/End` 标记块（并兼容清理旧版 `# WattToolkit-Lite` 块）
 - **网络检测**：NAT、DoH 延迟（阿里云 / DNSPod / Google）、IPv6、默认域名连接测试（绿/橙/红 三级）
 - **设置**：通用（开机自启、启动时最小化、显示托盘图标、GPU）/ 加速（默认模式、二级代理等）/ 关于
 - **系统托盘**：点击窗口关闭按钮隐藏到托盘（加速继续运行），托盘单击 / 双击 / 菜单均可恢复窗口；关闭“显示托盘图标”后关闭窗口将直接退出
