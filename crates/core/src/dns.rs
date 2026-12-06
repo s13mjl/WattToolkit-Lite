@@ -814,8 +814,15 @@ fn parse_servers(dns: &str) -> Vec<IpAddr> {
         .map(str::trim)
         .filter(|token| !token.is_empty())
     {
-        let Ok(ip) = token.parse::<IpAddr>() else {
-            return Vec::new();
+        // `ReverseProxySettings.GetProxyDNS` runs `IPAddress2.TryParse`, where
+        // the literal "localhost" (and "127.0.0.1") is the loopback address.
+        let ip = if token.eq_ignore_ascii_case("localhost") || token == "127.0.0.1" {
+            IpAddr::from([127, 0, 0, 1])
+        } else {
+            let Ok(ip) = token.parse::<IpAddr>() else {
+                return Vec::new();
+            };
+            ip
         };
         if !servers.contains(&ip) {
             servers.push(ip);
@@ -3385,6 +3392,11 @@ mod tests {
         assert!(parse_servers("System Default").is_empty());
         assert!(parse_servers("").is_empty());
         assert!(parse_servers("1.1.1.1 bogus").is_empty());
+        // `ReverseProxySettings.GetProxyDNS` runs `IPAddress2.TryParse`, which
+        // reads the localhost literal as the loopback address.
+        assert_eq!(parse_servers("localhost"), vec![ip("127.0.0.1")]);
+        assert_eq!(parse_servers("LOCALHOST"), vec![ip("127.0.0.1")]);
+        assert!(has_configured_servers("localhost"));
         assert!(has_configured_servers("119.29.29.29,182.254.116.116"));
         assert!(has_configured_servers("8.8.8.8"));
         assert!(!has_configured_servers("System Default"));
