@@ -911,12 +911,11 @@ async fn handle_h2_request(
         return Ok(());
     }
     // The destination header copy is protocol-independent: invalid framing
-    // values and Kestrel's non-body Content-Length rules fail before any
-    // response bytes reach the client, so the h2 stream answers with YARP's
-    // forwarder error instead of the origin head. The layering matches the h1
-    // leg: `ResponseHeaders` and `ResponseBody` keep their 502, while a HEAD
-    // answer to a nonzero non-body length completes without a body first and
-    // Kestrel swaps in its own 500.
+    // values fail before any response bytes reach the client, so the h2 stream
+    // answers with YARP's `ResponseHeaders` 502. A nonzero non-body
+    // Content-Length is a completion-time validation instead: Kestrel resets
+    // the headers (the PNA preset included) and answers its own empty 500 for
+    // HEAD and non-HEAD alike.
     let head_request = req.method.eq_ignore_ascii_case("HEAD");
     if let Some(message) = http1::response_head_rejection(&head) {
         if let Some(handle) = task.take() {
@@ -952,18 +951,7 @@ async fn handle_h2_request(
         rt.send_log(format!(
             "[MITM:h2] response head rejected for {host}: {message}"
         ));
-        let status = if head_request { 500 } else { 502 };
-        let _ = send_h2_forwarder_error(
-            &mut respond,
-            status,
-            http1::ForwarderError::ResponseBody,
-            &message,
-            head_request,
-            // The body-copy catch does not clear the response: the preset
-            // survives onto the error answer.
-            crate::fwd::allow_private_network(&req),
-        )
-        .await;
+        let _ = send_h2_error(respond, 500).await;
         return Ok(());
     }
     // The middleware preset (`Headers[...] = "true"`) is protocol-independent:
@@ -1246,8 +1234,9 @@ async fn handle_h2_websocket(
     // The origin declined the upgrade: relay the ordinary response, exactly
     // like a non-upgrade h2 request. The client-facing request method stays
     // CONNECT, so Kestrel's destination rules see it: the header copy failures
-    // answer 502 with the forwarder text, and a CONNECT 2xx suppresses any
-    // `Content-Length` (a nonzero one is rejected instead of relayed).
+    // answer 502 with the forwarder text, a CONNECT 2xx suppresses any
+    // `Content-Length`, and a nonzero one answers Kestrel's completion-time
+    // empty 500.
     if let Some(message) = http1::response_head_rejection(&head) {
         task.abort();
         rt.send_log(format!(
@@ -1270,15 +1259,7 @@ async fn handle_h2_websocket(
         rt.send_log(format!(
             "[MITM:h2] CONNECT {host} response head rejected: {message}"
         ));
-        let _ = send_h2_forwarder_error(
-            &mut respond,
-            502,
-            http1::ForwarderError::ResponseBody,
-            &message,
-            false,
-            crate::fwd::allow_private_network(req),
-        )
-        .await;
+        let _ = send_h2_error(respond, 500).await;
         return Ok(());
     }
     if http1::nonzero_content_length_on_205(&head) {
@@ -1287,15 +1268,7 @@ async fn handle_h2_websocket(
             "[MITM:h2] CONNECT {host} response head rejected: {0}",
             http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE
         ));
-        let _ = send_h2_forwarder_error(
-            &mut respond,
-            502,
-            http1::ForwarderError::ResponseBody,
-            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
-            false,
-            crate::fwd::allow_private_network(req),
-        )
-        .await;
+        let _ = send_h2_error(respond, 500).await;
         return Ok(());
     }
     if http1::nonzero_content_length_on_1xx_or_204(&head) {
@@ -1304,15 +1277,7 @@ async fn handle_h2_websocket(
         rt.send_log(format!(
             "[MITM:h2] CONNECT {host} response head rejected: {message}"
         ));
-        let _ = send_h2_forwarder_error(
-            &mut respond,
-            502,
-            http1::ForwarderError::ResponseBody,
-            &message,
-            false,
-            crate::fwd::allow_private_network(req),
-        )
-        .await;
+        let _ = send_h2_error(respond, 500).await;
         return Ok(());
     }
     match send_h2_response_head(&mut respond, &head, "CONNECT").await {
@@ -3583,22 +3548,22 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
         return keep;
     }
     // Kestrel rejects a 205 whose copied `Content-Length` is nonzero
-    // (`RejectNonzeroContentLengthOn205Response`). A non-HEAD answer fails in
-    // YARP's body copy (`ForwarderError.ResponseBody`, 502 text); a HEAD answer
-    // completes without a body first, so Kestrel swaps in its error 500.
+    // (`RejectNonzeroContentLengthOn205Response`). The origin's 205 content is
+    // empty, so the response only starts when the app completes
+    // (`appCompleted: true`): Kestrel logs the error and replaces the headers
+    // with its own `Content-Length: 0` + `Date` 500 - HEAD and non-HEAD alike.
     if http1::nonzero_content_length_on_205(&head) {
-        if req.method.eq_ignore_ascii_case("HEAD") {
-            // A failed before the body pump leaves the client stream unserial;
-            // the connection only survives once the body was written.
-            let keep = body_sent && !client_close && !http10;
-            let connection = if keep {
-                http1::connection_header(http10, client_close)
-                    .map(|value| format!("Connection: {value}\r\n"))
-                    .unwrap_or_default()
-            } else {
-                "Connection: close\r\n".to_string()
-            };
-            let _ = write_half
+        // A failed before the body pump leaves the client stream unserial;
+        // the connection only survives once the body was written.
+        let keep = body_sent && !client_close && !http10;
+        let connection = if keep {
+            http1::connection_header(http10, client_close)
+                .map(|value| format!("Connection: {value}\r\n"))
+                .unwrap_or_default()
+        } else {
+            "Connection: close\r\n".to_string()
+        };
+        let _ = write_half
                 .write_all(
                     format!(
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
@@ -3607,57 +3572,31 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     .as_bytes(),
                 )
                 .await;
-            rt.send_log(crate::fwd::request_log_line(
-                &req.method,
-                "https",
-                client_host(req, host),
-                &req.path,
-                500,
-                started.elapsed(),
-            ));
-            return keep;
-        }
-        let keep = write_forwarder_error(
-            write_half,
-            http1::ForwarderError::ResponseBody,
-            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
-            crate::fwd::allow_private_network(req),
-            http10,
-            client_close || !body_sent,
-            body_sent,
-            false,
-        )
-        .await;
-        rt.send_log(format!(
-            "{}\n{}",
-            crate::fwd::request_log_line(
-                &req.method,
-                "https",
-                client_host(req, host),
-                &req.path,
-                502,
-                started.elapsed(),
-            ),
-            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
+        rt.send_log(crate::fwd::request_log_line(
+            &req.method,
+            "https",
+            client_host(req, host),
+            &req.path,
+            500,
+            started.elapsed(),
         ));
         return keep;
     }
     // Kestrel's `RejectInvalidHeaderForNonBodyResponse`: a 1xx or 204 response
-    // whose copied `Content-Length` is nonzero fails in `ProduceStart`. Zero
-    // lengths were dropped instead of rejected; the layering matches the 205
-    // rule above (502 through the body copy, 500 swapped in for HEAD).
+    // whose copied `Content-Length` is nonzero is rejected the same way - the
+    // kept headers are replaced by the error response's own `Content-Length: 0`
+    // + `Date`, so there is no body and no appended text. Zero lengths were
+    // dropped instead of rejected.
     if http1::nonzero_content_length_on_1xx_or_204(&head) {
-        let message = http1::header_not_allowed_on_response_message("Content-Length", head.status);
-        if req.method.eq_ignore_ascii_case("HEAD") {
-            let keep = body_sent && !client_close && !http10;
-            let connection = if keep {
-                http1::connection_header(http10, client_close)
-                    .map(|value| format!("Connection: {value}\r\n"))
-                    .unwrap_or_default()
-            } else {
-                "Connection: close\r\n".to_string()
-            };
-            let _ = write_half
+        let keep = body_sent && !client_close && !http10;
+        let connection = if keep {
+            http1::connection_header(http10, client_close)
+                .map(|value| format!("Connection: {value}\r\n"))
+                .unwrap_or_default()
+        } else {
+            "Connection: close\r\n".to_string()
+        };
+        let _ = write_half
                 .write_all(
                     format!(
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
@@ -3666,38 +3605,13 @@ async fn finish_response<W: AsyncRead + AsyncWrite + Unpin>(
                     .as_bytes(),
                 )
                 .await;
-            rt.send_log(crate::fwd::request_log_line(
-                &req.method,
-                "https",
-                client_host(req, host),
-                &req.path,
-                500,
-                started.elapsed(),
-            ));
-            return keep;
-        }
-        let keep = write_forwarder_error(
-            write_half,
-            http1::ForwarderError::ResponseBody,
-            &message,
-            crate::fwd::allow_private_network(req),
-            http10,
-            client_close || !body_sent,
-            body_sent,
-            false,
-        )
-        .await;
-        rt.send_log(format!(
-            "{}\n{}",
-            crate::fwd::request_log_line(
-                &req.method,
-                "https",
-                client_host(req, host),
-                &req.path,
-                502,
-                started.elapsed(),
-            ),
-            message,
+        rt.send_log(crate::fwd::request_log_line(
+            &req.method,
+            "https",
+            client_host(req, host),
+            &req.path,
+            500,
+            started.elapsed(),
         ));
         return keep;
     }
@@ -6038,7 +5952,7 @@ mod tests {
     /// The origin declined the WebSocket upgrade: YARP relays the ordinary
     /// response through the same header copy, so a 404 keeps its length and
     /// body on the CONNECT stream, while a 1xx/204 nonzero length answers
-    /// Kestrel's 502 with the forwarder text.
+    /// Kestrel's completion-time empty 500.
     #[tokio::test]
     async fn an_h2_websocket_declined_upgrade_is_relayed_like_kestrel() {
         for (raw, expect_status, expect_length, expect_body) in [
@@ -6051,9 +5965,9 @@ mod tests {
             ),
             (
                 b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" as &[u8],
-                502,
-                None,
-                b"ResponseBody:Setting the header Content-Length is not allowed on responses with status code 204.",
+                500,
+                Some("0"),
+                b"" as &[u8],
             ),
             // The header copy itself fails first for a malformed value.
             (
@@ -7746,18 +7660,17 @@ mod tests {
 
     /// The destination header copy rejects Kestrel's non-body lengths before
     /// the h2 stream sees them: a nonzero `Content-Length` on 1xx/204 and on
-    /// 205 answers 502 with `HandleErrorAsync`'s text (500, bodyless, for a
-    /// HEAD request that completed without a body first).
+    /// 205 is a completion-time validation, so Kestrel's own empty 500
+    /// (`Content-Length: 0` + `Date`, no text) answers for HEAD and non-HEAD
+    /// alike.
     #[tokio::test]
     async fn an_h2_non_body_content_length_is_rejected_like_kestrel() {
-        let text_204 =
-            "ResponseBody:Setting the header Content-Length is not allowed on responses with status code 204.";
         for (status_line, method, expect_status, expect_body) in [
             (
                 "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
                 "GET",
-                502u16,
-                Some(text_204),
+                500u16,
+                None,
             ),
             (
                 "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
@@ -7768,10 +7681,8 @@ mod tests {
             (
                 "HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
                 "GET",
-                502,
-                Some(
-                    "ResponseBody:Responses with status code 205 cannot have a non-zero Content-Length value.",
-                ),
+                500,
+                None,
             ),
             (
                 "HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",

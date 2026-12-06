@@ -4482,7 +4482,8 @@ mod tests {
 
     /// Kestrel's `RejectInvalidHeaderForNonBodyResponse` on the plain-forward
     /// leg: a 204 carrying a nonzero `Content-Length` never reaches the client;
-    /// YARP's `ResponseBody` 502 with the exception text answers instead.
+    /// the completion-time validation answers Kestrel's own empty 500
+    /// (`Content-Length: 0` + `Date`, no text).
     #[tokio::test]
     async fn a_204_with_a_nonzero_length_is_refused_like_kestrel() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4500,15 +4501,11 @@ mod tests {
         let target = format!("http://127.0.0.1:{upstream_port}/x");
         let answer = proxy_response(false, false, false, Vec::new(), &target).await;
         assert!(
-            answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            answer.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
             "{answer}"
         );
-        assert!(
-            answer.contains(
-                "ResponseBody:Setting the header Content-Length is not allowed on responses with status code 204."
-            ),
-            "{answer}"
-        );
+        assert!(answer.contains("Content-Length: 0\r\n"), "{answer}");
+        assert!(!answer.contains("Setting the header"), "{answer}");
         fake.await.unwrap();
     }
 
@@ -7103,22 +7100,23 @@ where
         });
     }
     // Kestrel rejects a 205 whose copied `Content-Length` is nonzero
-    // (`RejectNonzeroContentLengthOn205Response`). A non-HEAD answer fails in
-    // YARP's body copy (`ForwarderError.ResponseBody`, 502 text); a HEAD answer
-    // completes without a body first, so Kestrel swaps in its error 500.
+    // (`RejectNonzeroContentLengthOn205Response`). The origin's 205 content is
+    // empty, so YARP never writes a body and the response only starts when the
+    // app completes (`appCompleted: true`): Kestrel logs the error and replaces
+    // the headers with its own `Content-Length: 0` + `Date` 500 - HEAD and
+    // non-HEAD alike. Nothing is appended.
     if http1::nonzero_content_length_on_205(&head) {
-        if method.eq_ignore_ascii_case("HEAD") {
-            // A failure before the body pump leaves the client stream
-            // unserial; the connection only survives once the body was written.
-            let keep = body_sent && !client_close && !http10;
-            let connection = if keep {
-                http1::connection_header(http10, client_close)
-                    .map(|value| format!("Connection: {value}\r\n"))
-                    .unwrap_or_default()
-            } else {
-                "Connection: close\r\n".to_string()
-            };
-            let _ = tcp
+        // A failure before the body pump leaves the client stream
+        // unserial; the connection only survives once the body was written.
+        let keep = body_sent && !client_close && !http10;
+        let connection = if keep {
+            http1::connection_header(http10, client_close)
+                .map(|value| format!("Connection: {value}\r\n"))
+                .unwrap_or_default()
+        } else {
+            "Connection: close\r\n".to_string()
+        };
+        let _ = tcp
                 .write_all(
                     format!(
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
@@ -7127,39 +7125,12 @@ where
                     .as_bytes(),
                 )
                 .await;
-            rt.send_log(request_log_line(
-                method,
-                scheme,
-                req2.header("Host").unwrap_or(host),
-                &req2.path,
-                500,
-                started.elapsed(),
-            ));
-            return Ok(TransmitOutcome::Done {
-                keep,
-                reusable: false,
-            });
-        }
-        // The request body was fully forwarded before the head was read, so
-        // the client stream is clean; only an unsent body costs the
-        // connection, and the head follows the same rule.
-        let keep = send_forwarder_error(
-            tcp,
-            http1::ForwarderError::ResponseBody,
-            http1::NONZERO_CONTENT_LENGTH_ON_205_MESSAGE,
-            allow_private_network(req2),
-            http10,
-            client_close || !body_sent,
-            body_sent,
-            false,
-        )
-        .await;
         rt.send_log(request_log_line(
             method,
             scheme,
             req2.header("Host").unwrap_or(host),
             &req2.path,
-            502,
+            500,
             started.elapsed(),
         ));
         return Ok(TransmitOutcome::Done {
@@ -7168,21 +7139,20 @@ where
         });
     }
     // Kestrel's `RejectInvalidHeaderForNonBodyResponse`: a 1xx or 204 response
-    // whose copied `Content-Length` is nonzero fails in `ProduceStart`. Zero
-    // lengths were dropped instead of rejected; the layering matches the 205
-    // rule above (502 through the body copy, 500 swapped in for HEAD).
+    // whose copied `Content-Length` is nonzero is rejected the same way - the
+    // kept headers are replaced by the error response's own `Content-Length: 0`
+    // + `Date`, so there is no body and no appended text. Zero lengths were
+    // dropped instead of rejected.
     if http1::nonzero_content_length_on_1xx_or_204(&head) {
-        let message = http1::header_not_allowed_on_response_message("Content-Length", head.status);
-        if method.eq_ignore_ascii_case("HEAD") {
-            let keep = body_sent && !client_close && !http10;
-            let connection = if keep {
-                http1::connection_header(http10, client_close)
-                    .map(|value| format!("Connection: {value}\r\n"))
-                    .unwrap_or_default()
-            } else {
-                "Connection: close\r\n".to_string()
-            };
-            let _ = tcp
+        let keep = body_sent && !client_close && !http10;
+        let connection = if keep {
+            http1::connection_header(http10, client_close)
+                .map(|value| format!("Connection: {value}\r\n"))
+                .unwrap_or_default()
+        } else {
+            "Connection: close\r\n".to_string()
+        };
+        let _ = tcp
                 .write_all(
                     format!(
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n{connection}Date: {}\r\n\r\n",
@@ -7191,36 +7161,12 @@ where
                     .as_bytes(),
                 )
                 .await;
-            rt.send_log(request_log_line(
-                method,
-                scheme,
-                req2.header("Host").unwrap_or(host),
-                &req2.path,
-                500,
-                started.elapsed(),
-            ));
-            return Ok(TransmitOutcome::Done {
-                keep,
-                reusable: false,
-            });
-        }
-        let keep = send_forwarder_error(
-            tcp,
-            http1::ForwarderError::ResponseBody,
-            &message,
-            allow_private_network(req2),
-            http10,
-            client_close || !body_sent,
-            body_sent,
-            false,
-        )
-        .await;
         rt.send_log(request_log_line(
             method,
             scheme,
             req2.header("Host").unwrap_or(host),
             &req2.path,
-            502,
+            500,
             started.elapsed(),
         ));
         return Ok(TransmitOutcome::Done {
