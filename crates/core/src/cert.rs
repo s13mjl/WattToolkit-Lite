@@ -79,10 +79,35 @@ fn root_params() -> CertificateParams {
         rcgen::ExtendedKeyUsagePurpose::ServerAuth,
         rcgen::ExtendedKeyUsagePurpose::ClientAuth,
     ];
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - time::Duration::days(1);
-    params.not_after = now + time::Duration::days(CERT_VALID_DAYS);
+    // `CertificateManagerImpl` anchors both ends on the local date:
+    // `DateTime.Today.AddDays(-1)` and `DateTime.Today.AddDays(CertificateValidDays)`.
+    // `DateTime.Today` is local midnight, so the window does not drift with the
+    // time of day the certificate happens to be generated at.
+    let anchor = local_midnight_utc();
+    params.not_before = anchor - time::Duration::days(1);
+    params.not_after = anchor + time::Duration::days(CERT_VALID_DAYS);
     params
+}
+
+/// The current local date's midnight as an `OffsetDateTime` (UTC instant).
+///
+/// `DateTime.Today` is a Kind=Local value at 00:00; handing it to
+/// `DateTimeOffset` takes the instant that local midnight denotes. A zone
+/// whose midnight does not exist (a DST jump) or is ambiguous resolves to the
+/// first valid instant, which is as close as the upstream local-time value
+/// gets.
+fn local_midnight_utc() -> OffsetDateTime {
+    use chrono::{Local, TimeZone};
+    let now = Local::now();
+    let Some(midnight) = now.date_naive().and_hms_opt(0, 0, 0) else {
+        return OffsetDateTime::now_utc();
+    };
+    let seconds = match Local.from_local_datetime(&midnight) {
+        chrono::LocalResult::Single(dt) => dt.timestamp(),
+        chrono::LocalResult::Ambiguous(first, _) => first.timestamp(),
+        chrono::LocalResult::None => now.timestamp(),
+    };
+    OffsetDateTime::from_unix_timestamp(seconds).unwrap_or_else(|_| OffsetDateTime::now_utc())
 }
 
 /// A root certificate built in memory with the same parameters as `generate`, for
@@ -765,6 +790,26 @@ mod tests {
         );
         assert!(
             parsed.validity().not_before.timestamp() < OffsetDateTime::now_utc().unix_timestamp()
+        );
+    }
+
+    /// `CertificateManagerImpl` computes both ends from `DateTime.Today`, so the
+    /// root's window is anchored on the local date's midnight rather than on the
+    /// moment the certificate happens to be generated at.
+    #[test]
+    fn the_root_window_is_anchored_on_the_local_date() {
+        let anchor = local_midnight_utc();
+        let now = OffsetDateTime::now_utc();
+        let age = now.unix_timestamp() - anchor.unix_timestamp();
+        assert!((0..25 * 3600).contains(&age), "anchor age {age}s");
+        let params = root_params();
+        assert_eq!(
+            params.not_before.unix_timestamp(),
+            anchor.unix_timestamp() - 86400
+        );
+        assert_eq!(
+            params.not_after.unix_timestamp(),
+            anchor.unix_timestamp() + CERT_VALID_DAYS * 86400
         );
     }
 
