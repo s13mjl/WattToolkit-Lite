@@ -2382,6 +2382,18 @@ fn uri_dns_host_valid(host: &str) -> bool {
         })
 }
 
+/// `IPv6AddressHelper.IsValid` for the bracket contents `Uri` parses: a real
+/// IPv6 address (the grammar `Ipv6Addr` shares for the shapes a target can
+/// spell), optionally followed by `%` and a scope id, which the original skips
+/// up to the closing bracket without validating.
+fn uri_ipv6_host_valid(inside: &str) -> bool {
+    let address = match inside.split_once('%') {
+        Some((address, _scope)) => address,
+        None => inside,
+    };
+    address.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 /// `Uri.Authority` for an absolute-form target: userinfo dropped, host
 /// lower-cased, and the port left out when it is the scheme's default. `None`
 /// when the target cannot be parsed (`Uri.TryCreate` failure), which Kestrel
@@ -2441,9 +2453,14 @@ pub(crate) fn absolute_target_authority(target: &str) -> Option<String> {
     }
     // `Uri` rejects the authority before Kestrel ever looks at the Host header
     // (probe: "ho!st", ".com", "x..y" and a 64-character label all fail
-    // `Uri.TryCreate`); a bracketed IPv6 literal is `IPv6AddressHelper`'s job
-    // and is left to the Host-header check that follows.
-    if !authority.starts_with('[') && !uri_dns_host_valid(host) {
+    // `Uri.TryCreate`); a bracketed IPv6 literal goes through
+    // `IPv6AddressHelper` instead, which rejects a group count over eight or a
+    // malformed literal the Host-header grammar alone would let through.
+    if authority.starts_with('[') {
+        if !uri_ipv6_host_valid(&host[1..host.len() - 1]) {
+            return None;
+        }
+    } else if !uri_dns_host_valid(host) {
         return None;
     }
     let host = host.to_ascii_lowercase();
@@ -8369,6 +8386,12 @@ mod tests {
             "GET http://host../x HTTP/1.1\r\nHost: host..\r\n\r\n",
             "GET http://-bad-.com/x HTTP/1.1\r\nHost: -bad-.com\r\n\r\n",
             "GET http://u@v@example.com/x HTTP/1.0\r\n\r\n",
+            // IPv6 literals the Host grammar accepts (`]` at least four in,
+            // only hex/':'/'.' inside) but `IPv6AddressHelper` rejects.
+            "GET http://[1:2:3:4:5:6:7:8:9]/x HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8:9]\r\n\r\n",
+            "GET http://[12345::]/x HTTP/1.1\r\nHost: [12345::]\r\n\r\n",
+            "GET http://[1::2::3]/x HTTP/1.1\r\nHost: [1::2::3]\r\n\r\n",
+            "GET http://[zzz]/x HTTP/1.0\r\n\r\n",
         ] {
             expect_400(head).await;
         }
@@ -8381,6 +8404,11 @@ mod tests {
             "GET http://exa_mple.com/x HTTP/1.1\r\nHost: exa_mple.com\r\n\r\n",
             "GET http://a-b.com/x HTTP/1.1\r\nHost: a-b.com\r\n\r\n",
             "GET http://host.:/x HTTP/1.1\r\nHost: host.\r\n\r\n",
+            "GET http://[1:2:3:4:5:6:7:8]/x HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8]\r\n\r\n",
+            "GET http://[::ffff:1.2.3.4]/x HTTP/1.1\r\nHost: [::ffff:1.2.3.4]\r\n\r\n",
+            // The original only validates the address before `%`; the scope id
+            // reaches the pipeline when HTTP/1.0 leaves the Host header out.
+            "GET http://[fe80::1%25eth0]/x HTTP/1.0\r\n\r\n",
         ] {
             let (mut client, mut server) = tokio::io::duplex(64 * 1024);
             let task = tokio::spawn(async move { read_request_head(&mut server).await });
