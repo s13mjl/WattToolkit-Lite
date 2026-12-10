@@ -474,10 +474,12 @@ impl App {
                     Err(e) => format!("保存失败: {e}"),
                 });
             }
-            ids::ABOUT_UPSTREAM => {
+            // A static with SS_NOTIFY reports the second press of a double-click
+            // as STN_DBLCLK; only the single click opens.
+            ids::ABOUT_UPSTREAM if code == wm::STN_CLICKED => {
                 self.queue(Action::ShellOpen(pages::settings::UPSTREAM_REPO_URL.into()));
             }
-            ids::ABOUT_SECONDARY => {
+            ids::ABOUT_SECONDARY if code == wm::STN_CLICKED => {
                 self.queue(Action::ShellOpen(
                     pages::settings::SECONDARY_REPO_URL.into(),
                 ));
