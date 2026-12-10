@@ -240,7 +240,7 @@ impl App {
 
     pub fn push_log(&mut self, line: String) {
         self.logs.push_back(line);
-        while self.logs.len() > 1000 {
+        while self.logs.len() > state::LOG_LINES {
             self.logs.pop_front();
         }
         self.logs_dirty = true;

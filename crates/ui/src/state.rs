@@ -197,13 +197,18 @@ pub fn set_container(groups: &mut [AccelerateProjectGroup], container_id: &str, 
     found
 }
 
-/// Newest-first log text (the same 500-line window the egui UI displayed).
+/// Lines the log buffer keeps and the log panel shows: the "最新 1000 条"
+/// promise in `logs_label` is this one number.
+pub const LOG_LINES: usize = 1000;
+
+/// Newest-first log text, at most `LOG_LINES` entries - the whole buffer, so
+/// the panel shows everything the label promises.
 pub fn logs_text(logs: &VecDeque<String>) -> String {
     if logs.is_empty() {
         return "(空)".to_string();
     }
-    let mut out = String::with_capacity(logs.len().min(500) * 48);
-    for line in logs.iter().rev().take(500) {
+    let mut out = String::with_capacity(logs.len().min(LOG_LINES) * 48);
+    for line in logs.iter().rev().take(LOG_LINES) {
         out.push_str(line);
         out.push_str("\r\n");
     }
@@ -459,16 +464,17 @@ mod tests {
     fn logs_are_newest_first_and_capped() {
         let mut logs = VecDeque::new();
         assert_eq!(logs_text(&logs), "(空)");
-        for i in 0..700 {
+        for i in 0..(LOG_LINES + 200) {
             logs.push_back(format!("line {i}"));
         }
-        while logs.len() > 1000 {
+        while logs.len() > LOG_LINES {
             logs.pop_front();
         }
         let text = logs_text(&logs);
         let first = text.lines().next().unwrap();
-        assert_eq!(first, "line 699");
-        assert_eq!(text.lines().count(), 500);
+        assert_eq!(first, format!("line {}", LOG_LINES + 200 - 1));
+        // The panel shows everything the buffer keeps.
+        assert_eq!(text.lines().count(), LOG_LINES);
     }
 
     #[test]
