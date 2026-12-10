@@ -182,11 +182,43 @@ impl App {
             .apply_visibility(self.main_tab, self.acc_tab, self.settings_tab);
     }
 
+    unsafe fn write_status(&mut self) {
+        let status = self.status_text();
+        if status == self.status_clock {
+            return;
+        }
+        win32::set_text(self.ui.status, &status);
+        win32::invalidate(self.ui.status);
+        self.status_clock = status;
+    }
+
+    /// `ProxyService.AccelerateTime` + its 1 s timer: `ToDisplayString` is
+    /// `{floor(TotalHours):00}:{Minutes:00}:{Seconds:00}` (BD.Common). Both the
+    /// timer and every state change read this, so the label never flips between
+    /// the clocked and the plain wording.
+    fn status_text(&self) -> String {
+        if !self.proxy.is_running() {
+            return "已停止".to_string();
+        }
+        match self.proxy.started_at() {
+            Some(started) => {
+                let secs = started.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+                format!(
+                    "运行中 {:02}:{:02}:{:02}",
+                    secs / 3600,
+                    (secs / 60) % 60,
+                    secs % 60
+                )
+            }
+            None => "运行中".to_string(),
+        }
+    }
+
     pub unsafe fn refresh_status(&mut self) {
         let running = self.proxy.is_running();
         self.running = running;
         STATUS_RUNNING.with(|s| s.set(running));
-        win32::set_text(self.ui.status, if running { "运行中" } else { "已停止" });
+        self.write_status();
         win32::set_text(
             self.ui.start,
             if running {
@@ -195,7 +227,6 @@ impl App {
                 "启动加速"
             },
         );
-        win32::invalidate(self.ui.status);
         win32::invalidate(self.ui.start);
     }
 
@@ -242,29 +273,7 @@ impl App {
 
         // `ProxyService.AccelerateTime` + its 1 s timer: `ToDisplayString` is
         // `{floor(TotalHours):00}:{Minutes:00}:{Seconds:00}` (BD.Common).
-        let status = if self.proxy.is_running() {
-            match self.proxy.started_at() {
-                Some(started) => {
-                    let secs = started.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-                    format!(
-                        "运行中 {:02}:{:02}:{:02}",
-                        secs / 3600,
-                        (secs / 60) % 60,
-                        secs % 60
-                    )
-                }
-                None => "运行中".to_string(),
-            }
-        } else {
-            "已停止".to_string()
-        };
-        if status != self.status_clock {
-            unsafe {
-                win32::set_text(self.ui.status, &status);
-                win32::invalidate(self.ui.status);
-            }
-            self.status_clock = status;
-        }
+        unsafe { self.write_status() };
 
         if self.main_tab == MainTab::Accelerator
             && self.acc_tab == AccTab::Logs
