@@ -287,3 +287,33 @@ pub unsafe fn tv_item_change(lparam: LPARAM) -> (Controls::HTREEITEM, u32, u32) 
     let n = &*(lparam as *const Controls::NMTVITEMCHANGE);
     (n.hItem, n.uStateNew, n.uStateOld)
 }
+
+/// True when a `TVN_ITEMCHANGED` notification reports a check-box change.
+///
+/// Selection and expansion changes arrive through the same notification, and a
+/// click on an item that is not selected yet sends both in one go. Only the
+/// state-image change is the user ticking the box, so only that one may be
+/// treated as a check (otherwise the selection notification consumes the
+/// click's provenance and the real toggle is dropped).
+pub fn check_state_changed(u_state_new: u32, u_state_old: u32) -> bool {
+    (u_state_new ^ u_state_old) & Controls::TVIS_STATEIMAGEMASK != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_state_image_change_counts_as_a_check() {
+        let image = Controls::TVIS_STATEIMAGEMASK;
+        let selected = Controls::TVIS_SELECTED;
+        let expanded = Controls::TVIS_EXPANDED;
+        // The box was ticked, and the same click also selected the item.
+        assert!(check_state_changed(image | selected, selected));
+        assert!(check_state_changed(selected, image | selected));
+        // Selection-only and expansion-only changes are not checks.
+        assert!(!check_state_changed(selected, 0));
+        assert!(!check_state_changed(0, selected));
+        assert!(!check_state_changed(expanded | selected, selected));
+    }
+}

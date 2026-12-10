@@ -475,13 +475,17 @@ impl App {
             return 0;
         }
         if id == ids::PLATFORM_TREE && code == Controls::TVN_ITEMCHANGEDW {
-            let (item, _, _) = controls::tv_item_change(lparam);
-            pages::accelerator::on_platform_check(self, item);
+            let (item, new, old) = controls::tv_item_change(lparam);
+            if controls::check_state_changed(new, old) {
+                pages::accelerator::on_platform_check(self, item);
+            }
             return 0;
         }
         if id == ids::SERVICES_TREE && code == Controls::TVN_ITEMCHANGEDW {
-            let (item, _, _) = controls::tv_item_change(lparam);
-            pages::accelerator::on_service_check(self, item);
+            let (item, new, old) = controls::tv_item_change(lparam);
+            if controls::check_state_changed(new, old) {
+                pages::accelerator::on_service_check(self, item);
+            }
             return 0;
         }
         if id == ids::NETTEST_LIST && code == Controls::NM_CUSTOMDRAW {

@@ -443,7 +443,9 @@ pub fn run(icon: IconData) -> Result<(), String> {
                 log::error!("GetMessageW failed");
                 break;
             }
-            if msg.message == wm::WM_LBUTTONDOWN {
+            // A double-click's second press arrives as WM_LBUTTONDBLCLK, not
+            // WM_LBUTTONDOWN; both toggle a tree check, so both are provenance.
+            if msg.message == wm::WM_LBUTTONDOWN || msg.message == wm::WM_LBUTTONDBLCLK {
                 note_mouse_down(msg.hwnd);
             }
             let mut handled = 0;

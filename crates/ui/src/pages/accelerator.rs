@@ -263,8 +263,8 @@ pub unsafe fn sync_checks(app: &mut App) {
 }
 
 pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
-    // Consume the click on the first notification for this tree (selection,
-    // expansion or check) so a later programmatic notification cannot claim it.
+    // Only a state-image change reaches this handler, so the click recorded for
+    // this tree is the one that ticked the box.
     let clicked = crate::take_tree_click(app.ui.platform_tree);
     let Some(node) = app.platform_nodes.get(&item).cloned() else {
         return;
@@ -282,7 +282,16 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
                 .iter()
                 .find(|g| g.name == name)
                 .map(state::group_enabled);
-            if model == Some(ctrl) || !clicked {
+            if model == Some(ctrl) {
+                return;
+            }
+            if !clicked {
+                // No click on this tree produced the change (first paint or a
+                // programmatic echo): put the control back on the model so the
+                // box never shows a state the proxy will not use.
+                if let Some(on) = model {
+                    controls::tree_set_check(app.ui.platform_tree, item, on);
+                }
                 return;
             }
             if state::set_group(&mut app.groups, &name, ctrl) {
@@ -291,7 +300,13 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
         }
         NodeRef::Leaf(id) => {
             let model = state::leaf_states(&app.groups).get(&id).copied();
-            if model == Some(ctrl) || !clicked {
+            if model == Some(ctrl) {
+                return;
+            }
+            if !clicked {
+                if let Some(on) = model {
+                    controls::tree_set_check(app.ui.platform_tree, item, on);
+                }
                 return;
             }
             if state::set_leaf(&mut app.groups, &id, ctrl) {
@@ -314,7 +329,13 @@ pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM) {
         return;
     };
     let model = state::leaf_states(&app.groups).get(&id).copied();
-    if model == Some(ctrl) || !clicked {
+    if model == Some(ctrl) {
+        return;
+    }
+    if !clicked {
+        if let Some(on) = model {
+            controls::tree_set_check(app.ui.services_tree, item, on);
+        }
         return;
     }
     if state::set_leaf(&mut app.groups, &id, ctrl) {
