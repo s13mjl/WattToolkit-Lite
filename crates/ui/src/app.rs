@@ -413,10 +413,20 @@ impl App {
                 // persist the switch in the same step (`SettingsProperty`
                 // semantics in the original) so both can never disagree across
                 // a crash that skips the Save button.
-                let _ = self.settings.save();
                 match r {
-                    Ok(()) => self.toast("开机自启动设置已更新"),
-                    Err(e) => self.toast(format!("开机自启动设置失败: {e}")),
+                    Ok(()) => {
+                        let _ = self.settings.save();
+                        self.toast("开机自启动设置已更新");
+                    }
+                    Err(e) => {
+                        // The task was not created, so a saved "on" would be a
+                        // switch that lies about the behavior it reports: put the
+                        // file and the box back on the state that is real.
+                        self.settings.general.auto_run_on_startup = !on;
+                        win32::set_check(self.ui.gen_autorun, !on);
+                        let _ = self.settings.save();
+                        self.toast(format!("开机自启动设置失败: {e}"));
+                    }
                 }
             }
             ids::GEN_MINIMIZE => {
