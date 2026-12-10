@@ -574,11 +574,20 @@ impl App {
     }
 
     pub unsafe fn stop_accel(&mut self) {
+        self.starting = false;
         self.proxy.stop();
-        // The original clears its chart when the proxy stops.
-        self.chart = crate::state::FlowChart::new();
-        win32::invalidate(self.ui.traffic_chart);
-        self.toast("加速已停止");
+        // `stop()` gives up without shutting anything down when the per-mode side
+        // effects cannot be restored: a failed hosts rewrite keeps the proxy up
+        // on purpose, because the domains still point at the loopback listener.
+        // Reporting 已停止 (and clearing the chart) would be a lie in that case.
+        if self.proxy.is_running() {
+            self.toast("停止加速失败：hosts 还原失败，加速仍在运行");
+        } else {
+            // The original clears its chart when the proxy stops.
+            self.chart = crate::state::FlowChart::new();
+            win32::invalidate(self.ui.traffic_chart);
+            self.toast("加速已停止");
+        }
         self.refresh_status();
     }
 
