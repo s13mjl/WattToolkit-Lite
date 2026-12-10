@@ -463,7 +463,7 @@ pub fn start_nettest(app: &mut App) {
                 let mut results = Vec::new();
                 results.push(nettest::check_nat().await);
                 results.push(
-                    nettest::check_doh("Tencent DoH", wtlite_core::dns::dns_const::DNS_ALI_DOH)
+                    nettest::check_doh("阿里 DoH", wtlite_core::dns::dns_const::DNS_ALI_DOH)
                         .await,
                 );
                 results.push(
