@@ -237,6 +237,20 @@ pub unsafe fn list_add(hwnd: HWND, row: &[String], lparam: isize) {
     }
 }
 
+/// Replace one cell's text in place. Unlike a clear-and-refill this keeps the
+/// selection and the scroll offset, which matters for a table that is rewritten
+/// on a timer.
+pub unsafe fn list_set_cell(hwnd: HWND, row: i32, sub: i32, text: &str) {
+    let _g = suppress();
+    let text_w = wide(text);
+    let mut item: Controls::LVITEMW = std::mem::zeroed();
+    item.mask = Controls::LVIF_TEXT;
+    item.iItem = row;
+    item.iSubItem = sub;
+    item.pszText = text_w.as_ptr() as windows_sys::core::PWSTR;
+    wm::SendMessageW(hwnd, Controls::LVM_SETITEMW, 0, &item as *const _ as LPARAM);
+}
+
 pub unsafe fn make_tabs(parent: HWND, id: i32, r: Rect, font: HFONT) -> HWND {
     create_control(
         parent,

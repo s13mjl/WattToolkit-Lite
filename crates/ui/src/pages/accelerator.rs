@@ -399,17 +399,36 @@ pub unsafe fn refresh_traffic(app: &mut App) {
     {
         return;
     }
+    // The same domains in the same order only moved their byte counts: update
+    // those cells in place so this once-a-second refresh keeps the table's
+    // selection and scroll offset. A rank change rebuilds the rows below.
+    let same_domains = app.traffic_rows.len() == rows.len()
+        && app
+            .traffic_rows
+            .iter()
+            .zip(rows.iter())
+            .all(|(before, current)| before.0 == current.0);
     app.traffic_up_line = up_line;
     app.traffic_down_line = down_line;
     app.traffic_total = total;
-    app.traffic_rows = rows.clone();
     win32::set_text(app.ui.traffic_up, &app.traffic_up_line);
     win32::set_text(app.ui.traffic_down, &app.traffic_down_line);
     win32::set_text(app.ui.traffic_total, &format!("总流量: {total} 字节"));
-    controls::list_clear(app.ui.traffic_list);
-    for (domain, bytes) in rows {
-        controls::list_add(app.ui.traffic_list, &[domain, bytes.to_string()], 0);
+    if same_domains {
+        for (row, (_, bytes)) in rows.iter().enumerate() {
+            controls::list_set_cell(app.ui.traffic_list, row as i32, 1, &bytes.to_string());
+        }
+    } else {
+        controls::list_clear(app.ui.traffic_list);
+        for (domain, bytes) in &rows {
+            controls::list_add(
+                app.ui.traffic_list,
+                &[domain.clone(), bytes.to_string()],
+                0,
+            );
+        }
     }
+    app.traffic_rows = rows;
 }
 
 pub unsafe fn refresh_nettest(app: &mut App) {
