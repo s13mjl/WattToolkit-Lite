@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows_sys::Win32::UI::Shell;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -289,6 +289,16 @@ pub unsafe fn combo_fill(hwnd: HWND, items: &[&str]) {
 
 pub unsafe fn invalidate(hwnd: HWND) {
     Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
+pub unsafe fn has_focus(hwnd: HWND) -> bool {
+    GetFocus() == hwnd
+}
+
+/// Index of the first line visible in a multiline edit (`0` = scrolled to the
+/// top). Used to tell "reading the newest lines" from "reading history".
+pub unsafe fn edit_first_visible_line(hwnd: HWND) -> i32 {
+    wm::SendMessageW(hwnd, Controls::EM_GETFIRSTVISIBLELINE, 0, 0) as i32
 }
 
 pub unsafe fn is_window(hwnd: HWND) -> bool {

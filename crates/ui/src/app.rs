@@ -293,7 +293,11 @@ impl App {
             && self.logs_dirty
             && self.last_logs.elapsed() >= Duration::from_millis(400)
         {
-            pages::accelerator::refresh_logs(self);
+            // Skip (and retry on the next tick) while the user is reading or
+            // selecting text in the panel: the rewrite would discard it.
+            if !pages::accelerator::logs_paused(self) {
+                pages::accelerator::refresh_logs(self);
+            }
             self.last_logs = Instant::now();
         }
 

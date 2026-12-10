@@ -360,6 +360,15 @@ pub unsafe fn refresh_logs(app: &mut App) {
     app.logs_dirty = false;
 }
 
+/// Rewriting the log text replaces the whole edit content, which drops the
+/// selection, the caret and the scroll offset. Both signals below mean the user
+/// is reading that panel right now - the text is newest-first, so any scroll
+/// away from the top is history - and the pending refresh waits until they are
+/// done instead of yanking the content out from under them.
+pub unsafe fn logs_paused(app: &App) -> bool {
+    win32::has_focus(app.ui.logs_edit) || win32::edit_first_visible_line(app.ui.logs_edit) > 0
+}
+
 pub unsafe fn refresh_traffic(app: &mut App) {
     let stats = app.proxy.stats();
     let (up_line, down_line, total, rows, read_rate, write_rate) = {
