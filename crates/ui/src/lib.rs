@@ -241,6 +241,22 @@ unsafe extern "system" fn main_proc(
             with_app(|app| app.on_close());
             0
         }
+        wm::WM_ENDSESSION => {
+            // A logoff or shutdown never sends WM_CLOSE, so without this the
+            // process is killed with the acceleration still applied: a hosts
+            // block left pointing at a listener that is gone, a stale system
+            // proxy or PAC entry. Stop the proxy (it restores those per mode)
+            // before the session ends. `wparam` is 0 when a shutdown was
+            // cancelled, and then nothing must be torn down.
+            if wparam != 0 {
+                let proxy = with_app(|app| app.proxy.clone());
+                if let Some(proxy) = proxy {
+                    proxy.stop();
+                }
+                tray::cleanup();
+            }
+            0
+        }
         wm::WM_GETMINMAXINFO => {
             let info = &mut *(lparam as *mut wm::MINMAXINFO);
             let (w, h) = win32::min_track_size(win32::dpi());
