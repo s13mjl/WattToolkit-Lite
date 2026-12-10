@@ -432,9 +432,13 @@ impl App {
                 });
             }
             ids::ACCEL_MODE_COMBO if code == wm::CBN_SELCHANGE => {
-                self.settings.proxy.proxy_mode =
-                    state::mode_from_index(win32::combo_sel(self.ui.accel_mode_combo));
-                pages::accelerator::update_mode_combo(self);
+                // The settings page and the accelerator page edit the same
+                // setting, so both go through one path: while the proxy runs the
+                // new mode would otherwise only take effect at the next start,
+                // and the accelerator page's selector would advertise a mode the
+                // running proxy is not using.
+                let mode = state::mode_from_index(win32::combo_sel(self.ui.accel_mode_combo));
+                self.switch_proxy_mode(mode);
             }
             ids::ACCEL_STARTUP_RUN => {
                 self.settings.proxy.program_startup_run_proxy =
@@ -599,22 +603,50 @@ impl App {
         self.settings.proxy.proxy_mode = mode;
         let _ = self.settings.save();
         pages::accelerator::update_mode_combo(self);
-        if was_running {
-            self.proxy.stop();
-            self.chart = crate::state::FlowChart::new();
-            win32::invalidate(self.ui.traffic_chart);
-            self.start_accel();
-        } else {
+        if !was_running {
             self.toast(format!("加速模式: {}", mode.display_name()));
+            return;
         }
+        self.restart_accel(mode);
+    }
+
+    /// Stop a running proxy and start it again so the settings it cloned at
+    /// start are read once more.
+    unsafe fn restart_accel(&mut self, mode: ProxyMode) {
+        self.proxy.stop();
+        if self.proxy.is_running() {
+            // A refused stop (a hosts rewrite that could not be restored keeps
+            // the proxy up on purpose) leaves the old mode listening; say that
+            // the new one waits instead of letting the selectors imply it is
+            // already in use.
+            self.toast(format!(
+                "{} 将在下次启动生效：当前加速无法停止",
+                mode.display_name()
+            ));
+            self.refresh_status();
+            return;
+        }
+        self.chart = crate::state::FlowChart::new();
+        win32::invalidate(self.ui.traffic_chart);
+        self.start_accel();
     }
 
     pub unsafe fn apply_proxy_dialog(&mut self, data: ProxyDialogData) {
+        let mode_changed = data.mode != self.settings.proxy.proxy_mode;
         data.apply_to(&mut self.settings.proxy);
         let _ = self.settings.save();
         pages::accelerator::update_mode_combo(self);
         pages::settings::sync(self);
-        self.toast("代理设置已保存");
+        // The proxy clones its settings when it starts, so a saved change is
+        // read by the next start; a mode change is applied right away, exactly
+        // like the accelerator page's mode selector.
+        if mode_changed && self.proxy.is_running() {
+            self.restart_accel(self.settings.proxy.proxy_mode);
+        } else if self.proxy.is_running() {
+            self.toast("代理设置已保存（重启加速后生效）");
+        } else {
+            self.toast("代理设置已保存");
+        }
     }
 
     fn apply_tray_pref(&mut self) {
