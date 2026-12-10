@@ -50,6 +50,10 @@ pub struct App {
     pub settings_tab: SettingsTab,
     pub toast: Option<(String, Instant)>,
     pub running: bool,
+    /// A start is in flight on its worker thread. `is_running()` stays false
+    /// until that thread reports, so without this the button can be pressed
+    /// again and spawn a second concurrent `start_blocking`.
+    pub starting: bool,
     pub tray_enabled: bool,
     pub hidden_to_tray: bool,
     pub testing: bool,
@@ -121,6 +125,7 @@ impl App {
             settings_tab: SettingsTab::General,
             toast: None,
             running: false,
+            starting: false,
             tray_enabled: false,
             hidden_to_tray: false,
             testing: false,
@@ -219,14 +224,17 @@ impl App {
         self.running = running;
         STATUS_RUNNING.with(|s| s.set(running));
         self.write_status();
-        win32::set_text(
-            self.ui.start,
-            if running {
-                "停止加速"
-            } else {
-                "启动加速"
-            },
-        );
+        // A start runs on its own thread, so the button has to stay out of
+        // reach until it settles: a second press would start a second
+        // `start_blocking` while `is_running()` is still false.
+        if running {
+            win32::set_text(self.ui.start, "停止加速");
+        } else if self.starting {
+            win32::set_text(self.ui.start, "正在启动…");
+        } else {
+            win32::set_text(self.ui.start, "启动加速");
+        }
+        win32::set_enabled(self.ui.start, running || !self.starting);
         win32::invalidate(self.ui.start);
     }
 
@@ -267,8 +275,13 @@ impl App {
 
         let start_err = self.start_error.lock().unwrap().take();
         if let Some(err) = start_err {
+            self.starting = false;
             self.push_log(format!("[ERROR] 启动加速失败: {err}"));
+            self.refresh_status();
             self.toast(format!("启动加速失败: {err}"));
+        }
+        if self.proxy.is_running() {
+            self.starting = false;
         }
 
         // `ProxyService.AccelerateTime` + its 1 s timer: `ToDisplayString` is
@@ -547,14 +560,16 @@ impl App {
     }
 
     pub unsafe fn start_accel(&mut self) {
-        if self.proxy.is_running() {
+        if self.proxy.is_running() || self.starting {
             return;
         }
         let ids = state::enabled_ids(&self.groups);
         self.settings.proxy.support_proxy_services_status = ids;
         let _ = self.settings.save();
         let mode = self.settings.proxy.proxy_mode;
+        self.starting = true;
         self.start_blocking_thread(mode);
+        self.refresh_status();
         self.toast(format!("正在启动加速…（{}）", mode.display_name()));
     }
 
