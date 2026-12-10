@@ -399,6 +399,11 @@ impl App {
                 };
                 self.settings.proxy.is_enable_script = on;
                 pages::settings::sync_script(self);
+                // The accelerator page's script switch has no save button of its
+                // own, so writing it here is the only way the choice survives a
+                // restart; the settings page's switch shares the same field and
+                // is therefore persisted the moment it is flipped, too.
+                let _ = self.settings.save();
             }
             ids::GEN_AUTORUN => {
                 let on = win32::get_check(self.ui.gen_autorun);
