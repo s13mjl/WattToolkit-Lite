@@ -55,10 +55,8 @@ unsafe fn remove_icon(hwnd: HWND, icon: wm::HICON) {
 pub unsafe fn init(hwnd: HWND, icon: wm::HICON, want_enabled: bool) -> bool {
     let menu = wm::CreatePopupMenu();
     if !menu.is_null() {
-        let steam = wide("启动 Steam");
         let show = wide("打开主窗口");
         let exit = wide("退出");
-        wm::AppendMenuW(menu, wm::MF_STRING, ids::TRAY_STEAM, steam.as_ptr());
         wm::AppendMenuW(menu, wm::MF_STRING, ids::TRAY_SHOW, show.as_ptr());
         wm::AppendMenuW(menu, wm::MF_SEPARATOR, 0, std::ptr::null());
         wm::AppendMenuW(menu, wm::MF_STRING, ids::TRAY_EXIT, exit.as_ptr());
@@ -129,20 +127,6 @@ pub unsafe fn show_menu() -> usize {
     if hwnd.is_null() || menu.is_null() {
         return 0;
     }
-    // The original binds the header to `IsRunningSteamProcess`; the menu is a
-    // native HMENU here, so refresh the text right before it is shown.
-    let steam_label = wide(if wtlite_core::steam::is_running() {
-        "关闭 Steam"
-    } else {
-        "启动 Steam"
-    });
-    wm::ModifyMenuW(
-        menu,
-        ids::TRAY_STEAM as u32,
-        wm::MF_BYCOMMAND | wm::MF_STRING,
-        ids::TRAY_STEAM,
-        steam_label.as_ptr(),
-    );
     let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     wm::GetCursorPos(&mut pt);
     wm::SetForegroundWindow(hwnd);

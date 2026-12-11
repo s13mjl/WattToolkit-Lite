@@ -66,7 +66,6 @@ pub const ABOUT_SECONDARY: i32 = 268;
 pub const ABOUT_DESC: i32 = 269;
 
 // Tray menu
-pub const TRAY_STEAM: usize = 9000;
 pub const TRAY_SHOW: usize = 9001;
 pub const TRAY_EXIT: usize = 9002;
 
