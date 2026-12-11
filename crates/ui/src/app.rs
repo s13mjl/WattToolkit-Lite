@@ -171,6 +171,10 @@ impl App {
             controls::make_tabs(h, ids::MAIN_TABS, win32::Rect::default(), self.fonts.ui);
         controls::tabs_add(self.ui.main_tabs, &["网络加速", "设置"]);
         controls::tabs_set_sel(self.ui.main_tabs, 0);
+        // Created before every page control (and above the tab controls, which
+        // are pushed to the bottom of the z-order on each layout): the page area
+        // then has one colour the labels can rely on.
+        self.ui.page_bg = pages::owner_draw(h, ids::PAGE_BG, self.fonts.ui);
 
         pages::accelerator::build(self);
         pages::settings::build(self);
@@ -363,7 +367,14 @@ impl App {
 
     /// `WM_DRAWITEM`: the traffic chart paints itself.
     pub unsafe fn on_draw_item(&mut self, lparam: LPARAM) -> LRESULT {
+        use windows_sys::Win32::Graphics::Gdi;
         let item = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+        if item.CtlID as i32 == ids::PAGE_BG {
+            let brush = Gdi::CreateSolidBrush(win32::rgb(249, 249, 249));
+            Gdi::FillRect(item.hDC, &item.rcItem, brush);
+            Gdi::DeleteObject(brush as Gdi::HGDIOBJ);
+            return 1;
+        }
         if item.CtlID as i32 != ids::TRAFFIC_CHART {
             return 0;
         }
@@ -808,7 +819,10 @@ mod layout_tests {
                 if style & wm::WS_VISIBLE == 0 {
                     continue;
                 }
-                if matches!(name, "main_tabs" | "acc_tabs" | "settings_tabs") {
+                if matches!(
+                    name,
+                    "main_tabs" | "acc_tabs" | "settings_tabs" | "page_bg"
+                ) {
                     continue;
                 }
                 let mut class = [0u16; 64];
@@ -1143,7 +1157,8 @@ mod layout_tests {
                         app.acc_tab = *acc;
                         app.settings_tab = *set;
                         app.layout();
-                        let mut want: Vec<&str> = vec!["title", "status", "main_tabs"];
+                        let mut want: Vec<&str> =
+                            vec!["title", "status", "page_bg", "main_tabs"];
                         if main == MainTab::Accelerator {
                             want.extend_from_slice(RIGHT_PANEL);
                             want.push("acc_tabs");

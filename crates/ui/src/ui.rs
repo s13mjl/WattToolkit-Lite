@@ -9,6 +9,11 @@ use crate::win32::{self, controls, Rect};
 pub struct Ui {
     pub title: HWND,
     pub status: HWND,
+    /// Owner-drawn background for the page area. It is created before every page
+    /// control and above the tab controls, so the labels' background brush and
+    /// the pixels behind them are the same colour by construction instead of
+    /// relying on what the themed tab control happens to fill its body with.
+    pub page_bg: HWND,
     pub main_tabs: HWND,
 
     pub accel_heading: HWND,
@@ -106,6 +111,7 @@ impl Ui {
         vec![
             ("title", self.title),
             ("status", self.status),
+            ("page_bg", self.page_bg),
             ("main_tabs", self.main_tabs),
             ("accel_heading", self.accel_heading),
             ("start", self.start),
@@ -190,6 +196,7 @@ impl Ui {
         if display.w <= 0 || display.h <= 0 {
             return;
         }
+        win32::place(self.page_bg, display);
 
         let panel_w = s(280);
         let panel_x = display.right() - panel_w;
@@ -502,7 +509,7 @@ impl Ui {
         acc_tab: AccTab,
         settings_tab: SettingsTab,
     ) {
-        for h in [self.title, self.status, self.main_tabs] {
+        for h in [self.title, self.status, self.page_bg, self.main_tabs] {
             win32::set_visible(h, true);
         }
         let acc = main_tab == MainTab::Accelerator;

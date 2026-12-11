@@ -3,6 +3,8 @@
 // Header
 pub const TITLE: i32 = 100;
 pub const STATUS: i32 = 101;
+/// Owner-drawn page background: the colour the pages and their labels use.
+pub const PAGE_BG: i32 = 102;
 pub const MAIN_TABS: i32 = 110;
 
 // Accelerator right panel
