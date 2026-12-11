@@ -289,6 +289,7 @@ unsafe extern "system" fn main_proc(
             // the model, then paint again.
             force_repaint_all(hwnd);
             with_app(|a| unsafe {
+                a.trees_ready = true;
                 pages::accelerator::sync_checks(a);
                 win32::invalidate(a.ui.platform_tree);
                 win32::invalidate(a.ui.services_tree);

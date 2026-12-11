@@ -67,6 +67,10 @@ pub struct App {
     pub last_traffic: Instant,
     pub last_logs: Instant,
     pub logs_dirty: bool,
+    /// Set once `WM_APP_INIT_SYNC` has run for the first time. Until then the
+    /// tree's own state-image initialisation can report check-state changes that
+    /// no user asked for, so only a recorded mouse click may be applied.
+    pub trees_ready: bool,
     pub platform_nodes: HashMap<isize, NodeRef>,
     pub platform_groups: HashMap<String, isize>,
     pub platform_leaves: HashMap<String, isize>,
@@ -139,6 +143,7 @@ impl App {
             last_traffic: Instant::now(),
             last_logs: Instant::now(),
             logs_dirty: false,
+            trees_ready: false,
             platform_nodes: HashMap::new(),
             platform_groups: HashMap::new(),
             platform_leaves: HashMap::new(),

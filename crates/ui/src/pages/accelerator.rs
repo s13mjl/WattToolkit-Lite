@@ -285,10 +285,11 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
             if model == Some(ctrl) {
                 return;
             }
-            if !clicked {
-                // No click on this tree produced the change (first paint or a
-                // programmatic echo): put the control back on the model so the
-                // box never shows a state the proxy will not use.
+            if !clicked && !app.trees_ready {
+                // Before the first sync the tree's own state-image initialisation
+                // can report changes nobody asked for; put the control back on
+                // the model. Afterwards a state-image change is the user (a click
+                // or the space bar) - programmatic writes are suppressed upstream.
                 if let Some(on) = model {
                     controls::tree_set_check(app.ui.platform_tree, item, on);
                 }
@@ -303,7 +304,7 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
             if model == Some(ctrl) {
                 return;
             }
-            if !clicked {
+            if !clicked && !app.trees_ready {
                 if let Some(on) = model {
                     controls::tree_set_check(app.ui.platform_tree, item, on);
                 }
@@ -332,7 +333,7 @@ pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM) {
     if model == Some(ctrl) {
         return;
     }
-    if !clicked {
+    if !clicked && !app.trees_ready {
         if let Some(on) = model {
             controls::tree_set_check(app.ui.services_tree, item, on);
         }
