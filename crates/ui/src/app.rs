@@ -178,6 +178,19 @@ impl App {
         self.refresh_status();
         self.layout();
         self.refresh_active_acc_page();
+        // One line that records what the UI actually built, so a problem report
+        // can be checked against the real window instead of a guess.
+        let client = win32::client_rect(h);
+        log::info!(
+            "ui ready: client {}x{} dpi={} groups={} platform_rows={} services_rows={} enabled={}",
+            client.w,
+            client.h,
+            self.dpi,
+            self.groups.len(),
+            self.platform_leaves.len(),
+            self.services_leaves.len(),
+            state::enabled_ids(&self.groups).len()
+        );
     }
 
     pub unsafe fn layout(&mut self) {

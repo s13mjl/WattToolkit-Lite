@@ -293,6 +293,11 @@ unsafe extern "system" fn main_proc(
                 pages::accelerator::sync_checks(a);
                 win32::invalidate(a.ui.platform_tree);
                 win32::invalidate(a.ui.services_tree);
+                log::info!(
+                    "trees synced: platform_rows={} services_rows={}",
+                    a.platform_leaves.len(),
+                    a.services_leaves.len()
+                );
             });
             force_repaint_all(hwnd);
             0
