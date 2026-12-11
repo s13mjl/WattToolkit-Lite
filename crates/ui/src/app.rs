@@ -1097,6 +1097,7 @@ mod layout_tests {
     #[test]
     fn no_two_visible_controls_overlap_on_any_page() {
         check(96, &[(528, 508), (960, 680), (1600, 1000)]);
+        check(120, &[(660, 635), (1200, 850)]);
         check(144, &[(792, 762), (1440, 1020), (2400, 1500)]);
     }
 
