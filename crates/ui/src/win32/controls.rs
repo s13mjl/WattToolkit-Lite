@@ -132,6 +132,10 @@ pub unsafe fn tree_clear_selection(tree: HWND) {
     tvi.stateMask = Controls::TVIS_SELECTED;
     tvi.state = 0;
     wm::SendMessageW(tree, Controls::TVM_SETITEMW, 0, &tvi as *const _ as LPARAM);
+    // Clearing the state does not always repaint the row: without this the
+    // highlight stays on screen until something else invalidates the tree, which
+    // reads exactly like "the text is still selected".
+    super::invalidate(tree);
 }
 
 /// Whether any row is currently the caret. Used as the guard around clearing, so
