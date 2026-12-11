@@ -1391,4 +1391,61 @@ mod layout_tests {
             assert!(trace > 0, "the read-rate polyline is on the bitmap");
         }
     }
+
+    /// The certificate window and the toast are the last two windows the program
+    /// creates on its own: both have to carry the text they are given and a real
+    /// size.
+    #[test]
+    fn the_certificate_dialog_and_the_toast_show_their_text() {
+        use crate::{dialogs, toast};
+        use windows_sys::Win32::Foundation::RECT;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, Vec::new());
+            app.build_ui();
+
+            let _ = toast::register();
+            let toast_hwnd = toast::create(hwnd);
+            assert!(!toast_hwnd.is_null(), "toast window");
+            toast::show(hwnd, toast_hwnd, "测试消息", app.fonts.toast, 96);
+            assert_eq!(win32::text(toast_hwnd), "测试消息");
+            let mut rc: RECT = std::mem::zeroed();
+            wm::GetWindowRect(toast_hwnd, &mut rc);
+            assert!(
+                rc.right - rc.left > 0 && rc.bottom - rc.top > 0,
+                "the toast has a size"
+            );
+            toast::hide(toast_hwnd);
+
+            let _ = dialogs::register();
+            dialogs::open_cert(hwnd, app.fonts, app.dpi, "Subject: probe".to_string());
+            let cert_class = win32::wide("WtliteCertDialog");
+            let dlg = wm::FindWindowW(cert_class.as_ptr(), std::ptr::null());
+            assert!(!dlg.is_null(), "the certificate dialog was created");
+            let info = wm::GetDlgItem(dlg, ids::cert::INFO);
+            assert!(!info.is_null(), "certificate text control");
+            let text = win32::text(info);
+            assert!(text.contains("Subject: probe"), "{text}");
+            assert!(!wm::GetDlgItem(dlg, wm::IDOK).is_null(), "close button");
+            wm::SendMessageW(dlg, wm::WM_COMMAND, wm::IDOK as usize, 0);
+            assert_eq!(wm::IsWindow(dlg), 0, "the dialog closed");
+            wm::DestroyWindow(hwnd);
+        }
+    }
 }
