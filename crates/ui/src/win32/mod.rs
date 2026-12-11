@@ -183,6 +183,27 @@ pub unsafe fn place(hwnd: HWND, r: Rect) {
     );
 }
 
+/// Move `hwnd` directly below `sibling` in the sibling z-order.
+///
+/// Creation order alone is not a reliable way to stack two controls that share a
+/// rectangle: whichever one the system decides to keep on top wins, and a
+/// backdrop created "first" can end up covering the control it is behind. The
+/// log panel's dark static uses this so it can never hide the log text.
+pub unsafe fn place_under(hwnd: HWND, sibling: HWND) {
+    if hwnd.is_null() || sibling.is_null() {
+        return;
+    }
+    wm::SetWindowPos(
+        hwnd,
+        sibling,
+        0,
+        0,
+        0,
+        0,
+        wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE,
+    );
+}
+
 pub unsafe fn set_round_region(hwnd: HWND, radius: i32) {
     if hwnd.is_null() || radius <= 0 {
         return;

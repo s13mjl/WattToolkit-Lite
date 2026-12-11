@@ -876,6 +876,20 @@ mod layout_tests {
                 h = wm::GetWindow(h, wm::GW_HWNDNEXT);
                 rank += 1;
             }
+            // Ranks count from the top of the z-order, so a larger rank is further
+            // behind. The log panel's dark static must stay behind the read-only
+            // edit it backs: the other way round the whole panel is a black block
+            // and the log text (and the scrollbar) are invisible.
+            if let (Some(&bg), Some(&edit)) = (
+                ranks.get(&(app.ui.logs_bg as isize)),
+                ranks.get(&(app.ui.logs_edit as isize)),
+            ) {
+                if bg <= edit {
+                    out.push(format!(
+                        "logs_bg rank {bg} is not behind logs_edit rank {edit}"
+                    ));
+                }
+            }
             let paper: [(&str, HWND); 3] = [
                 ("main_tabs", app.ui.main_tabs),
                 ("acc_tabs", app.ui.acc_tabs),
@@ -1576,6 +1590,73 @@ mod layout_tests {
             assert_eq!(win32::text(app.ui.logs_edit).trim_end(), "x");
             app.on_command(ids::LOGS_CLEAR as usize, 0);
             assert_eq!(win32::text(app.ui.logs_edit), "(空)", "clear reached the panel");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The log panel is a read-only edit painted on a dark static and both fill
+    /// the same rectangle, so their stacking decides whether anything is visible.
+    /// Hit-testing the middle of that rectangle is what the mouse does; it has to
+    /// resolve to the edit. With the static on top the panel is a black block
+    /// with no lines and no scrollbar.
+    #[test]
+    fn the_log_panel_shows_its_text_not_its_backdrop() {
+        use windows_sys::Win32::Graphics::Gdi;
+        unsafe {
+            let class = win32::wide("WtliteLogPanelTest");
+            let _ = win32::register_class(
+                class.as_ptr(),
+                Some(capture_proc),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                0,
+                0,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            app.acc_tab = AccTab::Logs;
+            app.layout();
+            crate::DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
+            wm::ShowWindow(hwnd, wm::SW_SHOWNOACTIVATE);
+            Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+            );
+
+            assert_eq!(win32::text(app.ui.logs_edit).trim_end(), "(空)");
+            let edit = win32::client_rect(app.ui.logs_edit);
+            assert!(edit.w > 0 && edit.h > 0, "the edit has no size");
+            let mut wr: RECT = std::mem::zeroed();
+            wm::GetWindowRect(app.ui.logs_edit, &mut wr);
+            let mut origin = POINT { x: 0, y: 0 };
+            Gdi::ClientToScreen(hwnd, &mut origin);
+            let probe = POINT {
+                x: (wr.left + wr.right) / 2 - origin.x,
+                y: (wr.top + wr.bottom) / 2 - origin.y,
+            };
+            assert_eq!(
+                wm::RealChildWindowFromPoint(hwnd, probe),
+                app.ui.logs_edit,
+                "the dark backdrop is above the log text"
+            );
+
+            wm::ShowWindow(hwnd, wm::SW_HIDE);
             wm::DestroyWindow(hwnd);
         }
     }

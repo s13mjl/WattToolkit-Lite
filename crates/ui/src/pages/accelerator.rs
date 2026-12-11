@@ -103,6 +103,10 @@ pub unsafe fn build(app: &mut App) {
         Rect::default(),
         app.fonts.log,
     );
+    // The backdrop and the text share one rectangle, so the stacking has to be
+    // stated instead of inherited from creation order: with the static on top the
+    // panel is a solid black block and none of the log text is visible.
+    win32::place_under(app.ui.logs_bg, app.ui.logs_edit);
 
     app.ui.traffic_up = crate::pages::left_label(
         h,
