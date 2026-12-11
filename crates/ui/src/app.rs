@@ -439,6 +439,19 @@ impl App {
         );
     }
 
+    /// A row's check box was clicked (`controls::WM_APP_TREE_BOX`): the tree hands
+    /// the click here instead of handling it, so that it never selects the row.
+    pub unsafe fn on_tree_box(&mut self, tree: HWND, item: isize) {
+        let Some(on) = controls::tree_check(tree, item) else {
+            return;
+        };
+        if tree == self.ui.platform_tree {
+            pages::accelerator::on_platform_check(self, item, !on);
+        } else if tree == self.ui.services_tree {
+            pages::accelerator::on_service_check(self, item, !on);
+        }
+    }
+
     /// `WM_DRAWITEM`: the traffic chart paints itself.
     pub unsafe fn on_draw_item(&mut self, lparam: LPARAM) -> LRESULT {
         let item = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
@@ -893,6 +906,12 @@ mod layout_tests {
         }
         if msg == wm::WM_DRAWITEM {
             return with_app(|app| app.on_draw_item(lparam)).unwrap_or(0);
+        }
+        if msg == crate::win32::controls::WM_APP_TREE_BOX {
+            // The tree hands its clicks to the parent, so the harness has to do
+            // what the real window procedure does with them.
+            with_app(|app| app.on_tree_box(wparam as HWND, lparam as isize));
+            return 0;
         }
         if msg == wm::WM_NOTIFY {
             record_notification(lparam);
@@ -1727,7 +1746,7 @@ mod layout_tests {
             );
             assert!(!controls::tree_has_selection(tree));
             let after = group_on();
-            assert_eq!(after, before, "a click the model is not told about must not move it");
+            assert_eq!(after, !before, "the click on the box has to reach the model");
 
             // 2. The label. Pressing the text of a row is the other half of the
             // report: it must not leave the row looking picked either.
@@ -1819,9 +1838,17 @@ mod layout_tests {
                 wm::GWL_STYLE,
                 style | Controls::TVS_SHOWSELALWAYS as i32,
             );
+            // A leaf, not a group row: a group's box switches every row below it,
+            // so only a leaf's box is the single box this test is about.
+            let (leaf, lo, hi, y) = app
+                .platform_leaves
+                .values()
+                .find_map(|item| {
+                    part_span(tree, *item, Controls::TVHT_ONITEMSTATEICON)
+                        .map(|(lo, hi, y)| (*item, lo, hi, y))
+                })
+                .expect("no leaf row on screen");
             let group = app.platform_groups[&app.groups[0].name];
-            let (lo, hi, y) = part_span(tree, group, Controls::TVHT_ONITEMSTATEICON)
-                .unwrap_or_else(|| panic!("no check box on the row of {group:#x}"));
             // One throwaway click first: the control adds its scroll bars on the
             // first click and that alone changes the client area.
             click_and_pump(tree, 600, 560);
@@ -1851,7 +1878,10 @@ mod layout_tests {
                 "clearing the selection has to take the highlight away"
             );
 
-            let box_before = controls::tree_check(tree, group);
+            let box_before = controls::tree_check(tree, leaf);
+            // The tree hands the click to the parent, which finds the app where the
+            // real window procedure does.
+            crate::APP.with(|cell| *cell.borrow_mut() = Some(Box::new(app)));
             crate::note_tree_input(tree);
             click_and_pump(tree, (lo + hi) / 2, y);
             win32::update_window(tree);
@@ -1862,27 +1892,35 @@ mod layout_tests {
                 "the client area of the tree changed size on a click"
             );
             assert_ne!(
-                controls::tree_check(tree, group),
+                controls::tree_check(tree, leaf),
                 box_before,
                 "the click has to land on the box"
             );
+            // A box is a small glyph; the highlight the user reports is a band
+            // across the label. The longest run of changed pixels tells them
+            // apart, and the group and container rows above may change their box
+            // (they show the aggregate), which is why the area is not fixed.
             let w = plain.0;
-            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, -1, -1);
+            let mut changed = 0;
+            let mut longest = 0;
             for row in 0..plain.1 {
+                let mut run = 0;
                 for x in 0..w {
                     let i = ((row * w + x) * 4) as usize;
                     if plain.2[i..i + 4] != after.2[i..i + 4] {
-                        x0 = x0.min(x);
-                        y0 = y0.min(row);
-                        x1 = x1.max(x);
-                        y1 = y1.max(row);
+                        run += 1;
+                        changed += 1;
+                        longest = longest.max(run);
+                    } else {
+                        run = 0;
                     }
                 }
             }
             assert!(
-                x0 >= lo - 2 && x1 <= hi + 2 && y0 >= y - 10 && y1 <= y + 10,
-                "the click painted outside the box: {x0},{y0}..{x1},{y1} \
-                 against box {lo}..{hi} at y={y}"
+                longest <= hi - lo + 8,
+                "the click painted a {longest} px wide band ({changed} px changed); \
+                 the box is only {} px wide",
+                hi - lo
             );
             wm::DestroyWindow(hwnd);
         }

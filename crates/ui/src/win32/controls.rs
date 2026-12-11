@@ -72,9 +72,48 @@ pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool)
     tree
 }
 
-/// Private message to the tree's own procedure: clear the selection again, once
-/// the click that needed it has been fully handled.
-const WM_APP_CLEAR_ROW: u32 = wm::WM_APP + 21;
+/// To the parent: a row's check box was clicked. `wparam` is the tree, `lparam`
+/// the row; the app moves the model and the control follows.
+pub const WM_APP_TREE_BOX: u32 = wm::WM_APP + 22;
+
+/// Act on a click the way the tree would, without letting it select anything.
+///
+/// The control selects the row a mouse button lands on, and paints that selection
+/// across the label. That is the whole complaint: every row here is a check box,
+/// so a selected row says nothing - and clearing the selection afterwards does not
+/// remove the paint on every version. The click is therefore handled here: the box
+/// toggles, the expand glyph opens the row, the label does nothing.
+unsafe fn handle_click(hwnd: HWND, lparam: LPARAM) {
+    let x = (lparam & 0xffff) as i32;
+    let y = ((lparam >> 16) & 0xffff) as i32;
+    let mut hit: Controls::TVHITTESTINFO = std::mem::zeroed();
+    hit.pt = windows_sys::Win32::Foundation::POINT { x, y };
+    wm::SendMessageW(hwnd, Controls::TVM_HITTEST, 0, &mut hit as *mut _ as LPARAM);
+    if hit.hItem == 0 {
+        return;
+    }
+    if hit.flags & Controls::TVHT_ONITEMSTATEICON != 0 {
+        // The box: the model is the app's, so this goes to the parent. The click
+        // is real input, which is what lets the app tell it from its own writes.
+        crate::note_tree_input(hwnd);
+        wm::PostMessageW(
+            wm::GetParent(hwnd),
+            WM_APP_TREE_BOX,
+            hwnd as usize,
+            hit.hItem as LPARAM,
+        );
+        return;
+    }
+    if hit.flags & Controls::TVHT_ONITEMBUTTON != 0 {
+        let action = if tree_expanded(hwnd, hit.hItem) {
+            Controls::TVE_COLLAPSE
+        } else {
+            Controls::TVE_EXPAND
+        };
+        let _g = suppress();
+        wm::SendMessageW(hwnd, Controls::TVM_EXPAND, action as usize, hit.hItem);
+    }
+}
 
 /// Window procedure in front of the tree's own: run the control's handler, then
 /// clear the selection a mouse message made.
@@ -93,24 +132,24 @@ unsafe extern "system" fn check_row_proc(
     let Some(prev) = prev else {
         return wm::DefWindowProcW(hwnd, msg, wparam, lparam);
     };
-    let result = wm::CallWindowProcW(prev, hwnd, msg, wparam, lparam);
     match msg {
-        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => {
+        // The mouse never reaches the control: a click here is a check box, an
+        // expand glyph or nothing, and none of those is a selection.
+        wm::WM_LBUTTONDOWN => {
+            handle_click(hwnd, lparam);
             tree_clear_selection(hwnd);
-            // The control can set the selection again while it finishes this same
-            // click - the check box toggle and the default item handling both run
-            // inside it - so the clear is repeated once the control is out of the
-            // way. A paint is only generated when the queue is empty, so this
-            // still happens before the row is drawn.
-            wm::PostMessageW(hwnd, WM_APP_CLEAR_ROW, 0, 0);
+            return 0;
         }
-        WM_APP_CLEAR_ROW => tree_clear_selection(hwnd),
+        wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => {
+            tree_clear_selection(hwnd);
+            return 0;
+        }
         wm::WM_NCDESTROY => {
             TREE_PROCS.with(|list| list.borrow_mut().retain(|(h, _)| *h != hwnd as usize));
         }
         _ => {}
     }
-    result
+    wm::CallWindowProcW(prev, hwnd, msg, wparam, lparam)
 }
 
 /// Drop the row highlight the control paints on every click. The check box is the

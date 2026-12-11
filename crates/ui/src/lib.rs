@@ -237,6 +237,10 @@ unsafe extern "system" fn main_proc(
             with_app(|app| app.on_notify(lparam)).unwrap_or(0)
         }
         wm::WM_DRAWITEM => with_app(|app| unsafe { app.on_draw_item(lparam) }).unwrap_or(0),
+        win32::controls::WM_APP_TREE_BOX => {
+            with_app(|app| unsafe { app.on_tree_box(wparam as HWND, lparam as isize) });
+            0
+        }
         wm::WM_CTLCOLORSTATIC => ctl_color_static(wparam, lparam),
         wm::WM_CTLCOLOREDIT => ctl_color_edit(wparam),
         wm::WM_CLOSE => {
