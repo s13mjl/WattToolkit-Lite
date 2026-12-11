@@ -1448,4 +1448,55 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
+    /// The page background is owner-drawn too: hand it a real DRAWITEMSTRUCT and
+    /// check that the rectangle ends up in the page colour the labels use.
+    #[test]
+    fn the_page_background_paints_its_colour() {
+        use windows_sys::Win32::Graphics::Gdi;
+        use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                400,
+                300,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, Vec::new());
+            app.build_ui();
+
+            let screen = Gdi::GetDC(std::ptr::null_mut());
+            let mem = Gdi::CreateCompatibleDC(screen);
+            let bitmap = Gdi::CreateCompatibleBitmap(screen, 100, 100);
+            let old = Gdi::SelectObject(mem, bitmap as Gdi::HGDIOBJ);
+            let mut item: DRAWITEMSTRUCT = std::mem::zeroed();
+            item.CtlID = ids::PAGE_BG as u32;
+            item.hDC = mem;
+            item.rcItem = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 100,
+            };
+            let handled = app.on_draw_item(&item as *const _ as LPARAM);
+            let pixel = Gdi::GetPixel(mem, 50, 50) as u32 & 0x00FF_FFFF;
+            Gdi::SelectObject(mem, old);
+            Gdi::DeleteObject(bitmap as Gdi::HGDIOBJ);
+            Gdi::DeleteDC(mem);
+            Gdi::ReleaseDC(std::ptr::null_mut(), screen);
+            assert_eq!(handled, 1, "the page background is an owner-drawn control");
+            assert_eq!(pixel, win32::rgb(249, 249, 249), "page colour");
+            wm::DestroyWindow(hwnd);
+        }
+    }
 }
