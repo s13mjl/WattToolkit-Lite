@@ -859,10 +859,11 @@ mod layout_tests {
                     }
                 }
             }
-            // Z-order: the owner-drawn page background covers the whole page
-            // area, so anything that overlaps it has to be drawn above it (a
-            // control behind it is on screen but invisible) and the tabs have to
-            // stay behind it. This is the check that catches "the page is blank".
+            // Z-order: the page background and the three tab strips are the paper
+            // the pages are drawn on, so every other control that overlaps one of
+            // them has to be drawn above it - a control behind the paper is on
+            // screen but invisible, which is what a blank page looks like. The
+            // background itself has to stay above the tabs.
             let mut ranks: std::collections::HashMap<isize, usize> =
                 std::collections::HashMap::new();
             let mut h = wm::GetWindow(app.hwnd, wm::GW_CHILD);
@@ -872,40 +873,47 @@ mod layout_tests {
                 h = wm::GetWindow(h, wm::GW_HWNDNEXT);
                 rank += 1;
             }
-            if let Some(&bg_rank) = ranks.get(&(app.ui.page_bg as isize)) {
-                let mut bg_rect: RECT = std::mem::zeroed();
-                wm::GetWindowRect(app.ui.page_bg, &mut bg_rect);
-                let bg = win32::Rect::new(
-                    bg_rect.left - origin.x,
-                    bg_rect.top - origin.y,
-                    bg_rect.right - bg_rect.left,
-                    bg_rect.bottom - bg_rect.top,
-                );
+            let paper: [(&str, HWND); 4] = [
+                ("page_bg", app.ui.page_bg),
+                ("main_tabs", app.ui.main_tabs),
+                ("acc_tabs", app.ui.acc_tabs),
+                ("settings_tabs", app.ui.settings_tabs),
+            ];
+            let rect_of = |hwnd: HWND| {
+                let mut rc: RECT = std::mem::zeroed();
+                wm::GetWindowRect(hwnd, &mut rc);
+                win32::Rect::new(
+                    rc.left - origin.x,
+                    rc.top - origin.y,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                )
+            };
+            for (paper_name, paper_hwnd) in paper {
+                let Some(&paper_rank) = ranks.get(&(paper_hwnd as isize)) else {
+                    continue;
+                };
+                let p = rect_of(paper_hwnd);
                 for (name, hwnd) in app.ui.named_controls() {
+                    if hwnd.is_null() || paper.iter().any(|(n, _)| *n == name) {
+                        continue;
+                    }
                     let Some(&r) = ranks.get(&(hwnd as isize)) else {
                         continue;
                     };
-                    if name == "page_bg" {
-                        continue;
+                    let c = rect_of(hwnd);
+                    let overlap_w = (c.right().min(p.right()) - c.x.max(p.x)).max(0);
+                    let overlap_h = (c.bottom().min(p.bottom()) - c.y.max(p.y)).max(0);
+                    if overlap_w > 0 && overlap_h > 0 && r > paper_rank {
+                        out.push(format!("{name} is drawn behind {paper_name}"));
                     }
-                    if matches!(name, "main_tabs" | "acc_tabs" | "settings_tabs") {
-                        if bg_rank > r {
-                            out.push(format!("the page background is below {name}"));
-                        }
-                        continue;
-                    }
-                    let mut rc: RECT = std::mem::zeroed();
-                    wm::GetWindowRect(hwnd, &mut rc);
-                    let c = win32::Rect::new(
-                        rc.left - origin.x,
-                        rc.top - origin.y,
-                        rc.right - rc.left,
-                        rc.bottom - rc.top,
-                    );
-                    let overlap_w = (c.right().min(bg.right()) - c.x.max(bg.x)).max(0);
-                    let overlap_h = (c.bottom().min(bg.bottom()) - c.y.max(bg.y)).max(0);
-                    if overlap_w > 0 && overlap_h > 0 && r > bg_rank {
-                        out.push(format!("{name} is drawn behind the page background"));
+                    // The page background must cover the tab bodies, not the
+                    // other way round.
+                    if paper_name == "page_bg"
+                        && matches!(name, "main_tabs" | "acc_tabs" | "settings_tabs")
+                        && paper_rank > r
+                    {
+                        out.push(format!("the page background is below {name}"));
                     }
                 }
             }
