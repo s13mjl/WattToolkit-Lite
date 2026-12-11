@@ -884,6 +884,11 @@ mod layout_tests {
         if msg == wm::WM_DRAWITEM {
             return with_app(|app| app.on_draw_item(lparam)).unwrap_or(0);
         }
+        if msg == wm::WM_NOTIFY {
+            // The network-test list asks for its row colours through this
+            // notification, so the snapshot shows them only if it is answered.
+            return with_app(|app| app.on_notify(lparam)).unwrap_or(0);
+        }
         wm::DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
@@ -1963,6 +1968,29 @@ mod layout_tests {
             assert_eq!(win32::text(app.ui.logs_edit).trim_end(), "x");
             app.on_command(ids::LOGS_CLEAR as usize, 0);
             assert_eq!(win32::text(app.ui.logs_edit), "(空)", "clear reached the panel");
+
+            // The About links: a single click (STN_CLICKED) queues the shell open of
+            // that URL, and the notification code rides in the high word of the same
+            // `wparam` as the control id.
+            for (id, expected) in [
+                (ids::ABOUT_UPSTREAM, pages::settings::UPSTREAM_REPO_URL),
+                (ids::ABOUT_SECONDARY, pages::settings::SECONDARY_REPO_URL),
+            ] {
+                let wparam = |code: u32| (id as usize) | ((code as usize) << 16);
+                app.actions.clear();
+                app.on_command(wparam(wm::STN_CLICKED), 0);
+                match app.actions.pop() {
+                    Some(Action::ShellOpen(url)) => assert_eq!(url, expected),
+                    _ => panic!("no shell-open action for control {id}"),
+                }
+                // The second press of a double-click must not open it twice.
+                app.on_command(wparam(wm::STN_DBLCLK), 0);
+                assert!(
+                    app.actions.is_empty(),
+                    "STN_DBLCLK is ignored (id {id}, {} actions left)",
+                    app.actions.len()
+                );
+            }
             wm::DestroyWindow(hwnd);
         }
     }
@@ -2298,6 +2326,32 @@ mod layout_tests {
                 s.note_domain("avatars.steamstatic.com", 3_144_576);
                 s.note_domain("api.github.com", 44_110);
             });
+            // The network test's green/orange/red rows come from the list's
+            // NM_CUSTOMDRAW notification, so they have to be in the picture too.
+            with_app(|a| {
+                use wtlite_core::nettest::{TestColor, TestResult};
+                a.net_results = vec![
+                    TestResult {
+                        name: "NAT 类型".into(),
+                        detail: "NAT1 (Full Cone)".into(),
+                        color: TestColor::Green,
+                        latency_ms: Some(12),
+                    },
+                    TestResult {
+                        name: "阿里 DoH".into(),
+                        detail: "43 ms".into(),
+                        color: TestColor::Orange,
+                        latency_ms: Some(43),
+                    },
+                    TestResult {
+                        name: "Google DoH".into(),
+                        detail: "超时".into(),
+                        color: TestColor::Red,
+                        latency_ms: None,
+                    },
+                ];
+                pages::accelerator::refresh_nettest(a);
+            });
 
             let cases: [(&str, MainTab, AccTab, SettingsTab); 9] = [
                 ("platform", MainTab::Accelerator, AccTab::Platform, SettingsTab::General),
@@ -2344,6 +2398,9 @@ mod layout_tests {
                                 // What a tab change does: paint the tree it is about
                                 // to show, then apply the model's check images.
                                 a.refresh_active_acc_page();
+                            }
+                            AccTab::NetTest => {
+                                pages::accelerator::refresh_nettest(a);
                             }
                             _ => {}
                         }
