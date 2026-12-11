@@ -320,8 +320,15 @@ pub fn flow_line(label: &str, total_bytes: u64, rate: f64) -> String {
     )
 }
 
+/// Port text from a dialog field. Anything unusable keeps the value the dialog
+/// was opened with: empty, not a number, out of range, or `0` - a zero port
+/// makes the listener bind an ephemeral port while the system proxy is told to
+/// use port 0, which breaks every request until the setting is fixed.
 pub fn parse_port(text: &str, fallback: u16) -> u16 {
-    text.trim().parse::<u16>().unwrap_or(fallback)
+    match text.trim().parse::<u16>() {
+        Ok(port) if port > 0 => port,
+        _ => fallback,
+    }
 }
 
 pub fn mode_index(mode: ProxyMode) -> i32 {
@@ -514,6 +521,9 @@ mod tests {
         assert_eq!(parse_port("26561", 1), 26561);
         assert_eq!(parse_port("", 1234), 1234);
         assert_eq!(parse_port("abc", 1234), 1234);
+        // Out of range for u16, and zero, which is not a usable proxy port.
+        assert_eq!(parse_port("65536", 1234), 1234);
+        assert_eq!(parse_port("0", 1234), 1234);
     }
 
     #[test]
