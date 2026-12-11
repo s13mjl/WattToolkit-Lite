@@ -52,8 +52,9 @@ pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool)
     )
 }
 
-/// Insert a node. `checked` = None renders no checkbox (containers/group headers
-/// in the flat services tree); Some(true/false) renders a checkbox.
+/// Insert a node with its check state. Every row of the tree gets a check box -
+/// `TVS_CHECKBOXES` gives each item a state image whether the caller asks for one
+/// or not - so the state is always stated instead of left to the control.
 ///
 /// Expansion is a separate step (`tree_expand`) taken after the item's children
 /// exist: an item that still has no children cannot be expanded, so asking for
@@ -62,7 +63,7 @@ pub unsafe fn tree_insert(
     hwnd: HWND,
     parent_item: Controls::HTREEITEM,
     text: &str,
-    checked: Option<bool>,
+    checked: bool,
 ) -> Controls::HTREEITEM {
     let _g = suppress();
     let text_w = wide(text);
@@ -70,10 +71,7 @@ pub unsafe fn tree_insert(
     item.mask = Controls::TVIF_TEXT | Controls::TVIF_STATE;
     item.pszText = text_w.as_ptr() as windows_sys::core::PWSTR;
     item.cchTextMax = text_w.len() as i32;
-    item.state = match checked {
-        Some(on) => state_image(if on { 2 } else { 1 }),
-        None => 0,
-    };
+    item.state = state_image(if checked { 2 } else { 1 });
     item.stateMask = Controls::TVIS_STATEIMAGEMASK;
 
     let mut ins: Controls::TVINSERTSTRUCTW = std::mem::zeroed();

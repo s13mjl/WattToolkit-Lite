@@ -14,6 +14,10 @@ use crate::{ids, state, App};
 #[derive(Clone, Debug)]
 pub enum NodeRef {
     Group(String),
+    /// A container project (a row with leaves under it). Its box is the "all of
+    /// these" switch, because the tree gives every row a check box whether the
+    /// model asked for one or not.
+    Container(String),
     Leaf(String),
 }
 
@@ -150,7 +154,7 @@ pub unsafe fn rebuild_platform(app: &mut App) {
     for g in &app.groups {
         let label = format!("{} ({} 项)", g.name, state::count_group_leaves(g));
         let group_item =
-            controls::tree_insert(tree, TVI_ROOT, &label, Some(state::group_enabled(g)));
+            controls::tree_insert(tree, TVI_ROOT, &label, state::group_enabled(g));
         if group_item == 0 {
             continue;
         }
@@ -190,7 +194,7 @@ unsafe fn insert_project(
             tree,
             parent,
             &label,
-            Some(p.three_state_enable == Some(true)),
+            p.three_state_enable == Some(true),
         );
         if item != 0 {
             nodes.insert(item, NodeRef::Leaf(p.id.clone()));
@@ -198,7 +202,15 @@ unsafe fn insert_project(
         }
     } else {
         let label = format!("{} ({} 项)", p.name, state::count_project_leaves(p));
-        let item = controls::tree_insert(tree, parent, &label, None);
+        let item = controls::tree_insert(
+            tree,
+            parent,
+            &label,
+            state::container_enabled(p),
+        );
+        if item != 0 {
+            nodes.insert(item, NodeRef::Container(p.id.clone()));
+        }
         for c in &p.items {
             insert_project(tree, item, c, nodes, leaves);
         }
@@ -214,11 +226,20 @@ pub unsafe fn rebuild_services(app: &mut App) {
     }
     controls::tree_clear(tree);
     app.services_leaves.clear();
+    app.service_groups.clear();
     for g in &app.groups {
-        let group_item = controls::tree_insert(tree, TVI_ROOT, &g.name, None);
+        // A group row carries a box like every other row, so it is the "all of
+        // this group" switch (`state::group_enabled`), not decoration.
+        let group_item = controls::tree_insert(
+            tree,
+            TVI_ROOT,
+            &g.name,
+            state::group_enabled(g),
+        );
         if group_item == 0 {
             continue;
         }
+        app.service_groups.insert(g.name.clone(), group_item);
         for p in &g.items {
             insert_service_leaves(tree, group_item, p, &mut app.services_leaves);
         }
@@ -239,7 +260,7 @@ unsafe fn insert_service_leaves(
             tree,
             parent,
             &p.name,
-            Some(p.three_state_enable == Some(true)),
+            p.three_state_enable == Some(true),
         );
         if item != 0 {
             leaves.insert(p.id.clone(), item);
@@ -263,9 +284,26 @@ pub unsafe fn sync_checks(app: &mut App) {
             controls::tree_set_check(app.ui.platform_tree, *item, state::group_enabled(g));
         }
     }
-    for (id, item) in &app.services_leaves {
+    // Container rows: every row of a check-box tree shows a box, so the box has
+    // to say something. "All leaves below are on" is the only state it can show.
+    for (item, node) in &app.platform_nodes {
+        if let NodeRef::Container(id) = node {
+            if let Some(p) = state::project(&app.groups, id) {
+                controls::tree_set_check(
+                    app.ui.platform_tree,
+                    *item,
+                    state::container_enabled(p),
+                );
+            }
+        }
+    }    for (id, item) in &app.services_leaves {
         if let Some(on) = states.get(id) {
             controls::tree_set_check(app.ui.services_tree, *item, *on);
+        }
+    }
+    for g in &app.groups {
+        if let Some(item) = app.service_groups.get(&g.name) {
+            controls::tree_set_check(app.ui.services_tree, *item, state::group_enabled(g));
         }
     }
 }
@@ -307,6 +345,21 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
                 commit(app);
             }
         }
+        NodeRef::Container(id) => {
+            let model = state::project(&app.groups, &id).map(state::container_enabled);
+            if model == Some(ctrl) {
+                return;
+            }
+            if !clicked && !app.trees_ready {
+                if let Some(on) = model {
+                    controls::tree_set_check(app.ui.platform_tree, item, on);
+                }
+                return;
+            }
+            if state::set_container(&mut app.groups, &id, ctrl) {
+                commit(app);
+            }
+        }
         NodeRef::Leaf(id) => {
             let model = state::leaf_states(&app.groups).get(&id).copied();
             if model == Some(ctrl) {
@@ -327,14 +380,41 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
 
 pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM) {
     let clicked = crate::take_tree_click(app.ui.services_tree);
+    let Some(ctrl) = controls::tree_check(app.ui.services_tree, item) else {
+        return;
+    };
+    // Group rows carry a box too; it switches the whole group, exactly like the
+    // platform tree's group row.
+    if let Some((name, _)) = app
+        .service_groups
+        .iter()
+        .find(|(_, h)| **h == item)
+        .map(|(name, h)| (name.clone(), *h))
+    {
+        let model = app
+            .groups
+            .iter()
+            .find(|g| g.name == name)
+            .map(state::group_enabled);
+        if model == Some(ctrl) {
+            return;
+        }
+        if !clicked && !app.trees_ready {
+            if let Some(on) = model {
+                controls::tree_set_check(app.ui.services_tree, item, on);
+            }
+            return;
+        }
+        if state::set_group(&mut app.groups, &name, ctrl) {
+            commit(app);
+        }
+        return;
+    }
     let Some(id) = app
         .services_leaves
         .iter()
         .find_map(|(id, h)| (*h == item).then(|| id.clone()))
     else {
-        return;
-    };
-    let Some(ctrl) = controls::tree_check(app.ui.services_tree, item) else {
         return;
     };
     let model = state::leaf_states(&app.groups).get(&id).copied();

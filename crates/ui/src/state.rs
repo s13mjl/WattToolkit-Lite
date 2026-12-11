@@ -34,11 +34,37 @@ pub fn count_group_leaves(g: &AccelerateProjectGroup) -> usize {
     g.items.iter().map(count_project_leaves).sum()
 }
 
+/// The project (leaf or container) with this id anywhere in the tree.
+pub fn project<'a>(
+    groups: &'a [AccelerateProjectGroup],
+    id: &str,
+) -> Option<&'a AccelerateProject> {
+    fn walk<'a>(p: &'a AccelerateProject, id: &str) -> Option<&'a AccelerateProject> {
+        if p.id == id {
+            return Some(p);
+        }
+        p.items.iter().find_map(|c| walk(c, id))
+    }
+    groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .find_map(|p| walk(p, id))
+}
+
 pub fn group_enabled(g: &AccelerateProjectGroup) -> bool {
     let (on, total) = g.items.iter().fold((0, 0), |(on, total), p| {
         let (o, t) = project_counts(p);
         (on + o, total + t)
     });
+    total > 0 && on == total
+}
+
+/// A container row has one check box too (the tree control gives every row one),
+/// so its box means the same thing a group's box means: every leaf below it is
+/// enabled. A partly enabled container therefore shows an empty box, and ticking
+/// it enables everything below.
+pub fn container_enabled(p: &AccelerateProject) -> bool {
+    let (on, total) = project_counts(p);
     total > 0 && on == total
 }
 
@@ -162,7 +188,6 @@ pub fn set_group(groups: &mut [AccelerateProjectGroup], name: &str, on: bool) ->
     true
 }
 
-#[allow(dead_code)]
 pub fn set_container(groups: &mut [AccelerateProjectGroup], container_id: &str, on: bool) -> bool {
     fn find_and_set(p: &mut AccelerateProject, id: &str, on: bool) -> bool {
         if p.id == id {
@@ -465,6 +490,15 @@ mod tests {
         assert_eq!(enabled_ids(&gs), vec!["a", "c"]);
         assert!(set_container(&mut gs, "p1", true));
         assert!(group_enabled(&gs[0]));
+        // A container's box means "everything below is on", so a partly enabled
+        // container shows an empty box and ticking it turns the rest on.
+        assert!(container_enabled(project(&gs, "p1").expect("p1")));
+        assert!(set_container(&mut gs, "p1", false));
+        assert!(!container_enabled(project(&gs, "p1").expect("p1")));
+        assert_eq!(enabled_ids(&gs), vec!["c"]);
+        assert!(project(&gs, "missing").is_none());
+        // A container is found below the top level too.
+        assert_eq!(project(&gs, "a").map(|p| p.id.as_str()), Some("a"));
     }
 
     #[test]

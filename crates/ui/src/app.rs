@@ -75,6 +75,9 @@ pub struct App {
     pub platform_groups: HashMap<String, isize>,
     pub platform_leaves: HashMap<String, isize>,
     pub services_leaves: HashMap<String, isize>,
+    /// The services tree's group rows, so their check boxes can switch a whole
+    /// group instead of doing nothing.
+    pub service_groups: HashMap<String, isize>,
     pub actions: Vec<Action>,
     /// Last text written to the status bar, so the clock only repaints when a
     /// second actually ticks over.
@@ -148,6 +151,7 @@ impl App {
             platform_groups: HashMap::new(),
             platform_leaves: HashMap::new(),
             services_leaves: HashMap::new(),
+            service_groups: HashMap::new(),
             actions: Vec::new(),
             status_clock: String::new(),
         })
@@ -765,6 +769,7 @@ impl App {
             platform_groups: HashMap::new(),
             platform_leaves: HashMap::new(),
             services_leaves: HashMap::new(),
+            service_groups: HashMap::new(),
             actions: Vec::new(),
             status_clock: String::new(),
         }
@@ -1091,6 +1096,83 @@ mod layout_tests {
                 controls::tree_check(app.ui.platform_tree, item),
                 Some(false),
                 "the control follows the model"
+            );
+
+            // Every row of a check-box tree shows a check box, containers
+            // included, so the container rows have to state the model too -
+            // otherwise the box is a switch that does nothing.
+            let containers: Vec<isize> = app
+                .platform_nodes
+                .iter()
+                .filter(|(_, node)| matches!(node, NodeRef::Container(_)))
+                .map(|(item, _)| *item)
+                .collect();
+            assert!(!containers.is_empty(), "the manifest has containers");
+            for item in &containers {
+                let Some(NodeRef::Container(id)) = app.platform_nodes.get(item) else {
+                    unreachable!("filtered to containers")
+                };
+                let p = state::project(&app.groups, id).expect("the container exists");
+                assert_eq!(
+                    controls::tree_check(app.ui.platform_tree, *item),
+                    Some(state::container_enabled(p)),
+                    "container check image for {id}"
+                );
+            }
+            // Ticking a container's box switches every leaf below it, and the
+            // leaves the model just changed are what the control ends up showing.
+            let container = containers[0];
+            crate::note_mouse_down(app.ui.platform_tree);
+            controls::tree_set_check(app.ui.platform_tree, container, true);
+            pages::accelerator::on_platform_check(&mut app, container);
+            let container_id = match app.platform_nodes.get(&container) {
+                Some(NodeRef::Container(id)) => id.clone(),
+                other => panic!("expected a container, got {other:?}"),
+            };
+            let enabled = state::enabled_ids(&app.groups);
+            let below: Vec<String> = app
+                .groups
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .find(|p| p.id == container_id)
+                .map(|p| p.enabled_ids())
+                .unwrap_or_default();
+            assert!(!below.is_empty(), "the container has leaves");
+            for leaf in &below {
+                assert!(
+                    enabled.contains(leaf),
+                    "ticking {container_id} enabled {leaf}"
+                );
+            }
+
+            // The services tree's group row is the same switch.
+            let (group_name, group_item) = app
+                .service_groups
+                .iter()
+                .next()
+                .map(|(name, item)| (name.clone(), *item))
+                .expect("a services group");
+            crate::note_mouse_down(app.ui.services_tree);
+            controls::tree_set_check(app.ui.services_tree, group_item, true);
+            pages::accelerator::on_service_check(&mut app, group_item);
+            let enabled = state::enabled_ids(&app.groups);
+            let in_group: Vec<String> = app
+                .groups
+                .iter()
+                .find(|g| g.name == group_name)
+                .map(|g| g.items.iter().flat_map(|p| p.enabled_ids()).collect())
+                .unwrap_or_default();
+            assert!(!in_group.is_empty(), "the group has leaves");
+            for leaf in &in_group {
+                assert!(
+                    enabled.contains(leaf),
+                    "ticking {group_name} enabled {leaf}"
+                );
+            }
+            assert_eq!(
+                controls::tree_check(app.ui.services_tree, group_item),
+                Some(true),
+                "the group row shows what it switched"
             );
             wm::DestroyWindow(hwnd);
         }
