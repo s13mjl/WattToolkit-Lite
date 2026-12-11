@@ -1171,4 +1171,78 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
+    /// The log panel and the traffic page have to show what they are handed: the
+    /// newest 1000 log lines, the two flow totals, the byte total and one row per
+    /// domain that is updated in place when only its count moves.
+    #[test]
+    fn the_log_panel_and_the_traffic_page_show_their_data() {
+        use wtlite_core::proxy::FlowType;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            app.main_tab = MainTab::Accelerator;
+
+            app.acc_tab = AccTab::Logs;
+            app.layout();
+            for i in 0..(crate::state::LOG_LINES + 205) {
+                app.push_log(format!("line {i}"));
+            }
+            pages::accelerator::refresh_logs(&mut app);
+            let text = win32::text(app.ui.logs_edit);
+            assert_eq!(text.lines().count(), crate::state::LOG_LINES, "line window");
+            assert!(text.starts_with("line 1204"), "newest first");
+
+            app.acc_tab = AccTab::Traffic;
+            app.layout();
+            let now = Instant::now();
+            {
+                let stats = app.proxy.stats();
+                let mut s = stats.lock().unwrap();
+                s.on_flow(FlowType::Read, 2048, now);
+                s.on_flow(FlowType::Write, 4096, now);
+                s.note_domain("store.steampowered.com", 2048);
+                s.note_domain("store.steampowered.com", 4096);
+            }
+            pages::accelerator::refresh_traffic(&mut app);
+            let up = win32::text(app.ui.traffic_up);
+            assert!(up.starts_with("上行流量: 2.00 KB"), "{up}");
+            assert!(win32::text(app.ui.traffic_down).starts_with("下行流量: 4.00 KB"));
+            assert!(win32::text(app.ui.traffic_total).contains("6144"));
+            assert_eq!(controls::list_count(app.ui.traffic_list), 1, "one domain row");
+
+            {
+                let stats = app.proxy.stats();
+                let mut s = stats.lock().unwrap();
+                s.on_flow(FlowType::Read, 1024, Instant::now());
+                s.note_domain("store.steampowered.com", 1024);
+            }
+            pages::accelerator::refresh_traffic(&mut app);
+            assert_eq!(
+                controls::list_count(app.ui.traffic_list),
+                1,
+                "the same domain stays one row"
+            );
+            let up = win32::text(app.ui.traffic_up);
+            assert!(up.starts_with("上行流量: 3.00 KB"), "{up}");
+            wm::DestroyWindow(hwnd);
+        }
+    }
 }
