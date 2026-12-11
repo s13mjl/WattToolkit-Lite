@@ -1608,39 +1608,78 @@ mod layout_tests {
                 Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
             );
             let client = win32::client_rect(hwnd);
-            let src = Gdi::GetDC(hwnd);
-            let mem = Gdi::CreateCompatibleDC(src);
-            let bmp = Gdi::CreateCompatibleBitmap(src, client.w, client.h);
-            let old = Gdi::SelectObject(mem, bmp as Gdi::HGDIOBJ);
-            Gdi::BitBlt(mem, 0, 0, client.w, client.h, src, 0, 0, Gdi::SRCCOPY);
-            let mut bmi: Gdi::BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<Gdi::BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = client.w;
-            bmi.bmiHeader.biHeight = -client.h;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            let mut buf = vec![0u8; (client.w * client.h * 4) as usize];
-            let lines = Gdi::GetDIBits(
-                mem,
-                bmp,
-                0,
-                client.h as u32,
-                buf.as_mut_ptr() as *mut core::ffi::c_void,
-                &mut bmi,
-                Gdi::DIB_RGB_COLORS,
-            );
-            Gdi::SelectObject(mem, old);
-            Gdi::DeleteObject(bmp as Gdi::HGDIOBJ);
-            Gdi::DeleteDC(mem);
-            Gdi::ReleaseDC(hwnd, src);
+            let cases: [(&str, MainTab, AccTab, SettingsTab); 9] = [
+                ("platform", MainTab::Accelerator, AccTab::Platform, SettingsTab::General),
+                ("services", MainTab::Accelerator, AccTab::Services, SettingsTab::General),
+                ("scripts", MainTab::Accelerator, AccTab::Scripts, SettingsTab::General),
+                ("logs", MainTab::Accelerator, AccTab::Logs, SettingsTab::General),
+                ("traffic", MainTab::Accelerator, AccTab::Traffic, SettingsTab::General),
+                ("nettest", MainTab::Accelerator, AccTab::NetTest, SettingsTab::General),
+                ("general", MainTab::Settings, AccTab::Platform, SettingsTab::General),
+                ("accelerate", MainTab::Settings, AccTab::Platform, SettingsTab::Accelerate),
+                ("about", MainTab::Settings, AccTab::Platform, SettingsTab::About),
+            ];
+            for (name, main, acc, set) in cases {
+                app.main_tab = main;
+                app.acc_tab = acc;
+                app.settings_tab = set;
+                app.layout();
+                controls::tabs_set_sel(
+                    app.ui.main_tabs,
+                    if main == MainTab::Settings { 1 } else { 0 },
+                );
+                controls::tabs_set_sel(
+                    app.ui.acc_tabs,
+                    match acc {
+                        AccTab::Platform => 0,
+                        AccTab::Services => 1,
+                        AccTab::Scripts => 2,
+                        AccTab::Logs => 3,
+                        AccTab::Traffic => 4,
+                        AccTab::NetTest => 5,
+                    },
+                );
+                controls::tabs_set_sel(app.ui.settings_tabs, set.index() as i32);
+                Gdi::RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+                );
+                let src = Gdi::GetDC(hwnd);
+                let mem = Gdi::CreateCompatibleDC(src);
+                let bmp = Gdi::CreateCompatibleBitmap(src, client.w, client.h);
+                let old = Gdi::SelectObject(mem, bmp as Gdi::HGDIOBJ);
+                Gdi::BitBlt(mem, 0, 0, client.w, client.h, src, 0, 0, Gdi::SRCCOPY);
+                let mut bmi: Gdi::BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<Gdi::BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = client.w;
+                bmi.bmiHeader.biHeight = -client.h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                let mut buf = vec![0u8; (client.w * client.h * 4) as usize];
+                let lines = Gdi::GetDIBits(
+                    mem,
+                    bmp,
+                    0,
+                    client.h as u32,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    &mut bmi,
+                    Gdi::DIB_RGB_COLORS,
+                );
+                Gdi::SelectObject(mem, old);
+                Gdi::DeleteObject(bmp as Gdi::HGDIOBJ);
+                Gdi::DeleteDC(mem);
+                Gdi::ReleaseDC(hwnd, src);
+                assert_eq!(lines, client.h, "captured {name}");
+                let mut out = Vec::with_capacity(buf.len() + 8);
+                out.extend_from_slice(&(client.w as u32).to_le_bytes());
+                out.extend_from_slice(&(client.h as u32).to_le_bytes());
+                out.extend_from_slice(&buf);
+                let path = std::env::temp_dir().join(format!("wtlite-ui-{name}.raw"));
+                std::fs::write(&path, out).unwrap();
+            }
             wm::ShowWindow(hwnd, wm::SW_HIDE);
-            assert_eq!(lines, client.h, "GetDIBits copied the client area");
-            let mut out = Vec::with_capacity(buf.len() + 8);
-            out.extend_from_slice(&(client.w as u32).to_le_bytes());
-            out.extend_from_slice(&(client.h as u32).to_le_bytes());
-            out.extend_from_slice(&buf);
-            let path = std::env::temp_dir().join("wtlite-ui.raw");
-            std::fs::write(&path, out).unwrap();
             wm::DestroyWindow(hwnd);
         }
     }
