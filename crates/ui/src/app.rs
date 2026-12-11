@@ -1565,4 +1565,83 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
+    /// Not an assertion: build the real UI, show it and dump the client area as
+    /// raw BGRA so the picture can be looked at (used while chasing visual
+    /// problems). Ignored by default.
+    #[test]
+    #[ignore = "writes a snapshot to %TEMP%\\wtlite-ui.raw"]
+    fn capture_ui_snapshot() {
+        use windows_sys::Win32::Graphics::Gdi;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let _ = win32::register_class(
+                class.as_ptr(),
+                Some(test_proc),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                0,
+                0,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            app.layout();
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+            );
+            let client = win32::client_rect(hwnd);
+            let src = Gdi::GetDC(hwnd);
+            let mem = Gdi::CreateCompatibleDC(src);
+            let bmp = Gdi::CreateCompatibleBitmap(src, client.w, client.h);
+            let old = Gdi::SelectObject(mem, bmp as Gdi::HGDIOBJ);
+            Gdi::BitBlt(mem, 0, 0, client.w, client.h, src, 0, 0, Gdi::SRCCOPY);
+            let mut bmi: Gdi::BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<Gdi::BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = client.w;
+            bmi.bmiHeader.biHeight = -client.h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            let mut buf = vec![0u8; (client.w * client.h * 4) as usize];
+            let lines = Gdi::GetDIBits(
+                mem,
+                bmp,
+                0,
+                client.h as u32,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut bmi,
+                Gdi::DIB_RGB_COLORS,
+            );
+            Gdi::SelectObject(mem, old);
+            Gdi::DeleteObject(bmp as Gdi::HGDIOBJ);
+            Gdi::DeleteDC(mem);
+            Gdi::ReleaseDC(hwnd, src);
+            wm::ShowWindow(hwnd, wm::SW_HIDE);
+            assert_eq!(lines, client.h, "GetDIBits copied the client area");
+            let mut out = Vec::with_capacity(buf.len() + 8);
+            out.extend_from_slice(&(client.w as u32).to_le_bytes());
+            out.extend_from_slice(&(client.h as u32).to_le_bytes());
+            out.extend_from_slice(&buf);
+            let path = std::env::temp_dir().join("wtlite-ui.raw");
+            std::fs::write(&path, out).unwrap();
+            wm::DestroyWindow(hwnd);
+        }
+    }
 }
