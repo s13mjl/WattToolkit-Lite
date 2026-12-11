@@ -289,12 +289,13 @@ pub unsafe fn rebuild_services(app: &mut App) {
             closed.insert(name.clone());
         }
     }
+    // Keyed by the leaf's id, not by the handle: the rebuild replaces every
+    // handle, and the allocator is free to hand out the old address again.
     let top = app
         .services_leaves
-        .values()
-        .chain(app.service_groups.values())
-        .find(|item| **item == controls::tree_first_visible(tree))
-        .copied();
+        .iter()
+        .find(|(_, item)| **item == controls::tree_first_visible(tree))
+        .map(|(id, _)| id.clone());
     for g in &app.groups {
         // A group row carries a box like every other row, so it is the "all of
         // this group" switch (`state::group_enabled`), not decoration.
@@ -318,16 +319,8 @@ pub unsafe fn rebuild_services(app: &mut App) {
         }
     }
     controls::resume_redraw(tree);
-    match top.and_then(|old| {
-        app.services_leaves
-            .iter()
-            .find(|(_, item)| **item == old)
-            .map(|(id, _)| id.clone())
-    }) {
-        Some(id) => match app.services_leaves.get(&id) {
-            Some(item) => controls::tree_scroll_view_top(tree, *item),
-            None => controls::tree_scroll_top(tree),
-        },
+    match top.and_then(|id| app.services_leaves.get(&id).copied()) {
+        Some(item) => controls::tree_scroll_view_top(tree, item),
         None => controls::tree_scroll_top(tree),
     }
 }
