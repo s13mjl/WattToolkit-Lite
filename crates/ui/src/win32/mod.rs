@@ -312,14 +312,17 @@ pub unsafe fn invalidate(hwnd: HWND) {
     Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
-pub unsafe fn has_focus(hwnd: HWND) -> bool {
-    GetFocus() == hwnd
-}
-
 /// Index of the first line visible in a multiline edit (`0` = scrolled to the
 /// top). Used to tell "reading the newest lines" from "reading history".
 pub unsafe fn edit_first_visible_line(hwnd: HWND) -> i32 {
     wm::SendMessageW(hwnd, Controls::EM_GETFIRSTVISIBLELINE, 0, 0) as i32
+}
+
+/// The selection of an edit control as (start, end) character offsets. Equal
+/// values mean "no selection".
+pub unsafe fn edit_selection(hwnd: HWND) -> (i32, i32) {
+    let packed = wm::SendMessageW(hwnd, Controls::EM_GETSEL, 0, 0) as u32;
+    ((packed & 0xffff) as i32, (packed >> 16) as i32)
 }
 
 pub unsafe fn is_window(hwnd: HWND) -> bool {

@@ -451,11 +451,16 @@ pub unsafe fn refresh_logs(app: &mut App) {
 
 /// Rewriting the log text replaces the whole edit content, which drops the
 /// selection, the caret and the scroll offset. Both signals below mean the user
-/// is reading that panel right now - the text is newest-first, so any scroll
-/// away from the top is history - and the pending refresh waits until they are
-/// done instead of yanking the content out from under them.
+/// is reading that panel right now - text is selected, or the panel is scrolled
+/// away from the newest line at the top - and the pending refresh waits until
+/// they are done instead of yanking the content out from under them.
+///
+/// Focus alone is deliberately not a signal: a single click to read the panel
+/// would then freeze it until the user clicked somewhere else, which looks like a
+/// log that stopped working.
 pub unsafe fn logs_paused(app: &App) -> bool {
-    win32::has_focus(app.ui.logs_edit) || win32::edit_first_visible_line(app.ui.logs_edit) > 0
+    let (start, end) = win32::edit_selection(app.ui.logs_edit);
+    start != end || win32::edit_first_visible_line(app.ui.logs_edit) > 0
 }
 
 pub unsafe fn refresh_traffic(app: &mut App) {

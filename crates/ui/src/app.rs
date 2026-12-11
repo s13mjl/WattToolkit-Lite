@@ -1880,6 +1880,67 @@ mod layout_tests {
         }
     }
 
+    /// The log panel keeps following the newest lines while it merely has focus,
+    /// and stops rewriting only while the user selects text or scrolls into
+    /// history. Pausing on focus alone made a click on the panel look like a log
+    /// that stopped working.
+    #[test]
+    fn the_log_panel_keeps_updating_until_the_user_selects_or_scrolls() {
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            ensure_test_class();
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            app.main_tab = MainTab::Accelerator;
+            app.acc_tab = AccTab::Logs;
+            app.layout();
+            for i in 0..200 {
+                app.push_log(format!("line {i}"));
+            }
+            pages::accelerator::refresh_logs(&mut app);
+            assert!(
+                !pages::accelerator::logs_paused(&app),
+                "the top of the panel is live"
+            );
+            wm::SendMessageW(app.ui.logs_edit, Controls::EM_SETSEL, 0, 3);
+            assert!(
+                pages::accelerator::logs_paused(&app),
+                "a selection pauses the rewrite"
+            );
+            wm::SendMessageW(app.ui.logs_edit, Controls::EM_SETSEL, 0, 0);
+            assert!(
+                !pages::accelerator::logs_paused(&app),
+                "clearing the selection resumes it"
+            );
+            wm::SendMessageW(app.ui.logs_edit, Controls::EM_LINESCROLL, 0, 5);
+            assert!(
+                win32::edit_first_visible_line(app.ui.logs_edit) > 0,
+                "the panel scrolled"
+            );
+            assert!(
+                pages::accelerator::logs_paused(&app),
+                "history is not rewritten under the reader"
+            );
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
     /// The log panel is a read-only edit painted on a dark static and both fill
     /// the same rectangle, so their stacking decides whether anything is visible.
     /// Hit-testing the middle of that rectangle is what the mouse does; it has to
