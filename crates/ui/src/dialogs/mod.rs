@@ -251,6 +251,12 @@ unsafe extern "system" fn proxy_proc(
             wm::DestroyWindow(hwnd);
             0
         }
+        // `IsDialogMessageW` only presses Enter when the window answers this with
+        // a default-button id; a plain window procedure has none (only a real
+        // dialog's does), so without this Enter does nothing in this dialog while
+        // Esc already cancels. `MAKELONG(IDOK, DC_HASDEFID)` is the answer it
+        // expects.
+        wm::DM_GETDEFID => ((wm::DC_HASDEFID as LRESULT) << 16) | wm::IDOK as LRESULT,
         wm::WM_CTLCOLORSTATIC => {
             let hdc = wparam as Gdi::HDC;
             // The text background has to be the colour of the brush handed back,
@@ -576,6 +582,8 @@ unsafe extern "system" fn cert_proc(
             wm::DestroyWindow(hwnd);
             0
         }
+        // Same default-button answer as the proxy dialog, so Enter reaches 关闭.
+        wm::DM_GETDEFID => ((wm::DC_HASDEFID as LRESULT) << 16) | wm::IDOK as LRESULT,
         wm::WM_CTLCOLORSTATIC => {
             let hdc = wparam as Gdi::HDC;
             let child = lparam as HWND;
