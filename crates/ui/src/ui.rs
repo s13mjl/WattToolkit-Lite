@@ -274,24 +274,30 @@ impl Ui {
 
         // The two flow lines the original stacks at the top of its chart, then the
         // per-domain table this program adds underneath.
+        //
+        // The chart is on the right and paints an opaque background, so the labels
+        // are kept inside the left column: with the labels spanning the whole page
+        // a narrow window put their text under the chart, where it is invisible.
+        let chart_x = r.x + (r.w * 52 / 100);
+        let labels_w = (chart_x - r.x - s(16)).max(0);
         win32::place(
             self.traffic_up,
-            Rect::new(r.x + s(8), r.y + s(10), (r.w - s(16)).max(0), s(22)),
+            Rect::new(r.x + s(8), r.y + s(10), labels_w, s(22)),
         );
         win32::place(
             self.traffic_down,
-            Rect::new(r.x + s(8), r.y + s(34), (r.w - s(16)).max(0), s(22)),
+            Rect::new(r.x + s(8), r.y + s(34), labels_w, s(22)),
         );
         win32::place(
             self.traffic_total,
-            Rect::new(r.x + s(8), r.y + s(58), (r.w - s(16)).max(0), s(22)),
+            Rect::new(r.x + s(8), r.y + s(58), labels_w, s(22)),
         );
-        // The chart the original draws behind its flow labels: the right-hand
+        // The chart the original draws next to its flow labels: the right-hand
         // half of the tab's top area, with the per-domain table below both.
         win32::place(
             self.traffic_chart,
             Rect::new(
-                r.x + (r.w * 52 / 100),
+                chart_x,
                 r.y + s(10),
                 (r.w * 48 / 100 - s(8)).max(0),
                 s(132),
