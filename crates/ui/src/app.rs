@@ -444,11 +444,13 @@ impl App {
             }
             ids::GEN_SAVE => {
                 let r = self.settings.save();
-                self.apply_tray_pref();
                 self.toast(match r {
                     Ok(()) => "设置已保存".to_string(),
                     Err(e) => format!("保存失败: {e}"),
                 });
+                // Applied after the save message so that a tray icon which could
+                // not be created is the message left on screen.
+                self.apply_tray_pref();
             }
             ids::ACCEL_MODE_COMBO if code == wm::CBN_SELCHANGE => {
                 // The settings page and the accelerator page edit the same
