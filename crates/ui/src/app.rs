@@ -722,7 +722,7 @@ impl App {
 impl App {
     /// A UI built without `App::new`: no settings file, no manifest fetch and no
     /// proxy runtime, only the controls - which is all the layout test needs.
-    pub(crate) unsafe fn for_test(hwnd: HWND, dpi: u32) -> Self {
+    pub(crate) unsafe fn for_test(hwnd: HWND, dpi: u32, groups: Vec<wtlite_core::AccelerateProjectGroup>) -> Self {
         let fonts = Fonts::new(dpi);
         let rgba = vec![0u8; 256 * 256 * 4];
         let icons = Icons::from_rgba(&rgba, 256, 256).expect("blank icon");
@@ -737,7 +737,7 @@ impl App {
             settings: Settings::default(),
             proxy,
             accel: AccelerateService::new(),
-            groups: Vec::new(),
+            groups,
             logs: VecDeque::with_capacity(16),
             log_rx,
             start_error: Arc::new(Mutex::new(None)),
@@ -867,7 +867,7 @@ mod layout_tests {
                 std::ptr::null(),
             );
             assert!(!hwnd.is_null(), "CreateWindowExW failed");
-            let mut app = App::for_test(hwnd, dpi);
+            let mut app = App::for_test(hwnd, dpi, Vec::new());
             app.build_ui();
             for &(client_w, client_h) in sizes {
                 let (ow, oh) = win32::adjusted_window_size(client_w, client_h, dpi);
@@ -928,5 +928,91 @@ mod layout_tests {
         }
         check(96, &[(960, 680), (528, 508)]);
         check(144, &[(1440, 1020), (792, 762)]);
+    }
+
+    /// The tree has to carry every leaf of the manifest, and the check image the
+    /// control ends up with has to equal the model - including after the first
+    /// paint, which is where the tree builds its state image list and is why the
+    /// program repaints before syncing. The last step flips a leaf in the model
+    /// and re-applies, which is the path a click ends in.
+    #[test]
+    fn the_tree_carries_the_model_and_shows_it() {
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                    | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW
+                    | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            );
+            let states = state::leaf_states(&app.groups);
+            assert!(!states.is_empty(), "the manifest has leaves");
+            assert_eq!(
+                app.platform_leaves.len(),
+                states.len(),
+                "one platform row per leaf"
+            );
+            assert_eq!(
+                app.services_leaves.len(),
+                states.len(),
+                "one service row per leaf"
+            );
+            pages::accelerator::sync_checks(&mut app);
+            for (id, item) in &app.platform_leaves {
+                assert_eq!(
+                    controls::tree_check(app.ui.platform_tree, *item),
+                    Some(states[id]),
+                    "platform check image for {id}"
+                );
+                assert_eq!(
+                    controls::tree_check(app.ui.services_tree, app.services_leaves[id]),
+                    Some(states[id]),
+                    "service check image for {id}"
+                );
+            }
+            for g in &app.groups {
+                assert_eq!(
+                    controls::tree_check(app.ui.platform_tree, app.platform_groups[&g.name]),
+                    Some(state::group_enabled(g)),
+                    "group check image for {}",
+                    g.name
+                );
+            }
+            let (id, item) = app
+                .platform_leaves
+                .iter()
+                .next()
+                .map(|(id, item)| (id.clone(), *item))
+                .expect("a leaf");
+            assert!(state::set_leaf(&mut app.groups, &id, false));
+            pages::accelerator::sync_checks(&mut app);
+            assert_eq!(
+                controls::tree_check(app.ui.platform_tree, item),
+                Some(false),
+                "the control follows the model"
+            );
+            wm::DestroyWindow(hwnd);
+        }
     }
 }
