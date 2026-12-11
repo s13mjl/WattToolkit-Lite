@@ -207,6 +207,10 @@ impl App {
         );
         self.ui
             .apply_visibility(self.main_tab, self.acc_tab, self.settings_tab);
+        // `apply_visibility` only knows which page is active; the net-test hint
+        // also depends on whether there are results, and a layout pass happens
+        // without a refresh (a resize, a restore from the tray).
+        pages::accelerator::sync_nettest_hint(self);
     }
 
     unsafe fn write_status(&mut self) {

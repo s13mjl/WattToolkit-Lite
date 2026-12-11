@@ -534,10 +534,20 @@ pub unsafe fn refresh_nettest(app: &mut App) {
             color,
         );
     }
-    let active = app.main_tab == crate::types::MainTab::Accelerator
-        && app.acc_tab == crate::types::AccTab::NetTest;
-    win32::set_visible(app.ui.nettest_hint, active && app.net_results.is_empty());
+    sync_nettest_hint(app);
     refresh_nettest_button(app);
+}
+
+/// The hint belongs to the empty state: with results in the list the words
+/// "click 开始检测" are just noise above them. `apply_visibility` only knows the
+/// active tab, so this runs right after it on every layout pass - otherwise
+/// restoring the window from the tray with results already present brings the
+/// hint back.
+pub unsafe fn sync_nettest_hint(app: &App) {
+    let shown = app.main_tab == crate::types::MainTab::Accelerator
+        && app.acc_tab == crate::types::AccTab::NetTest
+        && app.net_results.is_empty();
+    win32::set_visible(app.ui.nettest_hint, shown);
 }
 
 pub unsafe fn refresh_nettest_button(app: &mut App) {
