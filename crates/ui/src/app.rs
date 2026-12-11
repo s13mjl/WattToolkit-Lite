@@ -44,6 +44,11 @@ pub struct App {
     pub groups: Vec<wtlite_core::AccelerateProjectGroup>,
     pub logs: VecDeque<String>,
     pub log_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    /// The manifest load (vendor API, then the caches) runs on its own thread:
+    /// the request waits up to five seconds, and doing that before the window
+    /// exists is what a launch without a working network looks like - a program
+    /// that does not start.
+    pub manifest_rx: Option<mpsc::Receiver<Vec<wtlite_core::AccelerateProjectGroup>>>,
     pub start_error: Arc<Mutex<Option<String>>>,
     pub main_tab: MainTab,
     pub acc_tab: AccTab,
@@ -113,10 +118,18 @@ impl App {
         let proxy = ProxyManager::new();
         let log_rx = proxy.take_log_rx();
         let accel = AccelerateService::new();
-        let _ = accel.load_sync();
+        // The window shows the built-in list immediately and the real manifest is
+        // fetched on a worker thread; `tick` swaps it in when it arrives.
+        let mut groups = wtlite_core::data::built_in_groups();
         let saved = settings.proxy.support_proxy_services_status.clone();
-        accel.apply_enabled(&saved);
-        let groups = accel.groups();
+        state::apply_selection(&mut groups, &saved);
+        accel.apply_enabled(&state::enabled_ids(&groups));
+        let loader = accel.clone();
+        let (manifest_tx, manifest_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let groups = loader.load_sync().unwrap_or_default();
+            let _ = manifest_tx.send(groups);
+        });
 
         Ok(Self {
             hwnd: std::ptr::null_mut(),
@@ -130,6 +143,7 @@ impl App {
             groups,
             logs: VecDeque::with_capacity(1000),
             log_rx,
+            manifest_rx: Some(manifest_rx),
             start_error: Arc::new(Mutex::new(None)),
             main_tab: MainTab::Accelerator,
             acc_tab: AccTab::Platform,
@@ -304,6 +318,14 @@ impl App {
     }
 
     pub unsafe fn tick(&mut self) {
+        if let Some(rx) = self.manifest_rx.take() {
+            match rx.try_recv() {
+                Ok(groups) => self.adopt_manifest(groups),
+                Err(mpsc::TryRecvError::Empty) => self.manifest_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+
         let mut drained = Vec::new();
         if let Some(rx) = self.log_rx.as_mut() {
             while let Ok(line) = rx.try_recv() {
@@ -381,6 +403,34 @@ impl App {
         if expired {
             self.toast = None;
         }
+    }
+
+    /// Swap in the manifest the worker thread loaded: the same list the startup
+    /// used to wait for, but now arriving after the window is already on screen.
+    unsafe fn adopt_manifest(&mut self, groups: Vec<wtlite_core::AccelerateProjectGroup>) {
+        // The loader falls back to the built-in list, so an empty answer only
+        // means it could not produce anything - keep the list already shown.
+        if groups.is_empty() {
+            return;
+        }
+        self.groups = groups;
+        // The selection in the settings file was applied to the built-in list at
+        // startup; the real manifest has its own ids and needs it applied again.
+        state::apply_selection(
+            &mut self.groups,
+            &self.settings.proxy.support_proxy_services_status,
+        );
+        self.accel.apply_enabled(&state::enabled_ids(&self.groups));
+        pages::accelerator::rebuild_platform(self);
+        pages::accelerator::rebuild_services(self);
+        pages::accelerator::sync_checks(self);
+        log::info!(
+            "manifest ready: groups={} platform_rows={} services_rows={} enabled={}",
+            self.groups.len(),
+            self.platform_leaves.len(),
+            self.services_leaves.len(),
+            state::enabled_ids(&self.groups).len()
+        );
     }
 
     /// `WM_DRAWITEM`: the traffic chart paints itself.
@@ -768,6 +818,7 @@ impl App {
             groups,
             logs: VecDeque::with_capacity(16),
             log_rx,
+            manifest_rx: None,
             start_error: Arc::new(Mutex::new(None)),
             main_tab: MainTab::Accelerator,
             acc_tab: AccTab::Platform,

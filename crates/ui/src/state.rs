@@ -76,6 +76,32 @@ pub fn enabled_ids(groups: &[AccelerateProjectGroup]) -> Vec<String> {
         .collect()
 }
 
+/// Mark exactly the leaves named in `ids` as enabled and derive every container
+/// and group state from them. The settings file remembers the selection by id, so
+/// this is what puts it on a list that was not loaded yet (an empty list means
+/// "nothing selected yet" and keeps the manifest's own defaults).
+pub fn apply_selection(groups: &mut [AccelerateProjectGroup], ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    fn walk(p: &mut AccelerateProject, set: &std::collections::HashSet<&str>) {
+        if p.items.is_empty() {
+            p.three_state_enable = Some(set.contains(p.id.as_str()));
+        } else {
+            for c in &mut p.items {
+                walk(c, set);
+            }
+        }
+    }
+    for g in groups.iter_mut() {
+        for p in &mut g.items {
+            walk(p, &set);
+        }
+    }
+    recompute(groups);
+}
+
 fn each_leaf_mut(p: &mut AccelerateProject, f: &mut impl FnMut(&mut AccelerateProject)) {
     if p.items.is_empty() {
         f(p);
@@ -499,6 +525,24 @@ mod tests {
         assert!(project(&gs, "missing").is_none());
         // A container is found below the top level too.
         assert_eq!(project(&gs, "a").map(|p| p.id.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn a_saved_selection_lands_on_a_fresh_list() {
+        // The settings file remembers ids, so a list that was just loaded (here
+        // the built-in one) has to be marked exactly like the file says.
+        let mut gs = groups();
+        apply_selection(&mut gs, &["b".to_string()]);
+        assert_eq!(enabled_ids(&gs), vec!["b"]);
+        assert!(!group_enabled(&gs[0]));
+        assert!(!container_enabled(project(&gs, "p1").expect("p1")));
+        apply_selection(&mut gs, &["a".to_string(), "b".to_string()]);
+        assert_eq!(enabled_ids(&gs), vec!["a", "b"]);
+        assert!(container_enabled(project(&gs, "p1").expect("p1")));
+        // Nothing saved yet keeps the manifest's own defaults.
+        let mut fresh = groups();
+        apply_selection(&mut fresh, &[]);
+        assert_eq!(enabled_ids(&fresh), vec!["a"]);
     }
 
     #[test]
