@@ -288,6 +288,9 @@ impl FlowChart {
         }
     }
 
+    /// The kept samples, oldest first. Only the tests look at them directly; the
+    /// window reads them through `points`/`ceiling`.
+    #[cfg(test)]
     pub fn samples(&self) -> &std::collections::VecDeque<(f64, f64)> {
         &self.samples
     }

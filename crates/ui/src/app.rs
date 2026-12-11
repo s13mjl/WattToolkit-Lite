@@ -1967,6 +1967,30 @@ mod layout_tests {
                 }
             }
 
+            // The proxy-settings dialog is the densest window of the program: every
+            // field is placed by hand, so it gets a picture of its own.
+            assert!(crate::dialogs::register(), "dialog classes");
+            let (fonts, dpi, data) = with_app(|a| {
+                (
+                    a.fonts,
+                    a.dpi,
+                    ProxyDialogData::from_settings(&a.settings.proxy),
+                )
+            })
+            .unwrap();
+            crate::dialogs::open_proxy(hwnd, fonts, dpi, data);
+            let dlg_class = win32::wide("WtliteProxyDialog");
+            let dlg = wm::FindWindowW(dlg_class.as_ptr(), std::ptr::null());
+            assert!(!dlg.is_null(), "the proxy dialog was created");
+            Gdi::RedrawWindow(
+                dlg,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+            );
+            shoot(dlg, "proxy-dialog");
+            wm::DestroyWindow(dlg);
+
             crate::DARK_BRUSH.with(|b| {
                 let brush = b.replace(std::ptr::null_mut());
                 if !brush.is_null() {
