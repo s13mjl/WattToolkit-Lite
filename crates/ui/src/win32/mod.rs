@@ -312,6 +312,15 @@ pub unsafe fn invalidate(hwnd: HWND) {
     Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
+/// Paint the window right now (`UpdateWindow`). Used where a control's first
+/// paint is what initialises something the following call needs, like the check
+/// box tree's state image list.
+pub unsafe fn update_window(hwnd: HWND) {
+    if !hwnd.is_null() {
+        Gdi::UpdateWindow(hwnd);
+    }
+}
+
 /// Index of the first line visible in a multiline edit (`0` = scrolled to the
 /// top). Used to tell "reading the newest lines" from "reading history".
 pub unsafe fn edit_first_visible_line(hwnd: HWND) -> i32 {

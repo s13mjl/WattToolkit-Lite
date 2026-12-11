@@ -647,6 +647,17 @@ impl App {
     unsafe fn refresh_active_acc_page(&mut self) {
         match self.acc_tab {
             AccTab::Platform | AccTab::Services => {
+                // A check-box tree builds its state image list on its first paint
+                // and drops the check images set before that. A tree that was
+                // hidden until now (the services one after startup) would show
+                // every box empty, so paint it first and then apply the model.
+                let tree = if self.acc_tab == AccTab::Platform {
+                    self.ui.platform_tree
+                } else {
+                    self.ui.services_tree
+                };
+                win32::invalidate(tree);
+                win32::update_window(tree);
                 pages::accelerator::sync_checks(self);
             }
             AccTab::Logs => {
@@ -1961,6 +1972,89 @@ mod layout_tests {
         }
     }
 
+    /// The services tree stays hidden until its tab is opened, and a check-box tree
+    /// builds its state image list on its first paint - which drops every check
+    /// image set while it was hidden. The page then showed all boxes empty while
+    /// the platform page showed the real selection, so the first click on an
+    /// already-enabled service looked like it did nothing.
+    #[test]
+    fn the_services_page_shows_the_selection_the_platform_page_shows() {
+        use windows_sys::Win32::UI::Controls::NMHDR;
+        use windows_sys::Win32::Graphics::Gdi;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            ensure_test_class();
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            let repaint = || {
+                Gdi::RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+                )
+            };
+            repaint();
+            // `WM_APP_INIT_SYNC`: the first paint built the state image list and
+            // dropped the images set while the window was hidden, so the model is
+            // applied again once the window is on screen.
+            app.trees_ready = true;
+            pages::accelerator::sync_checks(&mut app);
+            repaint();
+            assert_eq!(app.acc_tab, AccTab::Platform);
+            let states = state::leaf_states(&app.groups);
+            assert!(!states.is_empty(), "the manifest has leaves");
+            assert!(
+                states.values().any(|on| *on),
+                "the data has enabled leaves to tell apart"
+            );
+            for (id, item) in &app.platform_leaves {
+                assert_eq!(
+                    controls::tree_check(app.ui.platform_tree, *item),
+                    Some(states[id]),
+                    "platform check for {id}"
+                );
+            }
+
+            // Open the services tab the way the tab strip does, then let the page
+            // paint: this is where the images used to disappear.
+            controls::tabs_set_sel(app.ui.acc_tabs, 1);
+            let hdr = NMHDR {
+                hwndFrom: std::ptr::null_mut(),
+                idFrom: ids::ACC_TABS as usize,
+                code: Controls::TCN_SELCHANGE,
+            };
+            app.on_notify(&hdr as *const _ as LPARAM);
+            assert_eq!(app.acc_tab, AccTab::Services);
+            repaint();
+            for (id, item) in &app.services_leaves {
+                assert_eq!(
+                    controls::tree_check(app.ui.services_tree, *item),
+                    Some(states[id]),
+                    "service check for {id}"
+                );
+            }
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
     /// The log panel is a read-only edit painted on a dark static and both fill
     /// the same rectangle, so their stacking decides whether anything is visible.
     /// Hit-testing the middle of that rectangle is what the mouse does; it has to
@@ -2115,6 +2209,20 @@ mod layout_tests {
             // panel's first erase already has its brush.
             crate::DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
             wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            // What `WM_APP_INIT_SYNC` does in the real message loop: the tree's
+            // first paint builds its state image list and can drop the check images
+            // set while the window was hidden, so paint once and apply the model
+            // again. Skipping it would capture every box as empty.
+            Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+            );
+            with_app(|a| {
+                a.trees_ready = true;
+                pages::accelerator::sync_checks(a);
+            });
 
             // Real content for the two pages that are empty without a run: the
             // log lines and the traffic table/chart are only interesting with
@@ -2175,6 +2283,11 @@ mod layout_tests {
                             AccTab::Traffic => {
                                 pages::accelerator::refresh_traffic(a);
                                 pages::accelerator::refresh_traffic(a);
+                            }
+                            AccTab::Platform | AccTab::Services => {
+                                // What a tab change does: paint the tree it is about
+                                // to show, then apply the model's check images.
+                                a.refresh_active_acc_page();
                             }
                             _ => {}
                         }
