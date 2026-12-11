@@ -777,6 +777,20 @@ mod layout_tests {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    /// Window procedure that also serves the colours: the snapshot then shows the
+    /// same label/log colours the real window procedure produces.
+    unsafe extern "system" fn capture_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == wm::WM_CTLCOLORSTATIC {
+            return crate::ctl_color_static(wparam, lparam);
+        }
+        wm::DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
     unsafe extern "system" fn test_proc(
         hwnd: HWND,
         msg: u32,
@@ -1574,10 +1588,10 @@ mod layout_tests {
     fn capture_ui_snapshot() {
         use windows_sys::Win32::Graphics::Gdi;
         unsafe {
-            let class = win32::wide("WtliteLayoutTest");
+            let class = win32::wide("WtliteCaptureTest");
             let _ = win32::register_class(
                 class.as_ptr(),
-                Some(test_proc),
+                Some(capture_proc),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             );

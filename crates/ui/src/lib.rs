@@ -157,7 +157,7 @@ unsafe fn force_repaint_all(hwnd: HWND) {
     );
 }
 
-unsafe fn ctl_color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+pub(crate) unsafe fn ctl_color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hdc = wparam as Gdi::HDC;
     let child = lparam as HWND;
     let id = wm::GetDlgCtrlID(child);
