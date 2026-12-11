@@ -717,3 +717,216 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+impl App {
+    /// A UI built without `App::new`: no settings file, no manifest fetch and no
+    /// proxy runtime, only the controls - which is all the layout test needs.
+    pub(crate) unsafe fn for_test(hwnd: HWND, dpi: u32) -> Self {
+        let fonts = Fonts::new(dpi);
+        let rgba = vec![0u8; 256 * 256 * 4];
+        let icons = Icons::from_rgba(&rgba, 256, 256).expect("blank icon");
+        let proxy = ProxyManager::new();
+        let log_rx = proxy.take_log_rx();
+        Self {
+            hwnd,
+            dpi,
+            fonts,
+            icons,
+            ui: Ui::default(),
+            settings: Settings::default(),
+            proxy,
+            accel: AccelerateService::new(),
+            groups: Vec::new(),
+            logs: VecDeque::with_capacity(16),
+            log_rx,
+            start_error: Arc::new(Mutex::new(None)),
+            main_tab: MainTab::Accelerator,
+            acc_tab: AccTab::Platform,
+            settings_tab: SettingsTab::General,
+            toast: None,
+            running: false,
+            starting: false,
+            tray_enabled: false,
+            hidden_to_tray: false,
+            testing: false,
+            net_results: Vec::new(),
+            test_rx: None,
+            chart: crate::state::FlowChart::new(),
+            traffic_up_line: crate::state::flow_line("上行流量", 0, 0.0),
+            traffic_down_line: crate::state::flow_line("下行流量", 0, 0.0),
+            traffic_total: 0,
+            traffic_rows: Vec::new(),
+            last_traffic: Instant::now(),
+            last_logs: Instant::now(),
+            logs_dirty: false,
+            trees_ready: false,
+            platform_nodes: HashMap::new(),
+            platform_groups: HashMap::new(),
+            platform_leaves: HashMap::new(),
+            services_leaves: HashMap::new(),
+            actions: Vec::new(),
+            status_clock: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    unsafe extern "system" fn test_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        wm::DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// Every visible control except the three tab controls (they are the paper
+    /// the pages are painted on) and the combo boxes (whose window rectangle
+    /// includes the dropped list, not just the visible face) has to keep to
+    /// itself and inside the client area. That is the invariant the pure layout
+    /// pass must satisfy on every page, at the default and the minimum size.
+    fn problems(app: &App) -> Vec<String> {
+        unsafe {
+            let mut origin = POINT { x: 0, y: 0 };
+            windows_sys::Win32::Graphics::Gdi::ClientToScreen(app.hwnd, &mut origin);
+            let client = win32::client_rect(app.hwnd);
+            let mut rects: Vec<(&'static str, win32::Rect)> = Vec::new();
+            let mut out = Vec::new();
+            for (name, hwnd) in app.ui.named_controls() {
+                if hwnd.is_null() {
+                    continue;
+                }
+                // `IsWindowVisible` would be false for every child of a window
+                // that was never shown, so test the control's own style.
+                let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+                if style & wm::WS_VISIBLE == 0 {
+                    continue;
+                }
+                if matches!(name, "main_tabs" | "acc_tabs" | "settings_tabs") {
+                    continue;
+                }
+                let mut class = [0u16; 64];
+                let n = wm::GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+                if String::from_utf16_lossy(&class[..n.max(0) as usize]) == "ComboBox" {
+                    continue;
+                }
+                let mut rc: RECT = std::mem::zeroed();
+                wm::GetWindowRect(hwnd, &mut rc);
+                let r = win32::Rect::new(
+                    rc.left - origin.x,
+                    rc.top - origin.y,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                );
+                if r.x < 0 || r.y < 0 || r.right() > client.w || r.bottom() > client.h {
+                    out.push(format!("{name} {r:?} outside client {client:?}"));
+                }
+                // A control that is shown but never placed keeps the zero-sized
+                // rectangle it was created with and is simply invisible.
+                if r.w <= 0 || r.h <= 0 {
+                    out.push(format!("{name} {r:?} has no size"));
+                }
+                rects.push((name, r));
+            }
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (an, a) = rects[i];
+                    let (bn, b) = rects[j];
+                    let w = (a.right().min(b.right()) - a.x.max(b.x)).max(0);
+                    let h = (a.bottom().min(b.bottom()) - a.y.max(b.y)).max(0);
+                    if w > 0 && h > 0 {
+                        out.push(format!("{an} {a:?} x {bn} {b:?}"));
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    fn check(dpi: u32, sizes: &[(i32, i32)]) {
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                0,
+                0,
+                200,
+                200,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, dpi);
+            app.build_ui();
+            for &(client_w, client_h) in sizes {
+                let (ow, oh) = win32::adjusted_window_size(client_w, client_h, dpi);
+                wm::SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    ow,
+                    oh,
+                    wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+                );
+                for main in [MainTab::Accelerator, MainTab::Settings] {
+                    for acc in [
+                        AccTab::Platform,
+                        AccTab::Services,
+                        AccTab::Scripts,
+                        AccTab::Logs,
+                        AccTab::Traffic,
+                        AccTab::NetTest,
+                    ] {
+                        for set in [
+                            SettingsTab::General,
+                            SettingsTab::Accelerate,
+                            SettingsTab::About,
+                        ] {
+                            app.main_tab = main;
+                            app.acc_tab = acc;
+                            app.settings_tab = set;
+                            app.layout();
+                            let bad = problems(&app);
+                            assert!(
+                                bad.is_empty(),
+                                "dpi {dpi} client {client_w}x{client_h} \
+                                 {main:?}/{acc:?}/{set:?}: {bad:#?}"
+                            );
+                        }
+                    }
+                }
+            }
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn no_two_visible_controls_overlap_on_any_page() {
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            assert!(
+                win32::register_class(
+                    class.as_ptr(),
+                    Some(test_proc),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                "RegisterClassExW failed"
+            );
+        }
+        check(96, &[(960, 680), (528, 508)]);
+        check(144, &[(1440, 1020), (792, 762)]);
+    }
+}

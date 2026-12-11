@@ -98,6 +98,71 @@ impl Ui {
         .into_iter()
     }
 
+    /// Every control with a name, for the layout test. The paper controls
+    /// (the three tab controls) are included: the test filters them out because
+    /// they are the background the pages are drawn on.
+    #[cfg(test)]
+    pub fn named_controls(&self) -> Vec<(&'static str, HWND)> {
+        vec![
+            ("title", self.title),
+            ("status", self.status),
+            ("main_tabs", self.main_tabs),
+            ("accel_heading", self.accel_heading),
+            ("start", self.start),
+            ("mode_label", self.mode_label),
+            ("mode_combo", self.mode_combo),
+            ("proxy_settings", self.proxy_settings),
+            ("cert_heading", self.cert_heading),
+            ("cert_install", self.cert_install),
+            ("cert_remove", self.cert_remove),
+            ("cert_view", self.cert_view),
+            ("cert_open_dir", self.cert_open_dir),
+            ("hosts_heading", self.hosts_heading),
+            ("hosts_edit", self.hosts_edit),
+            ("hosts_reset", self.hosts_reset),
+            ("hosts_open", self.hosts_open),
+            ("open_log_dir", self.open_log_dir),
+            ("acc_tabs", self.acc_tabs),
+            ("platform_tree", self.platform_tree),
+            ("services_tree", self.services_tree),
+            ("script_enable", self.script_enable),
+            ("script_desc", self.script_desc),
+            ("logs_clear", self.logs_clear),
+            ("logs_label", self.logs_label),
+            ("logs_edit", self.logs_edit),
+            ("traffic_up", self.traffic_up),
+            ("traffic_down", self.traffic_down),
+            ("traffic_total", self.traffic_total),
+            ("traffic_chart", self.traffic_chart),
+            ("traffic_list", self.traffic_list),
+            ("nettest_start", self.nettest_start),
+            ("nettest_hint", self.nettest_hint),
+            ("nettest_list", self.nettest_list),
+            ("settings_tabs", self.settings_tabs),
+            ("gen_autorun", self.gen_autorun),
+            ("gen_minimize", self.gen_minimize),
+            ("gen_tray", self.gen_tray),
+            ("gen_gpu", self.gen_gpu),
+            ("gen_save", self.gen_save),
+            ("accel_mode_label", self.accel_mode_label),
+            ("accel_mode_combo", self.accel_mode_combo),
+            ("accel_startup_run", self.accel_startup_run),
+            ("accel_http_https", self.accel_http_https),
+            ("accel_script", self.accel_script),
+            ("accel_save", self.accel_save),
+            ("about_icon", self.about_icon),
+            ("about_name", self.about_name),
+            ("about_version", self.about_version),
+            ("about_license_label", self.about_license_label),
+            ("about_license", self.about_license),
+            ("about_upstream_label", self.about_upstream_label),
+            ("about_upstream", self.about_upstream),
+            ("about_secondary_label", self.about_secondary_label),
+            ("about_secondary", self.about_secondary),
+            ("about_desc", self.about_desc),
+        ]
+    }
+
     pub unsafe fn layout(
         &self,
         main: HWND,
@@ -245,7 +310,14 @@ impl Ui {
 
         win32::place(
             self.script_enable,
-            Rect::new(r.x + s(16), r.y + s(16), s(260), s(26)),
+            Rect::new(
+                r.x + s(16),
+                r.y + s(16),
+                // Clamped to the page: at the minimum window size a fixed 260 px
+                // checkbox runs under the right-hand panel's start button.
+                (r.w - s(32)).min(s(260)).max(0),
+                s(26),
+            ),
         );
         win32::place(
             self.script_desc,
