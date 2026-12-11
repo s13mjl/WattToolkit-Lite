@@ -153,6 +153,7 @@ pub unsafe fn rebuild_platform(app: &mut App) {
     if tree.is_null() {
         return;
     }
+    controls::suspend_redraw(tree);
     controls::tree_clear(tree);
     app.platform_nodes.clear();
     app.platform_groups.clear();
@@ -182,6 +183,8 @@ pub unsafe fn rebuild_platform(app: &mut App) {
         // the only way the state sticks: an item without children cannot expand.
         controls::tree_expand(tree, group_item);
     }
+    controls::resume_redraw(tree);
+    controls::tree_scroll_top(tree);
 }
 
 unsafe fn insert_project(
@@ -231,6 +234,7 @@ pub unsafe fn rebuild_services(app: &mut App) {
     if tree.is_null() {
         return;
     }
+    controls::suspend_redraw(tree);
     controls::tree_clear(tree);
     app.services_leaves.clear();
     app.service_groups.clear();
@@ -254,6 +258,8 @@ pub unsafe fn rebuild_services(app: &mut App) {
         // service list is just group names.
         controls::tree_expand(tree, group_item);
     }
+    controls::resume_redraw(tree);
+    controls::tree_scroll_top(tree);
 }
 
 unsafe fn insert_service_leaves(

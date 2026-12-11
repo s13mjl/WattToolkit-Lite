@@ -2056,6 +2056,56 @@ mod layout_tests {
         }
     }
 
+    /// The manifest has more rows than the default window shows, and expanding
+    /// them scrolls the view to the last group - the rebuilt tree used to open
+    /// showing its bottom, so the first groups looked missing.
+    #[test]
+    fn the_platform_tree_opens_at_its_first_row() {
+        use windows_sys::Win32::Graphics::Gdi;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            ensure_test_class();
+            // A client of exactly 960x680, the size `run()` asks for.
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                960,
+                680,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            assert!(
+                app.platform_leaves.len() > 20,
+                "the tree has more rows than the view: {} leaves",
+                app.platform_leaves.len()
+            );
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+            );
+            let root = controls::tree_root(app.ui.platform_tree);
+            assert!(root != 0, "the tree has a root row");
+            assert_eq!(
+                controls::tree_first_visible(app.ui.platform_tree),
+                root,
+                "the tree must start at its first row"
+            );
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
     /// The services tree stays hidden until its tab is opened, and a check-box tree
     /// builds its state image list on its first paint - which drops every check
     /// image set while it was hidden. The page then showed all boxes empty while
@@ -2462,6 +2512,109 @@ mod layout_tests {
             });
             wm::ShowWindow(hwnd, wm::SW_HIDE);
             wm::DestroyWindow(hwnd);
+            crate::APP.with(|cell| {
+                cell.borrow_mut().take();
+            });
+        }
+    }
+
+    /// The program's own window: the real `main_proc`, a real message loop and the
+    /// real paint path, captured from the running window. This harness binary has
+    /// no `requireAdministrator` manifest, so it is the only way to run the
+    /// program's window here - and it is the one check that exercises the window
+    /// procedures `run()` installs instead of the test stand-ins.
+    #[test]
+    #[ignore = "writes %TEMP%\\wtlite-real-<page>.raw"]
+    fn capture_real_window_snapshot() {
+        use windows_sys::Win32::UI::Controls::NMHDR;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE};
+        unsafe {
+            let class = win32::wide("WtliteMain");
+            assert!(
+                win32::register_class(
+                    class.as_ptr(),
+                    Some(crate::main_proc),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                "RegisterClassExW(WtliteMain)"
+            );
+            let dpi = 96;
+            let (ow, oh) = win32::adjusted_window_size(960, 680, dpi);
+            crate::APP.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(App::for_test(
+                    std::ptr::null_mut(),
+                    dpi,
+                    wtlite_core::data::built_in_groups(),
+                )));
+            });
+            crate::DARK_BRUSH.with(|b| {
+                b.set(windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(win32::rgb(
+                    33, 36, 43,
+                )))
+            });
+            let title = win32::wide("WattToolkit-Lite");
+            let hwnd = wm::CreateWindowExW(
+                wm::WS_EX_CONTROLPARENT,
+                class.as_ptr(),
+                title.as_ptr(),
+                wm::WS_OVERLAPPEDWINDOW | wm::WS_CLIPCHILDREN,
+                40,
+                40,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW(WtliteMain) failed");
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            // `run()` posts this once the window is on screen; without it the tree
+            // keeps the check images it built while hidden.
+            wm::PostMessageW(hwnd, crate::WM_APP_INIT_SYNC, 0, 0);
+            wm::SetTimer(hwnd, win32::TIMER_UI, 300, None);
+
+            let mut pump = |millis: u64| {
+                let mut msg: MSG = std::mem::zeroed();
+                let deadline = Instant::now() + Duration::from_millis(millis);
+                while Instant::now() < deadline {
+                    while wm::PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        if msg.message == wm::WM_QUIT {
+                            return;
+                        }
+                        wm::TranslateMessage(&msg);
+                        wm::DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            pump(400);
+            shoot(hwnd, "real-platform");
+
+            // Drive the pages through the real notification route.
+            let tabs = with_app(|a| (a.ui.acc_tabs, a.ui.main_tabs)).unwrap();
+            for (index, name) in [(3, "real-logs"), (4, "real-traffic"), (1, "real-services")] {
+                controls::tabs_set_sel(tabs.0, index);
+                let hdr = NMHDR {
+                    hwndFrom: tabs.0,
+                    idFrom: ids::ACC_TABS as usize,
+                    code: Controls::TCN_SELCHANGE,
+                };
+                wm::SendMessageW(hwnd, wm::WM_NOTIFY, 0, &hdr as *const _ as LPARAM);
+                pump(350);
+                shoot(hwnd, name);
+            }
+            wm::DestroyWindow(hwnd);
+            pump(50);
+            crate::DARK_BRUSH.with(|b| {
+                let brush = b.replace(std::ptr::null_mut());
+                if !brush.is_null() {
+                    windows_sys::Win32::Graphics::Gdi::DeleteObject(
+                        brush as windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+                    );
+                }
+            });
             crate::APP.with(|cell| {
                 cell.borrow_mut().take();
             });

@@ -95,9 +95,54 @@ pub unsafe fn tree_expand(hwnd: HWND, item: Controls::HTREEITEM) {
     wm::SendMessageW(hwnd, Controls::TVM_EXPAND, Controls::TVE_EXPAND as usize, item);
 }
 
+/// The first row currently visible in the tree (the top of the view).
+pub unsafe fn tree_first_visible(hwnd: HWND) -> Controls::HTREEITEM {
+    wm::SendMessageW(
+        hwnd,
+        Controls::TVM_GETNEXTITEM,
+        Controls::TVGN_FIRSTVISIBLE as usize,
+        0,
+    ) as Controls::HTREEITEM
+}
+
+pub unsafe fn tree_root(hwnd: HWND) -> Controls::HTREEITEM {
+    wm::SendMessageW(hwnd, Controls::TVM_GETNEXTITEM, Controls::TVGN_ROOT as usize, 0)
+        as Controls::HTREEITEM
+}
+
 pub unsafe fn tree_clear(hwnd: HWND) {
     let _g = suppress();
     wm::SendMessageW(hwnd, Controls::TVM_DELETEITEM, 0, Controls::TVI_ROOT);
+}
+
+/// Put the first top-level row back at the top of the view.
+///
+/// Expanding items scrolls the view to the last one expanded, so a freshly
+/// rebuilt tree came up showing its bottom: the first entries looked missing on
+/// the default window height. `WM_VSCROLL`/`SB_TOP` is the one command that
+/// always lands on the very first row - `TVM_ENSUREVISIBLE` leaves a row that is
+/// half scrolled out of the top where it is, because it counts as visible.
+pub unsafe fn tree_scroll_top(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let _g = suppress();
+    wm::SendMessageW(hwnd, wm::WM_VSCROLL, wm::SB_TOP as usize, 0);
+}
+
+/// Stop a control from painting while it is filled, so a rebuild neither flickers
+/// nor scrolls halfway through. Pair with `resume_redraw`.
+pub unsafe fn suspend_redraw(hwnd: HWND) {
+    if !hwnd.is_null() {
+        wm::SendMessageW(hwnd, wm::WM_SETREDRAW, 0, 0);
+    }
+}
+
+pub unsafe fn resume_redraw(hwnd: HWND) {
+    if !hwnd.is_null() {
+        wm::SendMessageW(hwnd, wm::WM_SETREDRAW, 1, 0);
+        super::invalidate(hwnd);
+    }
 }
 
 pub unsafe fn tree_set_check(hwnd: HWND, item: Controls::HTREEITEM, on: bool) {
