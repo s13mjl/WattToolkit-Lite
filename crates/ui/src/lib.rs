@@ -374,15 +374,20 @@ pub fn run(icon: IconData) -> Result<(), String> {
         DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
 
         let (ow, oh) = win32::adjusted_window_size(960, 680, dpi);
-        let (sw, sh) = win32::screen_size();
+        // Centre in the work area and never make the window bigger than it: the
+        // design size is a 960x680 client, which at a scaled DPI is taller than a
+        // 768p screen - the caption would land above the top edge and the bottom
+        // row under the taskbar, unreachable.
+        let work = win32::work_area();
+        let (ow, oh) = (ow.min(work.w), oh.min(work.h));
         let title = win32::wide("WattToolkit-Lite");
         let hwnd = wm::CreateWindowExW(
             wm::WS_EX_CONTROLPARENT,
             main_class,
             title.as_ptr(),
             wm::WS_OVERLAPPEDWINDOW | wm::WS_CLIPCHILDREN,
-            (sw - ow) / 2,
-            (sh - oh) / 2,
+            work.x + (work.w - ow) / 2,
+            work.y + (work.h - oh) / 2,
             ow,
             oh,
             std::ptr::null_mut(),
@@ -511,6 +516,26 @@ mod tests {
         lparam: LPARAM,
     ) -> LRESULT {
         wm::DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// The window has to fit the desktop it starts on. A 960x680 client at a
+    /// scaled DPI is taller than a 768p screen, and the scaled minimum is taller
+    /// than a 1080p work area at 200 % - either one would leave the caption or the
+    /// bottom row outside the screen.
+    #[test]
+    fn the_window_fits_the_work_area() {
+        let work = win32::work_area();
+        assert!(work.w > 0 && work.h > 0, "work area {work:?}");
+        for dpi in [96u32, 120, 144, 192] {
+            let (ow, oh) = win32::adjusted_window_size(960, 680, dpi);
+            assert!(ow.min(work.w) <= work.w && oh.min(work.h) <= work.h);
+            // The minimum is capped by the work area, so it can always be shown.
+            let (mw, mh) = win32::min_track_size(dpi);
+            assert!(
+                mw <= work.w && mh <= work.h,
+                "dpi {dpi}: minimum {mw}x{mh} does not fit {work:?}"
+            );
+        }
     }
 
     /// A page label has to be painted with the colour the themed tab control

@@ -196,17 +196,12 @@ unsafe fn centered(main: HWND, w: i32, h: i32) -> (i32, i32) {
     // Keep the whole dialog on the work area: centring on a window that sits at
     // the bottom of the screen would otherwise put the buttons (and the caption)
     // outside it, where they cannot be reached.
-    let mut work: RECT = std::mem::zeroed();
-    if wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut c_void, 0) != 0
-    {
-        let max_x = work.right - w;
-        let max_y = work.bottom - h;
-        if max_x >= work.left {
-            x = x.clamp(work.left, max_x);
-        }
-        if max_y >= work.top {
-            y = y.clamp(work.top, max_y);
-        }
+    let work = win32::work_area();
+    if work.w >= w {
+        x = x.clamp(work.x, work.x + work.w - w);
+    }
+    if work.h >= h {
+        y = y.clamp(work.y, work.y + work.h - h);
     }
     (x, y)
 }

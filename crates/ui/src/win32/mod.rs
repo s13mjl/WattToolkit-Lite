@@ -583,6 +583,28 @@ pub fn screen_size() -> (i32, i32) {
     }
 }
 
+/// The desktop area windows may use: the screen minus the taskbar and any other
+/// appbar. A window sized or placed against `screen_size` can end up with its
+/// caption above the top edge or its buttons under the taskbar.
+pub fn work_area() -> Rect {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        if wm::SystemParametersInfoW(
+            wm::SPI_GETWORKAREA,
+            0,
+            &mut rc as *mut _ as *mut core::ffi::c_void,
+            0,
+        ) != 0
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            return Rect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+        }
+        let (w, h) = screen_size();
+        Rect::new(0, 0, w, h)
+    }
+}
+
 pub fn dpi() -> u32 {
     unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() }
 }
@@ -603,7 +625,14 @@ pub fn min_track_size(dpi: u32) -> (i32, i32) {
             dpi,
         );
     }
-    (rc.right - rc.left, rc.bottom - rc.top)
+    // A minimum larger than the desktop makes the window impossible to fit - at
+    // 200 % on a 1080p screen the scaled minimum is taller than the work area -
+    // so it is capped by what the screen can show.
+    let work = work_area();
+    (
+        (rc.right - rc.left).min(work.w),
+        (rc.bottom - rc.top).min(work.h),
+    )
 }
 
 pub fn adjusted_window_size(client_w: i32, client_h: i32, dpi: u32) -> (i32, i32) {
