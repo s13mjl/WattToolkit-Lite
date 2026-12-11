@@ -1592,13 +1592,8 @@ mod layout_tests {
         }
     }
 
-    /// Post a click and run the messages the way the real loop does.
-    unsafe fn click_and_pump(tree: HWND, x: i32, y: i32) -> Duration {
-        let at = ((y as isize) << 16) | (x as isize & 0xffff);
-        let started = Instant::now();
-        // `MK_LBUTTON` - the bindings do not carry the key-state constant.
-        wm::PostMessageW(tree, wm::WM_LBUTTONDOWN, 0x0001, at);
-        wm::PostMessageW(tree, wm::WM_LBUTTONUP, 0, at);
+    /// Run the queued messages the way the real loop does.
+    unsafe fn pump() {
         let mut msg: wm::MSG = std::mem::zeroed();
         for _ in 0..200 {
             if wm::PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE) == 0 {
@@ -1607,6 +1602,16 @@ mod layout_tests {
             wm::TranslateMessage(&msg);
             wm::DispatchMessageW(&msg);
         }
+    }
+
+    /// Post a click and run the messages the way the real loop does.
+    unsafe fn click_and_pump(tree: HWND, x: i32, y: i32) -> Duration {
+        let at = ((y as isize) << 16) | (x as isize & 0xffff);
+        let started = Instant::now();
+        // `MK_LBUTTON` - the bindings do not carry the key-state constant.
+        wm::PostMessageW(tree, wm::WM_LBUTTONDOWN, 0x0001, at);
+        wm::PostMessageW(tree, wm::WM_LBUTTONUP, 0, at);
+        pump();
         started.elapsed()
     }
 
@@ -1922,6 +1927,48 @@ mod layout_tests {
                  the box is only {} px wide",
                 hi - lo
             );
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Two clicks in quick succession do not arrive as two downs: the second one
+    /// is `WM_LBUTTONDBLCLK`. Both have to toggle, otherwise every second click of
+    /// a fast pair is lost - which is what "my clicks sometimes do not work" is.
+    #[test]
+    fn a_quick_second_click_toggles_again() {
+        unsafe {
+            let (hwnd, app) = pixel_ui();
+            let tree = app.ui.platform_tree;
+            let (leaf, lo, hi, y) = app
+                .platform_leaves
+                .values()
+                .find_map(|item| {
+                    part_span(tree, *item, Controls::TVHT_ONITEMSTATEICON)
+                        .map(|(lo, hi, y)| (*item, lo, hi, y))
+                })
+                .expect("no leaf row on screen");
+            crate::APP.with(|cell| *cell.borrow_mut() = Some(Box::new(app)));
+            let box_state = || with_app(|a| controls::tree_check(a.ui.platform_tree, leaf)).unwrap();
+            let before = box_state();
+            let at = ((y as isize) << 16) | (((lo + hi) / 2) as isize & 0xffff);
+            // The sequence a fast double click really produces: a down/up pair and
+            // then a double-click/up pair, all of them queued before the app has
+            // answered either one.
+            wm::PostMessageW(tree, wm::WM_LBUTTONDOWN, 0x0001, at);
+            wm::PostMessageW(tree, wm::WM_LBUTTONUP, 0, at);
+            wm::PostMessageW(tree, wm::WM_LBUTTONDBLCLK, 0x0001, at);
+            wm::PostMessageW(tree, wm::WM_LBUTTONUP, 0, at);
+            pump();
+            assert_eq!(
+                box_state(),
+                before,
+                "two fast clicks are two toggles, so the box ends where it started"
+            );
+            // And one more single click moves it again.
+            crate::note_tree_input(tree);
+            click_and_pump(tree, (lo + hi) / 2, y);
+            assert_ne!(box_state(), before, "a third click has to count too");
+            crate::APP.with(|cell| drop(cell.borrow_mut().take()));
             wm::DestroyWindow(hwnd);
         }
     }

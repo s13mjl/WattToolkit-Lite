@@ -134,13 +134,16 @@ unsafe extern "system" fn check_row_proc(
     };
     match msg {
         // The mouse never reaches the control: a click here is a check box, an
-        // expand glyph or nothing, and none of those is a selection.
-        wm::WM_LBUTTONDOWN => {
+        // expand glyph or nothing, and none of those is a selection. A quick
+        // second click arrives as `WM_LBUTTONDBLCLK`, not as another down, so it
+        // has to be handled the same way - otherwise every second click of a fast
+        // pair would be dropped.
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
             handle_click(hwnd, lparam);
             tree_clear_selection(hwnd);
             return 0;
         }
-        wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => {
+        wm::WM_LBUTTONUP => {
             tree_clear_selection(hwnd);
             return 0;
         }

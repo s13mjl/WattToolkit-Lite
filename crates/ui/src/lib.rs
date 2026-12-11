@@ -45,8 +45,8 @@ const WM_APP_PIPE_COMMAND: u32 = wm::WM_APP + 5;
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
     pub(crate) static DARK_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
-    static LAST_TREE_INPUT: Cell<(usize, Instant)> =
-        Cell::new((0, Instant::now()));
+    static LAST_TREE_INPUT: Cell<(usize, Instant, u32)> =
+        Cell::new((0, Instant::now(), 0));
 }
 
 /// Record that the user operated `hwnd` (a tree): a mouse button went down on it,
@@ -57,16 +57,29 @@ thread_local! {
 /// input may move the model. The control also reports check-state changes it
 /// makes on its own - initialising its state images on first paint, and opening
 /// or closing a collapsed row - and those are not a tick.
+///
+/// Each press is counted: a quick pair of clicks is two toggles, and a single
+/// pending flag made the second one look like a programmatic write, which the
+/// handler then reverted - the click that "did not work".
 pub(crate) fn note_tree_input(hwnd: HWND) {
-    LAST_TREE_INPUT.with(|c| c.set((hwnd as usize, Instant::now())));
+    LAST_TREE_INPUT.with(|c| {
+        let (last, at, pending) = c.get();
+        let pending = if last == hwnd as usize && at.elapsed() < Duration::from_secs(2) {
+            pending.saturating_add(1)
+        } else {
+            1
+        };
+        c.set((hwnd as usize, Instant::now(), pending));
+    });
 }
 
-/// Consume the provenance: true once, for the check change that input caused.
+/// Consume one press of the provenance: true once per input, for the check change
+/// that input caused.
 pub(crate) fn take_tree_input(hwnd: HWND) -> bool {
     LAST_TREE_INPUT.with(|c| {
-        let (last, at) = c.get();
-        if last == hwnd as usize && at.elapsed() < Duration::from_secs(2) {
-            c.set((0, Instant::now()));
+        let (last, at, pending) = c.get();
+        if last == hwnd as usize && at.elapsed() < Duration::from_secs(2) && pending > 0 {
+            c.set((last, at, pending - 1));
             true
         } else {
             false
