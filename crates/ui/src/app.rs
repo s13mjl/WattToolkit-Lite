@@ -1499,4 +1499,82 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
+    /// Everything above calls the handlers directly; this one goes through the
+    /// message routing the window procedure uses, so a tab notification that
+    /// stopped reaching its handler (or a command id that no longer matches)
+    /// fails here.
+    #[test]
+    fn tab_and_command_messages_reach_their_handlers() {
+        use windows_sys::Win32::UI::Controls::NMHDR;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            let visible = |control: HWND| {
+                wm::GetWindowLongW(control, wm::GWL_STYLE) as u32 & wm::WS_VISIBLE != 0
+            };
+            let notify = |app: &mut App, id: i32, code: u32| {
+                let hdr = NMHDR {
+                    hwndFrom: std::ptr::null_mut(),
+                    idFrom: id as usize,
+                    code,
+                };
+                app.on_notify(&hdr as *const _ as LPARAM);
+            };
+
+            // Settings: the settings strip shows, the accelerator one hides.
+            controls::tabs_set_sel(app.ui.main_tabs, 1);
+            notify(&mut app, ids::MAIN_TABS, Controls::TCN_SELCHANGE);
+            assert_eq!(app.main_tab, MainTab::Settings);
+            assert!(visible(app.ui.settings_tabs));
+            assert!(!visible(app.ui.acc_tabs));
+
+            // Back to the accelerator, then pick the traffic sub-tab.
+            controls::tabs_set_sel(app.ui.main_tabs, 0);
+            notify(&mut app, ids::MAIN_TABS, Controls::TCN_SELCHANGE);
+            assert_eq!(app.main_tab, MainTab::Accelerator);
+            controls::tabs_set_sel(app.ui.acc_tabs, 4);
+            notify(&mut app, ids::ACC_TABS, Controls::TCN_SELCHANGE);
+            assert_eq!(app.acc_tab, AccTab::Traffic);
+            assert!(visible(app.ui.traffic_chart));
+            assert!(!visible(app.ui.platform_tree));
+
+            // Settings sub-tab (the settings strip is only on screen while the
+            // Settings main tab is selected).
+            app.main_tab = MainTab::Settings;
+            app.layout();
+            controls::tabs_set_sel(app.ui.settings_tabs, 2);
+            notify(&mut app, ids::SETTINGS_TABS, Controls::TCN_SELCHANGE);
+            assert_eq!(app.settings_tab, SettingsTab::About);
+            assert!(visible(app.ui.about_desc));
+
+            // A command id: clearing the log panel.
+            app.main_tab = MainTab::Accelerator;
+            app.acc_tab = AccTab::Logs;
+            app.layout();
+            app.push_log("x".to_string());
+            pages::accelerator::refresh_logs(&mut app);
+            assert_eq!(win32::text(app.ui.logs_edit).trim_end(), "x");
+            app.on_command(ids::LOGS_CLEAR as usize, 0);
+            assert_eq!(win32::text(app.ui.logs_edit), "(空)", "clear reached the panel");
+            wm::DestroyWindow(hwnd);
+        }
+    }
 }
