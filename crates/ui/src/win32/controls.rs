@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -11,6 +11,10 @@ use super::{create_control, set_font, wide, Rect};
 
 thread_local! {
     static SUPPRESS: Cell<u32> = const { Cell::new(0) };
+    /// The window procedure each tree had before `make_tree` chained to it,
+    /// keyed by handle.
+    static TREE_PROCS: std::cell::RefCell<Vec<(usize, wm::WNDPROC)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub struct SuppressGuard;
@@ -42,7 +46,7 @@ pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool)
     if !flat {
         style |= Controls::TVS_HASBUTTONS | Controls::TVS_HASLINES | Controls::TVS_LINESATROOT;
     }
-    create_control(
+    let tree = create_control(
         parent,
         Controls::WC_TREEVIEWW,
         "",
@@ -51,21 +55,83 @@ pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool)
         id,
         r,
         font,
-    )
+    );
+    // The control selects the row a mouse button lands on, and paints that
+    // selection across the label - the row reads as "picked" although the only
+    // thing it has is a check box. Dropping it from a notification depends on
+    // which notification the control happens to send, and on it arriving before
+    // the paint; chaining to the control itself does not: every mouse message is
+    // followed by the selection being cleared, before the control is painted.
+    let prev = wm::SetWindowLongPtrW(tree, wm::GWLP_WNDPROC, check_row_proc as usize as isize);
+    if prev != 0 {
+        TREE_PROCS.with(|list| {
+            list.borrow_mut()
+                .push((tree as usize, std::mem::transmute(prev)))
+        });
+    }
+    tree
+}
+
+/// Window procedure in front of the tree's own: run the control's handler, then
+/// clear the selection a mouse message made.
+unsafe extern "system" fn check_row_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let prev = TREE_PROCS.with(|list| {
+        list.borrow()
+            .iter()
+            .find(|(h, _)| *h == hwnd as usize)
+            .map(|(_, p)| *p)
+    });
+    let Some(prev) = prev else {
+        return wm::DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let result = wm::CallWindowProcW(prev, hwnd, msg, wparam, lparam);
+    match msg {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => tree_clear_selection(hwnd),
+        wm::WM_NCDESTROY => {
+            TREE_PROCS.with(|list| list.borrow_mut().retain(|(h, _)| *h != hwnd as usize));
+        }
+        _ => {}
+    }
+    result
 }
 
 /// Drop the row highlight the control paints on every click. The check box is the
 /// only thing a row means, so nothing should stay looking selected.
+///
+/// `TVM_SELECTITEM` is documented to clear the selection with a null item, but
+/// the bit that gets painted is `TVIS_SELECTED` on the row, so that bit is
+/// cleared as well - the highlight must not survive a control version that keeps
+/// the flag around.
 pub unsafe fn tree_clear_selection(tree: HWND) {
     if tree.is_null() {
         return;
     }
+    let caret = wm::SendMessageW(
+        tree,
+        Controls::TVM_GETNEXTITEM,
+        Controls::TVGN_CARET as usize,
+        0,
+    ) as Controls::HTREEITEM;
     wm::SendMessageW(
         tree,
         Controls::TVM_SELECTITEM,
         Controls::TVGN_CARET as usize,
         0,
     );
+    if caret == 0 {
+        return;
+    }
+    let mut tvi: Controls::TVITEMW = std::mem::zeroed();
+    tvi.mask = Controls::TVIF_STATE;
+    tvi.hItem = caret;
+    tvi.stateMask = Controls::TVIS_SELECTED;
+    tvi.state = 0;
+    wm::SendMessageW(tree, Controls::TVM_SETITEMW, 0, &tvi as *const _ as LPARAM);
 }
 
 /// Whether any row is currently the caret. Used as the guard around clearing, so

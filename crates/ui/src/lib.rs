@@ -74,15 +74,6 @@ pub(crate) fn take_tree_input(hwnd: HWND) -> bool {
     })
 }
 
-/// The same provenance without consuming it. The selection change a click makes
-/// arrives before the check change of that same click, and both have to see it.
-pub(crate) fn tree_input_recent(hwnd: HWND) -> bool {
-    LAST_TREE_INPUT.with(|c| {
-        let (last, at) = c.get();
-        last == hwnd as usize && at.elapsed() < Duration::from_secs(2)
-    })
-}
-
 pub(crate) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;

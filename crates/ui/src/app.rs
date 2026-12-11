@@ -201,11 +201,17 @@ impl App {
         self.refresh_status();
         self.layout();
         self.refresh_active_acc_page();
-        // One line that records what the UI actually built, so a problem report
-        // can be checked against the real window instead of a guess.
         let client = win32::client_rect(h);
+        // One line that records what the UI actually built, so a problem report
+        // can be checked against the real window instead of a guess. The binary
+        // that is running is part of that: a report against an old copy of the
+        // exe is otherwise indistinguishable from a bug that survived.
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "?".to_string());
         log::info!(
-            "ui ready: client {}x{} dpi={} groups={} platform_rows={} services_rows={} enabled={}",
+            "ui ready: exe={} client {}x{} dpi={} groups={} platform_rows={} services_rows={} enabled={}",
+            exe,
             client.w,
             client.h,
             self.dpi,
@@ -618,23 +624,6 @@ impl App {
             return 0;
         }
         if id == ids::PLATFORM_TREE || id == ids::SERVICES_TREE {
-            let tree = if id == ids::PLATFORM_TREE {
-                self.ui.platform_tree
-            } else {
-                self.ui.services_tree
-            };
-            if code == Controls::TVN_SELCHANGEDW {
-                // Every row here is a check box, and the control selects the row
-                // it was clicked on - a highlight that reads as "this one is
-                // picked" and, with `TVS_SHOWSELALWAYS`, stayed painted even
-                // after the window lost focus. Drop it as soon as the mouse made
-                // it; a selection the keyboard moved to is the only focus the
-                // keyboard user has, so that one stays.
-                if crate::tree_input_recent(tree) && controls::tree_has_selection(tree) {
-                    controls::tree_clear_selection(tree);
-                }
-                return 0;
-            }
             if code == Controls::TVN_ITEMCHANGEDW {
                 let (item, new, old) = controls::tv_item_change(lparam);
                 if controls::check_state_changed(new, old) {
@@ -1461,11 +1450,12 @@ mod layout_tests {
     }
 
     /// Every row of either tree is a check box, so the selection the control adds
-    /// on a click says nothing - it only paints one row as if it had been picked,
-    /// and `TVS_SHOWSELALWAYS` kept that paint after the window lost focus. That
-    /// is the "Steam/GitHub is selected" left behind by every tick.
+    /// on a press says nothing - it only paints one row as if it had been picked.
+    /// The control's own window procedure is chained for this, so it does not
+    /// depend on which notification the control sends or on it arriving before
+    /// the paint.
     #[test]
-    fn a_clicked_row_does_not_stay_looking_selected() {
+    fn a_mouse_message_never_leaves_a_row_selected() {
         unsafe {
             ensure_test_class();
             let class = win32::wide("WtliteLayoutTest");
@@ -1504,37 +1494,27 @@ mod layout_tests {
             );
             assert!(
                 row_selected(tree, item),
-                "the control selects the row it is clicked on"
+                "the control selects the row it was pressed on"
             );
-            crate::note_tree_input(tree);
-            let mut sel: Controls::NMTREEVIEWW = std::mem::zeroed();
-            sel.hdr.hwndFrom = tree;
-            sel.hdr.idFrom = ids::PLATFORM_TREE as usize;
-            sel.hdr.code = Controls::TVN_SELCHANGEDW;
-            app.on_notify(&sel as *const _ as LPARAM);
+            // One mouse message later nothing is selected any more.
+            wm::SendMessageW(tree, wm::WM_LBUTTONUP, 0, 0);
             assert!(
-                !row_selected(tree, item),
-                "the highlight goes away with the click that made it"
+                !controls::tree_has_selection(tree),
+                "a mouse message must not leave a row selected"
             );
-            assert!(!controls::tree_has_selection(tree));
-            // The check change of that same click arrives after this one and
-            // still needs the provenance, so reading it must not consume it.
-            assert!(
-                crate::take_tree_input(tree),
-                "one click has to serve the selection change and the check change"
-            );
-            // A selection the keyboard moved to stays: it is the only cursor the
-            // keyboard user has.
+            assert!(!row_selected(tree, item));
+            // A selection no mouse message made - the keyboard's - stays: it is
+            // the only cursor a keyboard user has.
             wm::SendMessageW(
                 tree,
                 Controls::TVM_SELECTITEM,
                 Controls::TVGN_CARET as usize,
                 item,
             );
-            app.on_notify(&sel as *const _ as LPARAM);
+            wm::SendMessageW(tree, wm::WM_KEYDOWN, 0x28, 0);
             assert!(
-                row_selected(tree, item),
-                "a keyboard selection is not a mouse click"
+                controls::tree_has_selection(tree),
+                "the keyboard keeps the row it moved to"
             );
             wm::DestroyWindow(hwnd);
         }
@@ -1745,7 +1725,19 @@ mod layout_tests {
             let after = group_on();
             assert_eq!(after, before, "a click the model is not told about must not move it");
 
-            // 2. The expand glyph. Nothing about a box may change on it.
+            // 2. The label. Pressing the text of a row is the other half of the
+            // report: it must not leave the row looking picked either.
+            let (lx, ly) = part_point(tree, group, Controls::TVHT_ONITEMLABEL)
+                .unwrap_or_else(|| panic!("no label on the row of {group:#x}"));
+            crate::note_tree_input(tree);
+            click_and_pump(tree, lx, ly);
+            assert!(
+                !controls::tree_has_selection(tree),
+                "a label click leaves no selected row"
+            );
+            assert!(!row_selected(tree, group));
+
+            // 3. The expand glyph. Nothing about a box may change on it.
             CAPTURING.with(|c| c.set(true));
             let states = with_app(|a| state::leaf_states(&a.groups)).unwrap();
             let (rows, boxes) = with_app(|a| {
