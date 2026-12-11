@@ -6,7 +6,7 @@ pub mod settings;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::SystemServices::{
-    SS_CENTER, SS_CENTERIMAGE, SS_LEFT, SS_NOTIFY, SS_OWNERDRAW,
+    SS_CENTER, SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOTIFY, SS_OWNERDRAW,
 };
 use windows_sys::Win32::UI::Controls;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -26,8 +26,17 @@ pub unsafe fn label(parent: HWND, text: &str, style: u32, id: i32, font: HFONT) 
     )
 }
 
+/// Left-aligned single-line text. `SS_ENDELLIPSIS` ends a line that does not fit
+/// with an ellipsis instead of cutting the last glyph in half, which is what the
+/// narrowest window would otherwise show for the log label and the flow lines.
 pub unsafe fn left_label(parent: HWND, text: &str, id: i32, font: HFONT) -> HWND {
-    label(parent, text, SS_LEFT | SS_CENTERIMAGE, id, font)
+    label(
+        parent,
+        text,
+        SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
+        id,
+        font,
+    )
 }
 
 pub unsafe fn center_label(parent: HWND, text: &str, id: i32, font: HFONT) -> HWND {
@@ -53,7 +62,13 @@ pub unsafe fn owner_draw(parent: HWND, id: i32, font: HFONT) -> HWND {
 }
 
 pub unsafe fn link_label(parent: HWND, text: &str, id: i32, font: HFONT) -> HWND {
-    label(parent, text, SS_LEFT | SS_NOTIFY | SS_CENTERIMAGE, id, font)
+    label(
+        parent,
+        text,
+        SS_LEFT | SS_NOTIFY | SS_CENTERIMAGE | SS_ENDELLIPSIS,
+        id,
+        font,
+    )
 }
 
 pub unsafe fn button(parent: HWND, text: &str, id: i32, font: HFONT) -> HWND {

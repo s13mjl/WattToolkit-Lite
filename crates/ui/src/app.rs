@@ -1,4 +1,4 @@
-﻿//! UI state machine: all control events are handled here, and every page is
+//! UI state machine: all control events are handled here, and every page is
 //! populated from this single `App`.
 
 use std::cell::Cell;
@@ -1091,8 +1091,8 @@ mod layout_tests {
                 "RegisterClassExW failed"
             );
         }
-        check(96, &[(960, 680), (528, 508)]);
-        check(144, &[(1440, 1020), (792, 762)]);
+        check(96, &[(528, 508), (960, 680), (1600, 1000)]);
+        check(144, &[(792, 762), (1440, 1020), (2400, 1500)]);
     }
 
     /// The tree has to carry every leaf of the manifest, and the check image the
@@ -1823,11 +1823,50 @@ mod layout_tests {
         }
     }
 
+    /// BitBlt the window's client area into `%TEMP%\wtlite-ui-<name>.raw`
+    /// (8-byte width/height header, then top-down BGRA).
+    unsafe fn shoot(hwnd: HWND, name: &str) {
+        use windows_sys::Win32::Graphics::Gdi;
+        let client = win32::client_rect(hwnd);
+        let src = Gdi::GetDC(hwnd);
+        let mem = Gdi::CreateCompatibleDC(src);
+        let bmp = Gdi::CreateCompatibleBitmap(src, client.w, client.h);
+        let old = Gdi::SelectObject(mem, bmp as Gdi::HGDIOBJ);
+        Gdi::BitBlt(mem, 0, 0, client.w, client.h, src, 0, 0, Gdi::SRCCOPY);
+        let mut bmi: Gdi::BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<Gdi::BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = client.w;
+        bmi.bmiHeader.biHeight = -client.h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        let mut buf = vec![0u8; (client.w * client.h * 4) as usize];
+        let lines = Gdi::GetDIBits(
+            mem,
+            bmp,
+            0,
+            client.h as u32,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut bmi,
+            Gdi::DIB_RGB_COLORS,
+        );
+        Gdi::SelectObject(mem, old);
+        Gdi::DeleteObject(bmp as Gdi::HGDIOBJ);
+        Gdi::DeleteDC(mem);
+        Gdi::ReleaseDC(hwnd, src);
+        assert_eq!(lines, client.h, "captured {name}");
+        let mut out = Vec::with_capacity(buf.len() + 8);
+        out.extend_from_slice(&(client.w as u32).to_le_bytes());
+        out.extend_from_slice(&(client.h as u32).to_le_bytes());
+        out.extend_from_slice(&buf);
+        let path = std::env::temp_dir().join(format!("wtlite-ui-{name}.raw"));
+        std::fs::write(&path, out).unwrap();
+    }
+
     /// Not an assertion: build the real UI, show it and dump the client area as
     /// raw BGRA so the picture can be looked at (used while chasing visual
     /// problems). Ignored by default.
     #[test]
-    #[ignore = "writes a snapshot to %TEMP%\\wtlite-ui.raw"]
+    #[ignore = "writes a snapshot per page to %TEMP%\\wtlite-ui-<page>.raw"]
     fn capture_ui_snapshot() {
         use windows_sys::Win32::Graphics::Gdi;
         unsafe {
@@ -1871,13 +1910,7 @@ mod layout_tests {
             // panel's first erase already has its brush.
             crate::DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
             wm::ShowWindow(hwnd, wm::SW_SHOWNA);
-            Gdi::RedrawWindow(
-                hwnd,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
-            );
-            let client = win32::client_rect(hwnd);
+
             let cases: [(&str, MainTab, AccTab, SettingsTab); 9] = [
                 ("platform", MainTab::Accelerator, AccTab::Platform, SettingsTab::General),
                 ("services", MainTab::Accelerator, AccTab::Services, SettingsTab::General),
@@ -1889,69 +1922,51 @@ mod layout_tests {
                 ("accelerate", MainTab::Settings, AccTab::Platform, SettingsTab::Accelerate),
                 ("about", MainTab::Settings, AccTab::Platform, SettingsTab::About),
             ];
-            for (name, main, acc, set) in cases {
-                with_app(|a| {
-                    a.main_tab = main;
-                    a.acc_tab = acc;
-                    a.settings_tab = set;
-                    a.layout();
-                });
-                let (main_tabs, acc_tabs, settings_tabs) = with_app(|a| {
-                    (a.ui.main_tabs, a.ui.acc_tabs, a.ui.settings_tabs)
-                })
-                .unwrap();
-                controls::tabs_set_sel(main_tabs, if main == MainTab::Settings { 1 } else { 0 });
-                controls::tabs_set_sel(
-                    acc_tabs,
-                    match acc {
-                        AccTab::Platform => 0,
-                        AccTab::Services => 1,
-                        AccTab::Scripts => 2,
-                        AccTab::Logs => 3,
-                        AccTab::Traffic => 4,
-                        AccTab::NetTest => 5,
-                    },
-                );
-                controls::tabs_set_sel(settings_tabs, set.index() as i32);
-                Gdi::RedrawWindow(
+            // The default size and the minimum one: the six sub-tabs and every
+            // page at their narrowest, which is where a layout breaks if it can.
+            for (suffix, width, height) in [("", 960, 680), ("-min", 528, 508)] {
+                let (ow, oh) = win32::adjusted_window_size(width, height, 96);
+                wm::SetWindowPos(
                     hwnd,
-                    std::ptr::null(),
                     std::ptr::null_mut(),
-                    Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
-                );
-                let src = Gdi::GetDC(hwnd);
-                let mem = Gdi::CreateCompatibleDC(src);
-                let bmp = Gdi::CreateCompatibleBitmap(src, client.w, client.h);
-                let old = Gdi::SelectObject(mem, bmp as Gdi::HGDIOBJ);
-                Gdi::BitBlt(mem, 0, 0, client.w, client.h, src, 0, 0, Gdi::SRCCOPY);
-                let mut bmi: Gdi::BITMAPINFO = std::mem::zeroed();
-                bmi.bmiHeader.biSize = std::mem::size_of::<Gdi::BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = client.w;
-                bmi.bmiHeader.biHeight = -client.h;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                let mut buf = vec![0u8; (client.w * client.h * 4) as usize];
-                let lines = Gdi::GetDIBits(
-                    mem,
-                    bmp,
                     0,
-                    client.h as u32,
-                    buf.as_mut_ptr() as *mut core::ffi::c_void,
-                    &mut bmi,
-                    Gdi::DIB_RGB_COLORS,
+                    0,
+                    ow,
+                    oh,
+                    wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
                 );
-                Gdi::SelectObject(mem, old);
-                Gdi::DeleteObject(bmp as Gdi::HGDIOBJ);
-                Gdi::DeleteDC(mem);
-                Gdi::ReleaseDC(hwnd, src);
-                assert_eq!(lines, client.h, "captured {name}");
-                let mut out = Vec::with_capacity(buf.len() + 8);
-                out.extend_from_slice(&(client.w as u32).to_le_bytes());
-                out.extend_from_slice(&(client.h as u32).to_le_bytes());
-                out.extend_from_slice(&buf);
-                let path = std::env::temp_dir().join(format!("wtlite-ui-{name}.raw"));
-                std::fs::write(&path, out).unwrap();
+                for (name, main, acc, set) in cases {
+                    with_app(|a| {
+                        a.main_tab = main;
+                        a.acc_tab = acc;
+                        a.settings_tab = set;
+                        a.layout();
+                    });
+                    let (main_tabs, acc_tabs, settings_tabs) =
+                        with_app(|a| (a.ui.main_tabs, a.ui.acc_tabs, a.ui.settings_tabs)).unwrap();
+                    controls::tabs_set_sel(main_tabs, if main == MainTab::Settings { 1 } else { 0 });
+                    controls::tabs_set_sel(
+                        acc_tabs,
+                        match acc {
+                            AccTab::Platform => 0,
+                            AccTab::Services => 1,
+                            AccTab::Scripts => 2,
+                            AccTab::Logs => 3,
+                            AccTab::Traffic => 4,
+                            AccTab::NetTest => 5,
+                        },
+                    );
+                    controls::tabs_set_sel(settings_tabs, set.index() as i32);
+                    Gdi::RedrawWindow(
+                        hwnd,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+                    );
+                    shoot(hwnd, &format!("{name}{suffix}"));
+                }
             }
+
             crate::DARK_BRUSH.with(|b| {
                 let brush = b.replace(std::ptr::null_mut());
                 if !brush.is_null() {
