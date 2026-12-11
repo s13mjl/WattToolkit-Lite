@@ -315,7 +315,11 @@ unsafe extern "system" fn main_proc(
         }
         _ => {
             if msg == tray::taskbar_created_message() && msg != 0 {
-                tray::readd_if_enabled();
+                // Explorer restarted, or the shell was not ready for the first
+                // add: whichever it was, the close-to-tray behaviour has to
+                // follow whether the icon is really on screen now.
+                let enabled = tray::readd_if_enabled();
+                with_app(|a| a.tray_enabled = enabled);
                 0
             } else {
                 wm::DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -421,6 +425,9 @@ pub fn run(icon: IconData) -> Result<(), String> {
         // minimized-to-tray start (`Startup.Commands`: `IsMinimize = silence`).
         let silence = cli.silence || startup_proxy.is_some();
         let minimize = minimize || silence;
+        // Starting hidden with no tray icon leaves nothing to click: the window
+        // could not be brought back (and the process could not even be found).
+        let minimize = minimize && tray_enabled;
         if minimize {
             with_app(|a| a.hidden_to_tray = true);
         } else {

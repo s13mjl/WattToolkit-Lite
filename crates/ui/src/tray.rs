@@ -17,6 +17,9 @@ struct TrayState {
     icon: wm::HICON,
     menu: wm::HMENU,
     taskbar_created: u32,
+    /// Whether the settings ask for a tray icon, whether or not it could be
+    /// added: the shell may not have been ready when the program started.
+    want: bool,
     enabled: bool,
 }
 
@@ -68,6 +71,7 @@ pub unsafe fn init(hwnd: HWND, icon: wm::HICON, want_enabled: bool) -> bool {
             icon,
             menu,
             taskbar_created,
+            want: want_enabled,
             enabled,
         })
     });
@@ -80,6 +84,7 @@ pub unsafe fn set_enabled(want: bool) -> bool {
         let Some(state) = guard.as_mut() else {
             return false;
         };
+        state.want = want;
         if want {
             if !state.enabled {
                 state.enabled = add_icon(state.hwnd, state.icon);
@@ -92,15 +97,20 @@ pub unsafe fn set_enabled(want: bool) -> bool {
     })
 }
 
-pub unsafe fn readd_if_enabled() {
+/// Re-add the icon after Explorer restarted the taskbar, and retry the first add
+/// when the shell was not ready while the program started. Returns whether the
+/// icon is on screen now, so the close-to-tray behaviour follows it.
+pub unsafe fn readd_if_enabled() -> bool {
     TRAY.with(|t| {
         let mut guard = t.borrow_mut();
-        if let Some(state) = guard.as_mut() {
-            if state.enabled {
-                add_icon(state.hwnd, state.icon);
-            }
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        if state.want {
+            state.enabled = add_icon(state.hwnd, state.icon);
         }
-    });
+        state.enabled
+    })
 }
 
 pub fn taskbar_created_message() -> u32 {
