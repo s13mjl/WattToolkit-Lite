@@ -149,7 +149,7 @@ pub unsafe fn rebuild_platform(app: &mut App) {
     for g in &app.groups {
         let label = format!("{} ({} 项)", g.name, state::count_group_leaves(g));
         let group_item =
-            controls::tree_insert(tree, TVI_ROOT, &label, Some(state::group_enabled(g)), false);
+            controls::tree_insert(tree, TVI_ROOT, &label, Some(state::group_enabled(g)));
         if group_item == 0 {
             continue;
         }
@@ -165,6 +165,10 @@ pub unsafe fn rebuild_platform(app: &mut App) {
                 &mut app.platform_leaves,
             );
         }
+        // The previous UI had every group open by default (`collapsed` empty meant
+        // "all expanded"). Expanding only now, once the children exist, is also
+        // the only way the state sticks: an item without children cannot expand.
+        controls::tree_expand(tree, group_item);
     }
 }
 
@@ -186,7 +190,6 @@ unsafe fn insert_project(
             parent,
             &label,
             Some(p.three_state_enable == Some(true)),
-            false,
         );
         if item != 0 {
             nodes.insert(item, NodeRef::Leaf(p.id.clone()));
@@ -194,10 +197,12 @@ unsafe fn insert_project(
         }
     } else {
         let label = format!("{} ({} 项)", p.name, state::count_project_leaves(p));
-        let item = controls::tree_insert(tree, parent, &label, None, true);
+        let item = controls::tree_insert(tree, parent, &label, None);
         for c in &p.items {
             insert_project(tree, item, c, nodes, leaves);
         }
+        // Containers were `default_open(true)` in the previous UI.
+        controls::tree_expand(tree, item);
     }
 }
 
@@ -209,13 +214,16 @@ pub unsafe fn rebuild_services(app: &mut App) {
     controls::tree_clear(tree);
     app.services_leaves.clear();
     for g in &app.groups {
-        let group_item = controls::tree_insert(tree, TVI_ROOT, &g.name, None, true);
+        let group_item = controls::tree_insert(tree, TVI_ROOT, &g.name, None);
         if group_item == 0 {
             continue;
         }
         for p in &g.items {
             insert_service_leaves(tree, group_item, p, &mut app.services_leaves);
         }
+        // Every group is a plain header here, so it has to be open or the whole
+        // service list is just group names.
+        controls::tree_expand(tree, group_item);
     }
 }
 
@@ -231,7 +239,6 @@ unsafe fn insert_service_leaves(
             parent,
             &p.name,
             Some(p.three_state_enable == Some(true)),
-            false,
         );
         if item != 0 {
             leaves.insert(p.id.clone(), item);

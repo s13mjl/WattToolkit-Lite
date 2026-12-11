@@ -35,10 +35,6 @@ fn state_image(index: u32) -> u32 {
     index << 12
 }
 
-fn parent_mask(expand: bool) -> u32 {
-    Controls::TVIS_STATEIMAGEMASK | if expand { Controls::TVIS_EXPANDED } else { 0 }
-}
-
 pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool) -> HWND {
     let mut style = Controls::TVS_CHECKBOXES | Controls::TVS_SHOWSELALWAYS | wm::WS_TABSTOP;
     if !flat {
@@ -58,12 +54,15 @@ pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool)
 
 /// Insert a node. `checked` = None renders no checkbox (containers/group headers
 /// in the flat services tree); Some(true/false) renders a checkbox.
+///
+/// Expansion is a separate step (`tree_expand`) taken after the item's children
+/// exist: an item that still has no children cannot be expanded, so asking for
+/// the expanded state here would be dropped by the control.
 pub unsafe fn tree_insert(
     hwnd: HWND,
     parent_item: Controls::HTREEITEM,
     text: &str,
     checked: Option<bool>,
-    expanded: bool,
 ) -> Controls::HTREEITEM {
     let _g = suppress();
     let text_w = wide(text);
@@ -75,31 +74,27 @@ pub unsafe fn tree_insert(
         Some(on) => state_image(if on { 2 } else { 1 }),
         None => 0,
     };
-    if expanded {
-        item.state |= Controls::TVIS_EXPANDED;
-    }
-    item.stateMask = parent_mask(expanded)
-        | if checked.is_none() {
-            Controls::TVIS_STATEIMAGEMASK
-        } else {
-            0
-        };
+    item.stateMask = Controls::TVIS_STATEIMAGEMASK;
 
     let mut ins: Controls::TVINSERTSTRUCTW = std::mem::zeroed();
     ins.hParent = parent_item;
     ins.hInsertAfter = Controls::TVI_LAST;
     ins.Anonymous.item = item;
 
-    let h = wm::SendMessageW(
+    wm::SendMessageW(
         hwnd,
         Controls::TVM_INSERTITEMW,
         0,
         &ins as *const _ as LPARAM,
-    ) as Controls::HTREEITEM;
-    if expanded && h != 0 {
-        wm::SendMessageW(hwnd, Controls::TVM_EXPAND, Controls::TVE_EXPAND as usize, h);
+    ) as Controls::HTREEITEM
+}
+
+pub unsafe fn tree_expand(hwnd: HWND, item: Controls::HTREEITEM) {
+    if item == 0 {
+        return;
     }
-    h
+    let _g = suppress();
+    wm::SendMessageW(hwnd, Controls::TVM_EXPAND, Controls::TVE_EXPAND as usize, item);
 }
 
 pub unsafe fn tree_clear(hwnd: HWND) {
