@@ -498,3 +498,109 @@ pub fn run(icon: IconData) -> Result<(), String> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::Controls;
+
+    unsafe extern "system" fn plain_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        wm::DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// A page label has to be painted with the colour the themed tab control
+    /// fills its body with (the window face colour) - a hardcoded colour puts a
+    /// visible rectangle behind every label. The log panel keeps its dark
+    /// palette.
+    #[test]
+    fn labels_use_the_window_face_colour_and_the_log_panel_stays_dark() {
+        unsafe {
+            let class = win32::wide("WtliteColorTest");
+            assert!(
+                win32::register_class(
+                    class.as_ptr(),
+                    Some(plain_proc),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                "RegisterClassExW failed"
+            );
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                0,
+                0,
+                200,
+                200,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let label = win32::create_control(
+                hwnd,
+                Controls::WC_STATICW,
+                "label",
+                0,
+                0,
+                ids::TRAFFIC_UP,
+                win32::Rect::default(),
+                std::ptr::null_mut(),
+            );
+            let memo = win32::create_control(
+                hwnd,
+                Controls::WC_EDITW,
+                "",
+                wm::ES_READONLY as u32,
+                0,
+                ids::LOGS_EDIT,
+                win32::Rect::default(),
+                std::ptr::null_mut(),
+            );
+            DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
+            let dc = Gdi::CreateCompatibleDC(std::ptr::null_mut());
+            let face = Gdi::GetSysColor(Gdi::COLOR_BTNFACE) & 0x00FF_FFFF;
+
+            let brush = ctl_color_static(dc as usize, label as isize);
+            assert_eq!(
+                Gdi::GetBkColor(dc) & 0x00FF_FFFF,
+                face,
+                "label background is the face colour"
+            );
+            assert_eq!(
+                brush,
+                Gdi::GetSysColorBrush(Gdi::COLOR_BTNFACE) as isize,
+                "label brush is the face brush"
+            );
+
+            let brush = ctl_color_static(dc as usize, memo as isize);
+            assert_eq!(
+                Gdi::GetBkColor(dc) & 0x00FF_FFFF,
+                win32::rgb(33, 36, 43),
+                "log panel background is dark"
+            );
+            assert_eq!(
+                brush,
+                DARK_BRUSH.with(|b| b.get()) as isize,
+                "log panel keeps its own brush"
+            );
+
+            Gdi::DeleteDC(dc);
+            DARK_BRUSH.with(|b| {
+                let brush = b.replace(std::ptr::null_mut());
+                if !brush.is_null() {
+                    Gdi::DeleteObject(brush as Gdi::HGDIOBJ);
+                }
+            });
+            wm::DestroyWindow(hwnd);
+        }
+    }
+}
