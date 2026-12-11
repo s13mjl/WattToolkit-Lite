@@ -45,19 +45,25 @@ const WM_APP_PIPE_COMMAND: u32 = wm::WM_APP + 5;
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
     pub(crate) static DARK_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
-    static LAST_MOUSE_DOWN: Cell<(usize, Instant)> =
+    static LAST_TREE_INPUT: Cell<(usize, Instant)> =
         Cell::new((0, Instant::now()));
 }
 
-/// Record the target of a real (posted) mouse-down. Tree check notifications
-/// caused by TVM_SETITEM are indistinguishable from user clicks except for this
-/// provenance, so only a notification following a click on that tree is applied.
-pub(crate) fn note_mouse_down(hwnd: HWND) {
-    LAST_MOUSE_DOWN.with(|c| c.set((hwnd as usize, Instant::now())));
+/// Record that the user operated `hwnd` (a tree): a mouse button went down on it,
+/// or space was pressed to toggle the focused box.
+///
+/// Tree check notifications caused by `TVM_SETITEM` are indistinguishable from
+/// user input except for this provenance, so only a notification following real
+/// input may move the model. The control also reports check-state changes it
+/// makes on its own - initialising its state images on first paint, and opening
+/// or closing a collapsed row - and those are not a tick.
+pub(crate) fn note_tree_input(hwnd: HWND) {
+    LAST_TREE_INPUT.with(|c| c.set((hwnd as usize, Instant::now())));
 }
 
-pub(crate) fn take_tree_click(hwnd: HWND) -> bool {
-    LAST_MOUSE_DOWN.with(|c| {
+/// Consume the provenance: true once, for the check change that input caused.
+pub(crate) fn take_tree_input(hwnd: HWND) -> bool {
+    LAST_TREE_INPUT.with(|c| {
         let (last, at) = c.get();
         if last == hwnd as usize && at.elapsed() < Duration::from_secs(2) {
             c.set((0, Instant::now()));
@@ -65,6 +71,15 @@ pub(crate) fn take_tree_click(hwnd: HWND) -> bool {
         } else {
             false
         }
+    })
+}
+
+/// The same provenance without consuming it. The selection change a click makes
+/// arrives before the check change of that same click, and both have to see it.
+pub(crate) fn tree_input_recent(hwnd: HWND) -> bool {
+    LAST_TREE_INPUT.with(|c| {
+        let (last, at) = c.get();
+        last == hwnd as usize && at.elapsed() < Duration::from_secs(2)
     })
 }
 
@@ -474,8 +489,15 @@ pub fn run(icon: IconData) -> Result<(), String> {
             }
             // A double-click's second press arrives as WM_LBUTTONDBLCLK, not
             // WM_LBUTTONDOWN; both toggle a tree check, so both are provenance.
+            // Space toggles the focused box too, and the keyboard never sends a
+            // mouse message at all.
             if msg.message == wm::WM_LBUTTONDOWN || msg.message == wm::WM_LBUTTONDBLCLK {
-                note_mouse_down(msg.hwnd);
+                note_tree_input(msg.hwnd);
+            } else if msg.message == wm::WM_KEYDOWN
+                && msg.wParam
+                    == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE as usize
+            {
+                note_tree_input(msg.hwnd);
             }
             let mut handled = 0;
             for d in dialogs::all() {

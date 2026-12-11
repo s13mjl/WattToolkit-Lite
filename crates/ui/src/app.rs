@@ -617,19 +617,40 @@ impl App {
             self.layout();
             return 0;
         }
-        if id == ids::PLATFORM_TREE && code == Controls::TVN_ITEMCHANGEDW {
-            let (item, new, old) = controls::tv_item_change(lparam);
-            if controls::check_state_changed(new, old) {
-                pages::accelerator::on_platform_check(self, item);
+        if id == ids::PLATFORM_TREE || id == ids::SERVICES_TREE {
+            let tree = if id == ids::PLATFORM_TREE {
+                self.ui.platform_tree
+            } else {
+                self.ui.services_tree
+            };
+            if code == Controls::TVN_SELCHANGEDW {
+                // Every row here is a check box, and the control selects the row
+                // it was clicked on - a highlight that reads as "this one is
+                // picked" and, with `TVS_SHOWSELALWAYS`, stayed painted even
+                // after the window lost focus. Drop it as soon as the mouse made
+                // it; a selection the keyboard moved to is the only focus the
+                // keyboard user has, so that one stays.
+                if crate::tree_input_recent(tree) && controls::tree_has_selection(tree) {
+                    controls::tree_clear_selection(tree);
+                }
+                return 0;
             }
-            return 0;
-        }
-        if id == ids::SERVICES_TREE && code == Controls::TVN_ITEMCHANGEDW {
-            let (item, new, old) = controls::tv_item_change(lparam);
-            if controls::check_state_changed(new, old) {
-                pages::accelerator::on_service_check(self, item);
+            if code == Controls::TVN_ITEMCHANGEDW {
+                let (item, new, old) = controls::tv_item_change(lparam);
+                if controls::check_state_changed(new, old) {
+                    // `uStateNew` is the state the control moved to; reading it
+                    // back would still return the old image here.
+                    let Some(ctrl) = controls::check_state(new) else {
+                        return 0;
+                    };
+                    if id == ids::PLATFORM_TREE {
+                        pages::accelerator::on_platform_check(self, item, ctrl);
+                    } else {
+                        pages::accelerator::on_service_check(self, item, ctrl);
+                    }
+                }
+                return 0;
             }
-            return 0;
         }
         if id == ids::NETTEST_LIST && code == Controls::NM_CUSTOMDRAW {
             let cd = &mut *(lparam as *mut Controls::NMLVCUSTOMDRAW);
@@ -885,11 +906,20 @@ mod layout_tests {
             return with_app(|app| app.on_draw_item(lparam)).unwrap_or(0);
         }
         if msg == wm::WM_NOTIFY {
+            record_notification(lparam);
             // The network-test list asks for its row colours through this
             // notification, so the snapshot shows them only if it is answered.
             return with_app(|app| app.on_notify(lparam)).unwrap_or(0);
         }
         wm::DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    thread_local! {
+        /// Whether `test_proc` is recording tree notifications, and what it saw:
+        /// `(item, state new, state old, control id)`.
+        static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static CAPTURED: std::cell::RefCell<Vec<(isize, u32, u32, i32)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
     unsafe extern "system" fn test_proc(
@@ -898,7 +928,35 @@ mod layout_tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == wm::WM_NOTIFY {
+            record_notification(lparam);
+        }
         wm::DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// Record the tree notifications the window receives while `CAPTURING` is on.
+    /// Shared by both test procedures, so a measurement can run against the one
+    /// that really forwards to the app.
+    unsafe fn record_notification(lparam: LPARAM) {
+        if !CAPTURING.with(|c| c.get()) {
+            return;
+        }
+        let hdr = &*(lparam as *const Controls::NMHDR);
+        if hdr.code == Controls::TVN_ITEMCHANGEDW {
+            let (item, new, old) = controls::tv_item_change(lparam);
+            CAPTURED.with(|v| v.borrow_mut().push((item, new, old, hdr.idFrom as i32)));
+        }
+    }
+
+    /// Read the selected bit straight from the control, which is what paints the
+    /// row highlight.
+    unsafe fn row_selected(tree: HWND, item: isize) -> bool {
+        let mut tvi: Controls::TVITEMW = std::mem::zeroed();
+        tvi.mask = Controls::TVIF_STATE;
+        tvi.hItem = item;
+        tvi.stateMask = Controls::TVIS_SELECTED;
+        wm::SendMessageW(tree, Controls::TVM_GETITEMW, 0, &mut tvi as *mut _ as LPARAM) != 0
+            && tvi.state & Controls::TVIS_SELECTED != 0
     }
 
     /// Register the plain window class every layout test builds its parent from.
@@ -1226,9 +1284,9 @@ mod layout_tests {
             // Ticking a container's box switches every leaf below it, and the
             // leaves the model just changed are what the control ends up showing.
             let container = containers[0];
-            crate::note_mouse_down(app.ui.platform_tree);
+            crate::note_tree_input(app.ui.platform_tree);
             controls::tree_set_check(app.ui.platform_tree, container, true);
-            pages::accelerator::on_platform_check(&mut app, container);
+            pages::accelerator::on_platform_check(&mut app, container, true);
             let container_id = match app.platform_nodes.get(&container) {
                 Some(NodeRef::Container(id)) => id.clone(),
                 other => panic!("expected a container, got {other:?}"),
@@ -1256,9 +1314,9 @@ mod layout_tests {
                 .next()
                 .map(|(name, item)| (name.clone(), *item))
                 .expect("a services group");
-            crate::note_mouse_down(app.ui.services_tree);
+            crate::note_tree_input(app.ui.services_tree);
             controls::tree_set_check(app.ui.services_tree, group_item, true);
-            pages::accelerator::on_service_check(&mut app, group_item);
+            pages::accelerator::on_service_check(&mut app, group_item, true);
             let enabled = state::enabled_ids(&app.groups);
             let in_group: Vec<String> = app
                 .groups
@@ -1277,6 +1335,540 @@ mod layout_tests {
                 controls::tree_check(app.ui.services_tree, group_item),
                 Some(true),
                 "the group row shows what it switched"
+            );
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Opening or closing a group is the control changing `TVIS_EXPANDED`, not a
+    /// check. A `TVN_ITEMCHANGED` that reported a check image change on such a
+    /// click would be applied to the model as if the box had been ticked, and
+    /// that path rewrites every row of both trees and saves the settings file -
+    /// the pause and the flicker seen while opening a group. This records what
+    /// the control really reports while rows are opened and closed.
+    #[test]
+    fn opening_or_closing_a_row_reports_no_check_change() {
+        unsafe {
+            ensure_test_class();
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            let repaint = || {
+                windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                        | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW
+                        | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+                )
+            };
+            // The state image list is built by the first paint; only after that
+            // do the images exist at all.
+            repaint();
+            let tree = app.ui.platform_tree;
+            let states = state::leaf_states(&app.groups);
+            assert!(!states.is_empty(), "the manifest has leaves");
+            let mut rows: Vec<isize> = app.platform_groups.values().copied().collect();
+            rows.extend(app.platform_leaves.values().copied());
+            rows.extend(
+                app.platform_nodes
+                    .iter()
+                    .filter(|(_, node)| matches!(node, NodeRef::Container(_)))
+                    .map(|(item, _)| *item),
+            );
+            let before: Vec<Option<bool>> = rows
+                .iter()
+                .map(|item| controls::tree_check(tree, *item))
+                .collect();
+
+            // The recorder has to hear the notification before its silence means
+            // anything, so feed it one first.
+            CAPTURING.with(|c| c.set(true));
+            let mut probe: Controls::NMTVITEMCHANGE = std::mem::zeroed();
+            probe.hdr.hwndFrom = tree;
+            probe.hdr.idFrom = ids::PLATFORM_TREE as usize;
+            probe.hdr.code = Controls::TVN_ITEMCHANGEDW;
+            probe.hItem = rows[0];
+            probe.uStateNew = 2 << 12;
+            probe.uStateOld = 1 << 12;
+            // Through the window, so this also proves the class really runs the
+            // recorder and not a plain `DefWindowProc`.
+            wm::SendMessageW(hwnd, wm::WM_NOTIFY, 0, &probe as *const _ as LPARAM);
+            assert_eq!(
+                CAPTURED.with(|v| v.borrow().len()),
+                1,
+                "the recorder sees a notification"
+            );
+            CAPTURED.with(|v| v.borrow_mut().clear());
+
+            for g in &app.groups {
+                let item = app.platform_groups[&g.name];
+                wm::SendMessageW(
+                    tree,
+                    Controls::TVM_EXPAND,
+                    Controls::TVE_COLLAPSE as usize,
+                    item,
+                );
+                wm::SendMessageW(tree, Controls::TVM_EXPAND, Controls::TVE_EXPAND as usize, item);
+            }
+            repaint();
+            CAPTURING.with(|c| c.set(false));
+
+            let seen = CAPTURED.with(|v| std::mem::take(&mut *v.borrow_mut()));
+            let check_changes: Vec<_> = seen
+                .iter()
+                .filter(|(_, new, old, _)| controls::check_state_changed(*new, *old))
+                .copied()
+                .collect();
+            assert!(
+                check_changes.is_empty(),
+                "opening and closing every group reported {} check change(s): {check_changes:?}",
+                check_changes.len()
+            );
+            let after: Vec<Option<bool>> = rows
+                .iter()
+                .map(|item| controls::tree_check(tree, *item))
+                .collect();
+            assert_eq!(
+                after, before,
+                "no box changed while rows were opened and closed"
+            );
+            assert_eq!(
+                state::leaf_states(&app.groups),
+                states,
+                "the model did not move"
+            );
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Every row of either tree is a check box, so the selection the control adds
+    /// on a click says nothing - it only paints one row as if it had been picked,
+    /// and `TVS_SHOWSELALWAYS` kept that paint after the window lost focus. That
+    /// is the "Steam/GitHub is selected" left behind by every tick.
+    #[test]
+    fn a_clicked_row_does_not_stay_looking_selected() {
+        unsafe {
+            ensure_test_class();
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            let tree = app.ui.platform_tree;
+            let style = wm::GetWindowLongW(tree, wm::GWL_STYLE) as u32;
+            assert_eq!(
+                style & Controls::TVS_SHOWSELALWAYS,
+                0,
+                "an unfocused tree must not keep a row painted as selected"
+            );
+            let item = app.platform_groups[&app.groups[0].name];
+            // The selection the control makes on its own when a row is pressed.
+            wm::SendMessageW(
+                tree,
+                Controls::TVM_SELECTITEM,
+                Controls::TVGN_CARET as usize,
+                item,
+            );
+            assert!(
+                row_selected(tree, item),
+                "the control selects the row it is clicked on"
+            );
+            crate::note_tree_input(tree);
+            let mut sel: Controls::NMTREEVIEWW = std::mem::zeroed();
+            sel.hdr.hwndFrom = tree;
+            sel.hdr.idFrom = ids::PLATFORM_TREE as usize;
+            sel.hdr.code = Controls::TVN_SELCHANGEDW;
+            app.on_notify(&sel as *const _ as LPARAM);
+            assert!(
+                !row_selected(tree, item),
+                "the highlight goes away with the click that made it"
+            );
+            assert!(!controls::tree_has_selection(tree));
+            // The check change of that same click arrives after this one and
+            // still needs the provenance, so reading it must not consume it.
+            assert!(
+                crate::take_tree_input(tree),
+                "one click has to serve the selection change and the check change"
+            );
+            // A selection the keyboard moved to stays: it is the only cursor the
+            // keyboard user has.
+            wm::SendMessageW(
+                tree,
+                Controls::TVM_SELECTITEM,
+                Controls::TVGN_CARET as usize,
+                item,
+            );
+            app.on_notify(&sel as *const _ as LPARAM);
+            assert!(
+                row_selected(tree, item),
+                "a keyboard selection is not a mouse click"
+            );
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// A check change the control reports with no input behind it - first paint,
+    /// a collapsed row being opened, a write that outlived its guard - must not
+    /// move the model. The old build applied it, saved the settings file and
+    /// rewrote every row from something the user never did.
+    #[test]
+    fn a_check_change_without_input_is_undone() {
+        unsafe {
+            ensure_test_class();
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            app.trees_ready = true;
+            let tree = app.ui.platform_tree;
+            let (id, item) = app
+                .platform_leaves
+                .iter()
+                .next()
+                .map(|(id, item)| (id.clone(), *item))
+                .expect("a leaf");
+            let model = state::leaf_states(&app.groups)[&id];
+            // What the control would have changed itself; no input was recorded.
+            controls::tree_set_check(tree, item, !model);
+            pages::accelerator::on_platform_check(&mut app, item, !model);
+            assert_eq!(
+                state::leaf_states(&app.groups)[&id],
+                model,
+                "a report with no input behind it must not move the model"
+            );
+            assert_eq!(
+                controls::tree_check(tree, item),
+                Some(model),
+                "the control is put back on the model"
+            );
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Post a click and run the messages the way the real loop does.
+    unsafe fn click_and_pump(tree: HWND, x: i32, y: i32) -> Duration {
+        let at = ((y as isize) << 16) | (x as isize & 0xffff);
+        let started = Instant::now();
+        // `MK_LBUTTON` - the bindings do not carry the key-state constant.
+        wm::PostMessageW(tree, wm::WM_LBUTTONDOWN, 0x0001, at);
+        wm::PostMessageW(tree, wm::WM_LBUTTONUP, 0, at);
+        let mut msg: wm::MSG = std::mem::zeroed();
+        for _ in 0..200 {
+            if wm::PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE) == 0 {
+                break;
+            }
+            wm::TranslateMessage(&msg);
+            wm::DispatchMessageW(&msg);
+        }
+        started.elapsed()
+    }
+
+    /// The point the mouse has to be at to hit one part of a row: the check box
+    /// (`TVHT_ONITEMSTATEICON`) or the expand glyph (`TVHT_ONITEMBUTTON`). Found
+    /// with the control's own hit test, because that is what the mouse resolves
+    /// against; `TVM_GETITEMRECT` answered nothing for an item that is on screen,
+    /// and a guessed offset would click the wrong thing.
+    unsafe fn part_point(tree: HWND, item: isize, flag: u32) -> Option<(i32, i32)> {
+        let client = win32::client_rect(tree);
+        let mut row_y = None;
+        for y in 0..client.h.min(400) {
+            let mut info: Controls::TVHITTESTINFO = std::mem::zeroed();
+            info.pt = POINT { x: 2, y };
+            wm::SendMessageW(tree, Controls::TVM_HITTEST, 0, &mut info as *mut _ as LPARAM);
+            if info.hItem == item {
+                row_y = Some(y);
+                break;
+            }
+        }
+        let top = row_y?;
+        // Down to the bottom of the same row, so the click lands in its middle
+        // instead of on the row's first pixel.
+        let mut bottom = top;
+        for y in top..client.h {
+            let mut info: Controls::TVHITTESTINFO = std::mem::zeroed();
+            info.pt = POINT { x: 2, y };
+            wm::SendMessageW(tree, Controls::TVM_HITTEST, 0, &mut info as *mut _ as LPARAM);
+            if info.hItem != item {
+                break;
+            }
+            bottom = y;
+        }
+        let y = (top + bottom) / 2;
+        let (mut lo, mut hi) = (None, None);
+        for x in 0..client.w {
+            let mut info: Controls::TVHITTESTINFO = std::mem::zeroed();
+            info.pt = POINT { x, y };
+            wm::SendMessageW(tree, Controls::TVM_HITTEST, 0, &mut info as *mut _ as LPARAM);
+            if info.hItem != item || info.flags & flag == 0 {
+                continue;
+            }
+            if lo.is_none() {
+                lo = Some(x);
+            }
+            hi = Some(x);
+        }
+        Some(((lo? + hi?) / 2, y))
+    }
+
+    unsafe fn row_state(tree: HWND, item: isize, mask: u32) -> u32 {
+        let mut tvi: Controls::TVITEMW = std::mem::zeroed();
+        tvi.mask = Controls::TVIF_STATE;
+        tvi.hItem = item;
+        tvi.stateMask = mask;
+        if wm::SendMessageW(tree, Controls::TVM_GETITEMW, 0, &mut tvi as *mut _ as LPARAM) == 0 {
+            return 0;
+        }
+        tvi.state & mask
+    }
+
+    /// A real click, posted and dispatched through the control, is the only way
+    /// to see what the tree itself does: the check-box hit turns into a state
+    /// image change *and* a row selection, and the expand glyph turns into an
+    /// expansion. The selection it leaves behind is the one the user reported, so
+    /// it is measured here instead of inferred.
+    #[test]
+    fn a_real_click_never_leaves_a_row_selected() {
+        unsafe {
+            let class = win32::wide("WtliteClickTest");
+            let _ = win32::register_class(
+                class.as_ptr(),
+                Some(capture_proc),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                    | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW
+                    | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            );
+            app.trees_ready = true;
+            pages::accelerator::sync_checks(&mut app);
+            let tree = app.ui.platform_tree;
+            let group = app.platform_groups[&app.groups[0].name];
+            // The window has to answer the notifications, so the app lives where
+            // `with_app` looks - the same place `main_proc` finds it.
+            crate::APP.with(|cell| *cell.borrow_mut() = Some(Box::new(app)));
+            let group_on = || with_app(|a| state::group_enabled(&a.groups[0])).unwrap();
+
+            // 1. The check box itself. The control flips its own image on this
+            // click; the model follows the `TVN_ITEMCHANGED` that reports it, and
+            // that notification is a version 6 one - this harness has no
+            // application manifest, so it runs the legacy control and never sees
+            // it. The handler side of that is covered by the fabricated
+            // notification tests above.
+            let before = group_on();
+            let (cx, cy) = part_point(tree, group, Controls::TVHT_ONITEMSTATEICON)
+                .unwrap_or_else(|| panic!("no check box on the row of {group:#x}"));
+            crate::note_tree_input(tree);
+            let elapsed = click_and_pump(tree, cx, cy);
+            let box_after = controls::tree_check(tree, group);
+            println!(
+                "check click at {cx},{cy}: box {before} -> {box_after:?}, selected={}, took {elapsed:?}",
+                controls::tree_has_selection(tree)
+            );
+            assert_eq!(box_after, Some(!before), "the click lands on the box");
+            assert!(
+                !row_selected(tree, group),
+                "the row must not be left painted as selected"
+            );
+            assert!(!controls::tree_has_selection(tree));
+            let after = group_on();
+            assert_eq!(after, before, "a click the model is not told about must not move it");
+
+            // 2. The expand glyph. Nothing about a box may change on it.
+            CAPTURING.with(|c| c.set(true));
+            let states = with_app(|a| state::leaf_states(&a.groups)).unwrap();
+            let (rows, boxes) = with_app(|a| {
+                let rows: Vec<isize> = a
+                    .platform_groups
+                    .values()
+                    .copied()
+                    .chain(a.platform_leaves.values().copied())
+                    .collect();
+                let boxes: Vec<Option<bool>> = rows
+                    .iter()
+                    .map(|item| controls::tree_check(a.ui.platform_tree, *item))
+                    .collect();
+                (rows, boxes)
+            })
+            .unwrap();
+            let (gx, gy) = part_point(tree, group, Controls::TVHT_ONITEMBUTTON)
+                .unwrap_or_else(|| panic!("no expand glyph on the row of {group:#x}"));
+            crate::note_tree_input(tree);
+            let elapsed = click_and_pump(tree, gx, gy);
+            CAPTURING.with(|c| c.set(false));
+            let expanded = row_state(tree, group, Controls::TVIS_EXPANDED) != 0;
+            let seen = CAPTURED.with(|v| std::mem::take(&mut *v.borrow_mut()));
+            let check_changes: Vec<_> = seen
+                .iter()
+                .filter(|(_, new, old, _)| controls::check_state_changed(*new, *old))
+                .copied()
+                .collect();
+            println!(
+                "expand click at {gx},{gy}: expanded={expanded}, \
+                 notifications={}, check changes={}, took {elapsed:?}",
+                seen.len(),
+                check_changes.len()
+            );
+            assert!(!expanded, "a row that was open is closed by its glyph");
+            assert!(
+                check_changes.is_empty(),
+                "opening a row reported a check change: {check_changes:?}"
+            );
+            let boxes_after: Vec<Option<bool>> = rows
+                .iter()
+                .map(|item| controls::tree_check(tree, *item))
+                .collect();
+            assert_eq!(boxes_after, boxes, "no box may change on an expand click");
+            assert_eq!(
+                with_app(|a| state::leaf_states(&a.groups)).unwrap(),
+                states,
+                "the model may not change on an expand click"
+            );
+            assert!(
+                !controls::tree_has_selection(tree),
+                "an expand click must not leave a selected row either"
+            );
+            crate::APP.with(|cell| drop(cell.borrow_mut().take()));
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The fetched manifest arrives a moment after startup and rebuilds both
+    /// trees. A rebuild must not reopen a group the user closed, nor throw the
+    /// view back to the first row - that is the tree jumping under the user's
+    /// hands right after they open or close a group.
+    #[test]
+    fn a_rebuilt_tree_keeps_its_closed_rows_and_its_view() {
+        unsafe {
+            ensure_test_class();
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                    | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW
+                    | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            );
+            let tree = app.ui.platform_tree;
+            let last = app.groups[app.groups.len() - 1].name.clone();
+            let item = app.platform_groups[&last];
+            wm::SendMessageW(tree, Controls::TVM_EXPAND, Controls::TVE_COLLAPSE as usize, item);
+            // One line down, so the row at the top is not the first row either -
+            // otherwise "kept the view" would be satisfied by scrolling to the
+            // top.
+            wm::SendMessageW(tree, wm::WM_VSCROLL, wm::SB_LINEDOWN as usize, 0);
+            let top_before = app
+                .platform_nodes
+                .get(&controls::tree_first_visible(tree))
+                .map(|node| format!("{node:?}"))
+                .expect("a first visible row");
+
+            pages::accelerator::rebuild_platform(&mut app);
+
+            let last_item = app.platform_groups[&last];
+            assert!(
+                !controls::tree_expanded(tree, last_item),
+                "the group the user closed is still closed after the rebuild"
+            );
+            let top_after = app
+                .platform_nodes
+                .get(&controls::tree_first_visible(tree))
+                .map(|node| format!("{node:?}"));
+            assert_eq!(
+                top_after,
+                Some(top_before),
+                "the rebuild keeps the row that was at the top of the view"
             );
             wm::DestroyWindow(hwnd);
         }

@@ -36,7 +36,9 @@ fn state_image(index: u32) -> u32 {
 }
 
 pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool) -> HWND {
-    let mut style = Controls::TVS_CHECKBOXES | Controls::TVS_SHOWSELALWAYS | wm::WS_TABSTOP;
+    // No `TVS_SHOWSELALWAYS`: every row here is a check box, and a selection the
+    // control adds on each click leaves one row painted as if it had been picked.
+    let mut style = Controls::TVS_CHECKBOXES | wm::WS_TABSTOP;
     if !flat {
         style |= Controls::TVS_HASBUTTONS | Controls::TVS_HASLINES | Controls::TVS_LINESATROOT;
     }
@@ -50,6 +52,29 @@ pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool)
         r,
         font,
     )
+}
+
+/// Drop the row highlight the control paints on every click. The check box is the
+/// only thing a row means, so nothing should stay looking selected.
+pub unsafe fn tree_clear_selection(tree: HWND) {
+    if tree.is_null() {
+        return;
+    }
+    wm::SendMessageW(
+        tree,
+        Controls::TVM_SELECTITEM,
+        Controls::TVGN_CARET as usize,
+        0,
+    );
+}
+
+/// Whether any row is currently the caret. Used as the guard around clearing, so
+/// the selection change that a clear itself reports cannot ask for another one.
+pub unsafe fn tree_has_selection(tree: HWND) -> bool {
+    if tree.is_null() {
+        return false;
+    }
+    wm::SendMessageW(tree, Controls::TVM_GETNEXTITEM, Controls::TVGN_CARET as usize, 0) != 0
 }
 
 /// Insert a node with its check state. Every row of the tree gets a check box -
@@ -130,6 +155,39 @@ pub unsafe fn tree_scroll_top(hwnd: HWND) {
     wm::SendMessageW(hwnd, wm::WM_VSCROLL, wm::SB_TOP as usize, 0);
 }
 
+/// Scroll the view so `item` becomes its first visible row, without selecting it.
+/// A rebuild that has to keep the row the user was reading needs this: the new
+/// row is on screen already, so `TVM_ENSUREVISIBLE` would not move anything and
+/// the tree would stay wherever the control happened to put it.
+pub unsafe fn tree_scroll_view_top(hwnd: HWND, item: Controls::HTREEITEM) {
+    if hwnd.is_null() || item == 0 {
+        return;
+    }
+    let _g = suppress();
+    wm::SendMessageW(
+        hwnd,
+        Controls::TVM_SELECTITEM,
+        Controls::TVGN_FIRSTVISIBLE as usize,
+        item,
+    );
+}
+
+/// Whether a row is open. A rebuild reads this before it replaces the rows, so
+/// the groups the user closed stay closed.
+pub unsafe fn tree_expanded(hwnd: HWND, item: Controls::HTREEITEM) -> bool {
+    if item == 0 {
+        return false;
+    }
+    let mut tvi: Controls::TVITEMW = std::mem::zeroed();
+    tvi.mask = Controls::TVIF_STATE;
+    tvi.hItem = item;
+    tvi.stateMask = Controls::TVIS_EXPANDED;
+    if wm::SendMessageW(hwnd, Controls::TVM_GETITEMW, 0, &mut tvi as *mut _ as LPARAM) == 0 {
+        return false;
+    }
+    tvi.state & Controls::TVIS_EXPANDED != 0
+}
+
 /// Stop a control from painting while it is filled, so a rebuild neither flickers
 /// nor scrolls halfway through. Pair with `resume_redraw`.
 pub unsafe fn suspend_redraw(hwnd: HWND) {
@@ -175,13 +233,17 @@ pub unsafe fn tree_check(hwnd: HWND, item: Controls::HTREEITEM) -> Option<bool> 
     {
         return None;
     }
-    let idx = (tvi.state & Controls::TVIS_STATEIMAGEMASK) >> 12;
-    if idx == 2 {
-        Some(true)
-    } else if idx == 1 {
-        Some(false)
-    } else {
-        None
+    check_state(tvi.state)
+}
+
+/// The check a state word shows. Used for `TVN_ITEMCHANGED`'s `uStateNew`, which
+/// is the only authoritative value during the notification - `TVM_GETITEM` still
+/// answers with the previous image until the control has finished.
+pub fn check_state(u_state: u32) -> Option<bool> {
+    match (u_state & Controls::TVIS_STATEIMAGEMASK) >> 12 {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
     }
 }
 

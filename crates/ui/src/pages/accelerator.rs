@@ -1,6 +1,6 @@
-﻿//! Acceleration page: right control panel + six sub-tabs.
+//! Acceleration page: right control panel + six sub-tabs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Controls::{HTREEITEM, TVI_ROOT};
@@ -153,6 +153,22 @@ pub unsafe fn rebuild_platform(app: &mut App) {
     if tree.is_null() {
         return;
     }
+    // A rebuild replaces the rows of a tree the user may already be looking at:
+    // the fetched manifest arrives a moment after startup, and a rebuild used to
+    // reopen every group and jump the view back to the first row under the
+    // user's hands. Keep the rows that were closed - new rows start open like
+    // every other - and the row that was at the top of the view.
+    let mut closed: HashSet<String> = HashSet::new();
+    for (item, node) in &app.platform_nodes {
+        if !controls::tree_expanded(tree, *item) {
+            closed.insert(row_key(node));
+        }
+    }
+    let top = app
+        .platform_nodes
+        .get(&controls::tree_first_visible(tree))
+        .map(row_key);
+
     controls::suspend_redraw(tree);
     controls::tree_clear(tree);
     app.platform_nodes.clear();
@@ -176,15 +192,39 @@ pub unsafe fn rebuild_platform(app: &mut App) {
                 p,
                 &mut app.platform_nodes,
                 &mut app.platform_leaves,
+                &closed,
             );
         }
         // The previous UI had every group open by default (`collapsed` empty meant
         // "all expanded"). Expanding only now, once the children exist, is also
         // the only way the state sticks: an item without children cannot expand.
-        controls::tree_expand(tree, group_item);
+        if !closed.contains(&row_key(&NodeRef::Group(g.name.clone()))) {
+            controls::tree_expand(tree, group_item);
+        }
     }
     controls::resume_redraw(tree);
-    controls::tree_scroll_top(tree);
+    match top.and_then(|key| find_row(app, &key)) {
+        Some(item) => controls::tree_scroll_view_top(tree, item),
+        None => controls::tree_scroll_top(tree),
+    }
+}
+
+/// The identity of a row, so a rebuild can find the same row in the new tree.
+/// Rows are keyed by what they stand for, not by the control handle, which the
+/// rebuild replaces.
+fn row_key(node: &NodeRef) -> String {
+    match node {
+        NodeRef::Group(name) => format!("g:{name}"),
+        NodeRef::Container(id) => format!("c:{id}"),
+        NodeRef::Leaf(id) => format!("l:{id}"),
+    }
+}
+
+fn find_row(app: &App, key: &str) -> Option<HTREEITEM> {
+    app.platform_nodes
+        .iter()
+        .find(|(_, node)| row_key(node) == key)
+        .map(|(item, _)| *item)
 }
 
 unsafe fn insert_project(
@@ -193,6 +233,7 @@ unsafe fn insert_project(
     p: &AccelerateProject,
     nodes: &mut HashMap<isize, NodeRef>,
     leaves: &mut HashMap<String, HTREEITEM>,
+    closed: &HashSet<String>,
 ) {
     if p.items.is_empty() {
         let label = format!(
@@ -222,10 +263,12 @@ unsafe fn insert_project(
             nodes.insert(item, NodeRef::Container(p.id.clone()));
         }
         for c in &p.items {
-            insert_project(tree, item, c, nodes, leaves);
+            insert_project(tree, item, c, nodes, leaves, closed);
         }
         // Containers were `default_open(true)` in the previous UI.
-        controls::tree_expand(tree, item);
+        if !closed.contains(&row_key(&NodeRef::Container(p.id.clone()))) {
+            controls::tree_expand(tree, item);
+        }
     }
 }
 
@@ -238,6 +281,20 @@ pub unsafe fn rebuild_services(app: &mut App) {
     controls::tree_clear(tree);
     app.services_leaves.clear();
     app.service_groups.clear();
+    // Same as the platform tree: a rebuild must not reopen a group the user
+    // closed, nor move the view away from the row they were reading.
+    let mut closed: HashSet<String> = HashSet::new();
+    for (name, item) in &app.service_groups {
+        if !controls::tree_expanded(tree, *item) {
+            closed.insert(name.clone());
+        }
+    }
+    let top = app
+        .services_leaves
+        .values()
+        .chain(app.service_groups.values())
+        .find(|item| **item == controls::tree_first_visible(tree))
+        .copied();
     for g in &app.groups {
         // A group row carries a box like every other row, so it is the "all of
         // this group" switch (`state::group_enabled`), not decoration.
@@ -256,10 +313,23 @@ pub unsafe fn rebuild_services(app: &mut App) {
         }
         // Every group is a plain header here, so it has to be open or the whole
         // service list is just group names.
-        controls::tree_expand(tree, group_item);
+        if !closed.contains(&g.name) {
+            controls::tree_expand(tree, group_item);
+        }
     }
     controls::resume_redraw(tree);
-    controls::tree_scroll_top(tree);
+    match top.and_then(|old| {
+        app.services_leaves
+            .iter()
+            .find(|(_, item)| **item == old)
+            .map(|(id, _)| id.clone())
+    }) {
+        Some(id) => match app.services_leaves.get(&id) {
+            Some(item) => controls::tree_scroll_view_top(tree, *item),
+            None => controls::tree_scroll_top(tree),
+        },
+        None => controls::tree_scroll_top(tree),
+    }
 }
 
 unsafe fn insert_service_leaves(
@@ -285,16 +355,26 @@ unsafe fn insert_service_leaves(
     }
 }
 
+/// Write one row's box, but only when it does not already show that state. A
+/// toggle used to rewrite every row of both trees, and every `TVM_SETITEM`
+/// invalidates its row, so the control repainted the whole list on each click -
+/// the visible flicker and the pause after ticking a box.
+unsafe fn set_if_changed(tree: HWND, item: HTREEITEM, on: bool) {
+    if controls::tree_check(tree, item) != Some(on) {
+        controls::tree_set_check(tree, item, on);
+    }
+}
+
 pub unsafe fn sync_checks(app: &mut App) {
     let states = state::leaf_states(&app.groups);
     for (id, item) in &app.platform_leaves {
         if let Some(on) = states.get(id) {
-            controls::tree_set_check(app.ui.platform_tree, *item, *on);
+            set_if_changed(app.ui.platform_tree, *item, *on);
         }
     }
     for g in &app.groups {
         if let Some(item) = app.platform_groups.get(&g.name) {
-            controls::tree_set_check(app.ui.platform_tree, *item, state::group_enabled(g));
+            set_if_changed(app.ui.platform_tree, *item, state::group_enabled(g));
         }
     }
     // Container rows: every row of a check-box tree shows a box, so the box has
@@ -302,33 +382,33 @@ pub unsafe fn sync_checks(app: &mut App) {
     for (item, node) in &app.platform_nodes {
         if let NodeRef::Container(id) = node {
             if let Some(p) = state::project(&app.groups, id) {
-                controls::tree_set_check(
-                    app.ui.platform_tree,
-                    *item,
-                    state::container_enabled(p),
-                );
+                set_if_changed(app.ui.platform_tree, *item, state::container_enabled(p));
             }
         }
-    }    for (id, item) in &app.services_leaves {
+    }
+    for (id, item) in &app.services_leaves {
         if let Some(on) = states.get(id) {
-            controls::tree_set_check(app.ui.services_tree, *item, *on);
+            set_if_changed(app.ui.services_tree, *item, *on);
         }
     }
     for g in &app.groups {
         if let Some(item) = app.service_groups.get(&g.name) {
-            controls::tree_set_check(app.ui.services_tree, *item, state::group_enabled(g));
+            set_if_changed(app.ui.services_tree, *item, state::group_enabled(g));
         }
     }
 }
 
-pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
+/// Apply the check state a `TVN_ITEMCHANGED` reports to the platform tree.
+///
+/// `ctrl` is taken from the notification's `uStateNew`, not read back with
+/// `TVM_GETITEM`: during the notification the control still answers with the
+/// old image, so a re-read made every real click look like a repeat of the model
+/// and the click was dropped.
+pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM, ctrl: bool) {
     // Only a state-image change reaches this handler, so the click recorded for
     // this tree is the one that ticked the box.
-    let clicked = crate::take_tree_click(app.ui.platform_tree);
+    let clicked = crate::take_tree_input(app.ui.platform_tree);
     let Some(node) = app.platform_nodes.get(&item).cloned() else {
-        return;
-    };
-    let Some(ctrl) = controls::tree_check(app.ui.platform_tree, item) else {
         return;
     };
     // Programmatic TVM_SETITEM notifications can arrive after the suppression
@@ -344,11 +424,12 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
             if model == Some(ctrl) {
                 return;
             }
-            if !clicked && !app.trees_ready {
-                // Before the first sync the tree's own state-image initialisation
-                // can report changes nobody asked for; put the control back on
-                // the model. Afterwards a state-image change is the user (a click
-                // or the space bar) - programmatic writes are suppressed upstream.
+            if !clicked {
+                // No click produced this change, so it is the control initialising
+                // or resetting its own state image - first paint, expanding a row
+                // that was collapsed then, or a programmatic write arriving after
+                // its guard was dropped. Only a click may move the model; put the
+                // control back on the model instead.
                 if let Some(on) = model {
                     controls::tree_set_check(app.ui.platform_tree, item, on);
                 }
@@ -363,7 +444,7 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
             if model == Some(ctrl) {
                 return;
             }
-            if !clicked && !app.trees_ready {
+            if !clicked {
                 if let Some(on) = model {
                     controls::tree_set_check(app.ui.platform_tree, item, on);
                 }
@@ -378,7 +459,7 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
             if model == Some(ctrl) {
                 return;
             }
-            if !clicked && !app.trees_ready {
+            if !clicked {
                 if let Some(on) = model {
                     controls::tree_set_check(app.ui.platform_tree, item, on);
                 }
@@ -391,11 +472,9 @@ pub unsafe fn on_platform_check(app: &mut App, item: HTREEITEM) {
     }
 }
 
-pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM) {
-    let clicked = crate::take_tree_click(app.ui.services_tree);
-    let Some(ctrl) = controls::tree_check(app.ui.services_tree, item) else {
-        return;
-    };
+/// Same as `on_platform_check`, for the services tree.
+pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM, ctrl: bool) {
+    let clicked = crate::take_tree_input(app.ui.services_tree);
     // Group rows carry a box too; it switches the whole group, exactly like the
     // platform tree's group row.
     if let Some((name, _)) = app
@@ -412,7 +491,7 @@ pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM) {
         if model == Some(ctrl) {
             return;
         }
-        if !clicked && !app.trees_ready {
+        if !clicked {
             if let Some(on) = model {
                 controls::tree_set_check(app.ui.services_tree, item, on);
             }
@@ -434,7 +513,7 @@ pub unsafe fn on_service_check(app: &mut App, item: HTREEITEM) {
     if model == Some(ctrl) {
         return;
     }
-    if !clicked && !app.trees_ready {
+    if !clicked {
         if let Some(on) = model {
             controls::tree_set_check(app.ui.services_tree, item, on);
         }
@@ -660,7 +739,6 @@ pub unsafe fn draw_flow_chart(
 ) {
     use windows_sys::Win32::Graphics::Gdi as G;
     let w = (rect.right - rect.left).max(1);
-    let h = (rect.bottom - rect.top).max(1);
     // The DC handed to an owner-drawn control is shared: everything selected
     // into it (the font, the pen colours, the text colour and background mode)
     // has to be put back before returning, or it leaks into whatever the system
