@@ -1481,7 +1481,7 @@ mod layout_tests {
             let up = win32::text(app.ui.traffic_up);
             assert!(up.starts_with("上行流量: 2.00 KB"), "{up}");
             assert!(win32::text(app.ui.traffic_down).starts_with("下行流量: 4.00 KB"));
-            assert!(win32::text(app.ui.traffic_total).contains("6144"));
+            assert!(win32::text(app.ui.traffic_total).contains("6.00 KB"));
             assert_eq!(controls::list_count(app.ui.traffic_list), 1, "one domain row");
 
             {

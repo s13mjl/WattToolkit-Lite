@@ -507,7 +507,12 @@ pub unsafe fn refresh_traffic(app: &mut App) {
     app.traffic_total = total;
     win32::set_text(app.ui.traffic_up, &app.traffic_up_line);
     win32::set_text(app.ui.traffic_down, &app.traffic_down_line);
-    win32::set_text(app.ui.traffic_total, &format!("总流量: {total} 字节"));
+    // Same unit formatting as the two lines above: "6144 字节" next to "6.00 KB"
+    // is the same number written two ways.
+    win32::set_text(
+        app.ui.traffic_total,
+        &format!("总流量: {}", state::display_file_size(total as f64)),
+    );
     if same_domains {
         for (row, (_, bytes)) in rows.iter().enumerate() {
             controls::list_set_cell(app.ui.traffic_list, row as i32, 1, &bytes.to_string());
