@@ -885,6 +885,21 @@ mod layout_tests {
         wm::DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    /// Register the plain window class every layout test builds its parent from.
+    /// The harness runs all tests in one process and `RegisterClassExW` fails for
+    /// a class that already exists, so the result is deliberately ignored - a test
+    /// that relied on another one having registered it first used to fail
+    /// depending on the order the harness picked.
+    unsafe fn ensure_test_class() {
+        let class = win32::wide("WtliteLayoutTest");
+        let _ = win32::register_class(
+            class.as_ptr(),
+            Some(test_proc),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+
     /// Every visible control except the three tab controls (they are the paper
     /// the pages are painted on) and the combo boxes (whose window rectangle
     /// includes the dropped list, not just the visible face) has to keep to
@@ -1017,6 +1032,8 @@ mod layout_tests {
     fn check(dpi: u32, sizes: &[(i32, i32)]) {
         unsafe {
             let class = win32::wide("WtliteLayoutTest");
+
+            ensure_test_class();
             let hwnd = wm::CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -1079,18 +1096,6 @@ mod layout_tests {
 
     #[test]
     fn no_two_visible_controls_overlap_on_any_page() {
-        unsafe {
-            let class = win32::wide("WtliteLayoutTest");
-            assert!(
-                win32::register_class(
-                    class.as_ptr(),
-                    Some(test_proc),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut()
-                ),
-                "RegisterClassExW failed"
-            );
-        }
         check(96, &[(528, 508), (960, 680), (1600, 1000)]);
         check(144, &[(792, 762), (1440, 1020), (2400, 1500)]);
     }
@@ -1104,6 +1109,8 @@ mod layout_tests {
     fn the_tree_carries_the_model_and_shows_it() {
         unsafe {
             let class = win32::wide("WtliteLayoutTest");
+
+            ensure_test_class();
             let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
             let hwnd = wm::CreateWindowExW(
                 0,
@@ -1330,6 +1337,9 @@ mod layout_tests {
                 [SettingsTab::General, SettingsTab::Accelerate, SettingsTab::About];
 
             let class = win32::wide("WtliteLayoutTest");
+
+
+            ensure_test_class();
             let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
             let hwnd = wm::CreateWindowExW(
                 0,
@@ -1423,6 +1433,8 @@ mod layout_tests {
         use wtlite_core::proxy::FlowType;
         unsafe {
             let class = win32::wide("WtliteLayoutTest");
+
+            ensure_test_class();
             let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
             let hwnd = wm::CreateWindowExW(
                 0,
@@ -1489,13 +1501,17 @@ mod layout_tests {
         }
     }
 
-    /// The proxy dialog is a plain popup window, so nothing but a real creation
-    /// proves it has every field, the right grouping and a working cancel.
+    /// The start button's three states. Without this the "开始" state machine is
+    /// invisible to a test: a second press during a start would spawn a second
+    /// `start_blocking`, and the mode selectors would advertise a mode the run in
+    /// flight never read.
     #[test]
-    fn the_proxy_dialog_builds_every_field() {
-        use crate::dialogs;
+    fn the_start_button_follows_the_run_state() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
         unsafe {
             let class = win32::wide("WtliteLayoutTest");
+
+            ensure_test_class();
             let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
             let hwnd = wm::CreateWindowExW(
                 0,
@@ -1512,11 +1528,71 @@ mod layout_tests {
                 std::ptr::null(),
             );
             assert!(!hwnd.is_null(), "CreateWindowExW failed");
-            let mut app = App::for_test(hwnd, 96, Vec::new());
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
             app.build_ui();
+            let enabled = |control: HWND| IsWindowEnabled(control) != 0;
+
+            app.refresh_status();
+            assert_eq!(win32::text(app.ui.start), "启动加速");
+            assert!(enabled(app.ui.start), "a stopped proxy offers a start");
+            assert!(enabled(app.ui.mode_combo));
+
+            app.starting = true;
+            app.refresh_status();
+            assert_eq!(win32::text(app.ui.start), "正在启动…");
+            assert!(!enabled(app.ui.start), "no second start while one runs");
+            assert!(!enabled(app.ui.mode_combo), "the mode is locked while starting");
+            assert!(!enabled(app.ui.accel_mode_combo));
+
+            app.starting = false;
+            app.refresh_status();
+            assert_eq!(win32::text(app.ui.start), "启动加速");
+            assert!(enabled(app.ui.start), "reachable again once the start settled");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The proxy dialog is a plain popup window, so nothing but a real creation
+    /// proves it has every field, the right grouping and a working cancel.
+    #[test]
+    fn the_proxy_dialog_builds_every_field() {
+        use crate::dialogs;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+
+            ensure_test_class();
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            // The dialog's OK handler runs through `with_app`, so the App has to
+            // live where the window procedure can see it.
+            crate::APP.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(App::for_test(hwnd, 96, Vec::new())));
+            });
+            with_app(|a| a.build_ui());
             assert!(dialogs::register(), "dialog classes");
-            let data = ProxyDialogData::from_settings(&app.settings.proxy);
-            dialogs::open_proxy(hwnd, app.fonts, app.dpi, data);
+            let (fonts, dpi, data) = with_app(|a| {
+                (
+                    a.fonts,
+                    a.dpi,
+                    ProxyDialogData::from_settings(&a.settings.proxy),
+                )
+            })
+            .unwrap();
+            dialogs::open_proxy(hwnd, fonts, dpi, data);
             let class_name = win32::wide("WtliteProxyDialog");
             let dlg = wm::FindWindowW(class_name.as_ptr(), std::ptr::null());
             assert!(!dlg.is_null(), "the proxy dialog was created");
@@ -1554,6 +1630,34 @@ mod layout_tests {
                     "dialog control id {id}"
                 );
             }
+            // The dialog is centred on the main window but never outside the work
+            // area: the test window sits at -4000,-4000, so without the clamp the
+            // whole dialog (buttons included) would be off-screen.
+            let mut work: RECT = std::mem::zeroed();
+            let mut dlg_rect: RECT = std::mem::zeroed();
+            wm::GetWindowRect(dlg, &mut dlg_rect);
+            assert!(
+                wm::SystemParametersInfoW(
+                    wm::SPI_GETWORKAREA,
+                    0,
+                    &mut work as *mut _ as *mut core::ffi::c_void,
+                    0
+                ) != 0
+            );
+            assert!(
+                dlg_rect.left >= work.left
+                    && dlg_rect.top >= work.top
+                    && dlg_rect.right <= work.right
+                    && dlg_rect.bottom <= work.bottom,
+                "dialog {:?} is inside the work area {:?}",
+                (
+                    dlg_rect.left,
+                    dlg_rect.top,
+                    dlg_rect.right,
+                    dlg_rect.bottom
+                ),
+                (work.left, work.top, work.right, work.bottom)
+            );
             // The two-level fields start hidden while the switch is off.
             let style = wm::GetWindowLongW(wm::GetDlgItem(dlg, ids::proxy::TWO_IP), wm::GWL_STYLE) as u32;
             assert_eq!(style & wm::WS_VISIBLE, 0, "two-level fields hidden");
@@ -1565,12 +1669,28 @@ mod layout_tests {
             );
             assert_eq!(
                 win32::text(wm::GetDlgItem(dlg, ids::proxy::PORT)),
-                app.settings.proxy.system_proxy_port.to_string()
+                with_app(|a| a.settings.proxy.system_proxy_port.to_string()).unwrap()
             );
             // Cancel closes it without touching the settings.
             wm::SendMessageW(dlg, wm::WM_COMMAND, wm::IDCANCEL as usize, 0);
             assert_eq!(wm::IsWindow(dlg), 0, "the cancelled dialog is gone");
+
+            // OK is the other half: the fields are read, applied and saved, and
+            // the accelerator page's own selector follows.
+            let data = with_app(|a| ProxyDialogData::from_settings(&a.settings.proxy)).unwrap();
+            dialogs::open_proxy(hwnd, fonts, dpi, data);
+            let dlg = wm::FindWindowW(class_name.as_ptr(), std::ptr::null());
+            assert!(!dlg.is_null(), "the proxy dialog was created again");
+            let port = wm::GetDlgItem(dlg, ids::proxy::PORT);
+            win32::set_text(port, "28999");
+            wm::SendMessageW(dlg, wm::WM_COMMAND, wm::IDOK as usize, 0);
+            assert_eq!(wm::IsWindow(dlg), 0, "the accepted dialog is gone");
+            let applied = with_app(|a| (a.settings.proxy.system_proxy_port, a.settings.proxy.proxy_mode));
+            assert_eq!(applied.unwrap().0, 28999, "确定 applies the edited port");
             wm::DestroyWindow(hwnd);
+            crate::APP.with(|cell| {
+                cell.borrow_mut().take();
+            });
         }
     }
 
@@ -1630,6 +1750,8 @@ mod layout_tests {
         use windows_sys::Win32::Foundation::RECT;
         unsafe {
             let class = win32::wide("WtliteLayoutTest");
+
+            ensure_test_class();
             let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
             let hwnd = wm::CreateWindowExW(
                 0,
@@ -1687,6 +1809,8 @@ mod layout_tests {
         use windows_sys::Win32::UI::Controls::NMHDR;
         unsafe {
             let class = win32::wide("WtliteLayoutTest");
+
+            ensure_test_class();
             let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
             let hwnd = wm::CreateWindowExW(
                 0,

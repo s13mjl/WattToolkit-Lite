@@ -191,7 +191,24 @@ unsafe fn centered(main: HWND, w: i32, h: i32) -> (i32, i32) {
     wm::GetWindowRect(main, &mut rc);
     let mw = rc.right - rc.left;
     let mh = rc.bottom - rc.top;
-    (rc.left + (mw - w) / 2, rc.top + (mh - h) / 2)
+    let mut x = rc.left + (mw - w) / 2;
+    let mut y = rc.top + (mh - h) / 2;
+    // Keep the whole dialog on the work area: centring on a window that sits at
+    // the bottom of the screen would otherwise put the buttons (and the caption)
+    // outside it, where they cannot be reached.
+    let mut work: RECT = std::mem::zeroed();
+    if wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut c_void, 0) != 0
+    {
+        let max_x = work.right - w;
+        let max_y = work.bottom - h;
+        if max_x >= work.left {
+            x = x.clamp(work.left, max_x);
+        }
+        if max_y >= work.top {
+            y = y.clamp(work.top, max_y);
+        }
+    }
+    (x, y)
 }
 
 struct CertInit {
