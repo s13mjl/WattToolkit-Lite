@@ -40,7 +40,7 @@ fn parent_mask(expand: bool) -> u32 {
 }
 
 pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool) -> HWND {
-    let mut style = Controls::TVS_CHECKBOXES | Controls::TVS_SHOWSELALWAYS;
+    let mut style = Controls::TVS_CHECKBOXES | Controls::TVS_SHOWSELALWAYS | wm::WS_TABSTOP;
     if !flat {
         style |= Controls::TVS_HASBUTTONS | Controls::TVS_HASLINES | Controls::TVS_LINESATROOT;
     }
@@ -152,7 +152,10 @@ pub unsafe fn make_list(parent: HWND, id: i32, r: Rect, font: HFONT) -> HWND {
         parent,
         Controls::WC_LISTVIEWW,
         "",
-        Controls::LVS_REPORT | Controls::LVS_SINGLESEL | Controls::LVS_SHOWSELALWAYS,
+        Controls::LVS_REPORT
+            | Controls::LVS_SINGLESEL
+            | Controls::LVS_SHOWSELALWAYS
+            | wm::WS_TABSTOP,
         wm::WS_EX_CLIENTEDGE,
         id,
         r,
