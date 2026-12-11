@@ -1813,6 +1813,62 @@ mod layout_tests {
                 rc.right - rc.left > 0 && rc.bottom - rc.top > 0,
                 "the toast has a size"
             );
+            // The toast paints itself, so the only proof that it looks like a card
+            // is its pixels: dark background, the green accent bar on the left and
+            // light text in between.
+            {
+                use windows_sys::Win32::Graphics::Gdi;
+                let (tw, th) = (rc.right - rc.left, rc.bottom - rc.top);
+                // `show` centres the toast on the main window, which this test keeps
+                // far off-screen; painting outside the screen is clipped away, so the
+                // card is placed somewhere a BitBlt can read it.
+                wm::SetWindowPos(
+                    toast_hwnd,
+                    std::ptr::null_mut(),
+                    100,
+                    100,
+                    tw,
+                    th,
+                    wm::SWP_NOZORDER | wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
+                );
+                Gdi::RedrawWindow(
+                    toast_hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW,
+                );
+                let screen = Gdi::GetDC(std::ptr::null_mut());
+                let mem = Gdi::CreateCompatibleDC(screen);
+                let bmp = Gdi::CreateCompatibleBitmap(screen, tw, th);
+                let old = Gdi::SelectObject(mem, bmp as Gdi::HGDIOBJ);
+                let dc = Gdi::GetDC(toast_hwnd);
+                Gdi::BitBlt(mem, 0, 0, tw, th, dc, 0, 0, Gdi::SRCCOPY);
+                Gdi::ReleaseDC(toast_hwnd, dc);
+                let pixel = |x: i32, y: i32| Gdi::GetPixel(mem, x, y) as u32 & 0x00FF_FFFF;
+                assert_eq!(
+                    pixel(12, th / 2),
+                    win32::rgb(78, 186, 126),
+                    "the accent bar is on the left edge"
+                );
+                assert_eq!(
+                    pixel(tw - 4, th / 2),
+                    win32::rgb(42, 45, 51),
+                    "the card's background is dark"
+                );
+                let mut light = 0;
+                for y in 0..th {
+                    for x in 24..(tw - 14).max(25) {
+                        if pixel(x, y) & 0xff > 180 {
+                            light += 1;
+                        }
+                    }
+                }
+                assert!(light > 20, "the message text is painted ({light} px)");
+                Gdi::SelectObject(mem, old);
+                Gdi::DeleteObject(bmp as Gdi::HGDIOBJ);
+                Gdi::DeleteDC(mem);
+                Gdi::ReleaseDC(std::ptr::null_mut(), screen);
+            }
             toast::hide(toast_hwnd);
 
             let _ = dialogs::register();
