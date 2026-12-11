@@ -1679,6 +1679,12 @@ mod layout_tests {
                 let path = std::env::temp_dir().join(format!("wtlite-ui-{name}.raw"));
                 std::fs::write(&path, out).unwrap();
             }
+            crate::DARK_BRUSH.with(|b| {
+                let brush = b.replace(std::ptr::null_mut());
+                if !brush.is_null() {
+                    Gdi::DeleteObject(brush as Gdi::HGDIOBJ);
+                }
+            });
             wm::ShowWindow(hwnd, wm::SW_HIDE);
             wm::DestroyWindow(hwnd);
         }

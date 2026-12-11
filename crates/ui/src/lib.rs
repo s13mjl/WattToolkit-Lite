@@ -44,7 +44,7 @@ const WM_APP_PIPE_COMMAND: u32 = wm::WM_APP + 5;
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
-    static DARK_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
+    pub(crate) static DARK_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
     static LAST_MOUSE_DOWN: Cell<(usize, Instant)> =
         Cell::new((0, Instant::now()));
 }
