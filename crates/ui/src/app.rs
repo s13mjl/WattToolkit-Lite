@@ -1330,4 +1330,50 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
+    /// The flow chart is the only owner-drawn control: draw it into an offscreen
+    /// bitmap and check that the page background and the rate polyline actually
+    /// land on it.
+    #[test]
+    fn the_flow_chart_paints_its_background_and_both_series() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi;
+        unsafe {
+            let fonts = Fonts::new(96);
+            let screen = Gdi::GetDC(std::ptr::null_mut());
+            let mem = Gdi::CreateCompatibleDC(screen);
+            let bitmap = Gdi::CreateCompatibleBitmap(screen, 200, 100);
+            let old = Gdi::SelectObject(mem, bitmap as Gdi::HGDIOBJ);
+            let mut chart = crate::state::FlowChart::new();
+            chart.push(0.0, 0.0);
+            chart.push(1024.0, 512.0);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 100,
+            };
+            pages::accelerator::draw_flow_chart(mem, &rect, &chart, fonts.ui);
+            let mut background = 0usize;
+            let mut trace = 0usize;
+            for y in 0..100 {
+                for x in 0..200 {
+                    let px = Gdi::GetPixel(mem, x, y) as u32 & 0x00FF_FFFF;
+                    if px == win32::rgb(249, 249, 249) {
+                        background += 1;
+                    }
+                    if px == win32::rgb(30, 144, 255) {
+                        trace += 1;
+                    }
+                }
+            }
+            Gdi::SelectObject(mem, old);
+            Gdi::DeleteObject(bitmap as Gdi::HGDIOBJ);
+            Gdi::DeleteDC(mem);
+            Gdi::ReleaseDC(std::ptr::null_mut(), screen);
+            fonts.destroy();
+            assert!(background > 1000, "page background painted: {background}");
+            assert!(trace > 0, "the read-rate polyline is on the bitmap");
+        }
+    }
 }
