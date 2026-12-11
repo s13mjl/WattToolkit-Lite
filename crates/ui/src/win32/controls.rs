@@ -72,6 +72,10 @@ pub unsafe fn make_tree(parent: HWND, id: i32, r: Rect, font: HFONT, flat: bool)
     tree
 }
 
+/// Private message to the tree's own procedure: clear the selection again, once
+/// the click that needed it has been fully handled.
+const WM_APP_CLEAR_ROW: u32 = wm::WM_APP + 21;
+
 /// Window procedure in front of the tree's own: run the control's handler, then
 /// clear the selection a mouse message made.
 unsafe extern "system" fn check_row_proc(
@@ -91,7 +95,16 @@ unsafe extern "system" fn check_row_proc(
     };
     let result = wm::CallWindowProcW(prev, hwnd, msg, wparam, lparam);
     match msg {
-        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => tree_clear_selection(hwnd),
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => {
+            tree_clear_selection(hwnd);
+            // The control can set the selection again while it finishes this same
+            // click - the check box toggle and the default item handling both run
+            // inside it - so the clear is repeated once the control is out of the
+            // way. A paint is only generated when the queue is empty, so this
+            // still happens before the row is drawn.
+            wm::PostMessageW(hwnd, WM_APP_CLEAR_ROW, 0, 0);
+        }
+        WM_APP_CLEAR_ROW => tree_clear_selection(hwnd),
         wm::WM_NCDESTROY => {
             TREE_PROCS.with(|list| list.borrow_mut().retain(|(h, _)| *h != hwnd as usize));
         }
@@ -106,7 +119,8 @@ unsafe extern "system" fn check_row_proc(
 /// `TVM_SELECTITEM` is documented to clear the selection with a null item, but
 /// the bit that gets painted is `TVIS_SELECTED` on the row, so that bit is
 /// cleared as well - the highlight must not survive a control version that keeps
-/// the flag around.
+/// the flag around. The result is logged, because "the row still looks picked"
+/// and "the selection is still there" are told apart only by data.
 pub unsafe fn tree_clear_selection(tree: HWND) {
     if tree.is_null() {
         return;
@@ -117,6 +131,14 @@ pub unsafe fn tree_clear_selection(tree: HWND) {
         Controls::TVGN_CARET as usize,
         0,
     ) as Controls::HTREEITEM;
+    let mut tvi: Controls::TVITEMW = std::mem::zeroed();
+    if caret != 0 {
+        tvi.mask = Controls::TVIF_STATE;
+        tvi.hItem = caret;
+        tvi.stateMask = Controls::TVIS_SELECTED;
+        wm::SendMessageW(tree, Controls::TVM_GETITEMW, 0, &mut tvi as *mut _ as LPARAM);
+    }
+    let was_selected = caret != 0 && tvi.state & Controls::TVIS_SELECTED != 0;
     wm::SendMessageW(
         tree,
         Controls::TVM_SELECTITEM,
@@ -126,7 +148,6 @@ pub unsafe fn tree_clear_selection(tree: HWND) {
     if caret == 0 {
         return;
     }
-    let mut tvi: Controls::TVITEMW = std::mem::zeroed();
     tvi.mask = Controls::TVIF_STATE;
     tvi.hItem = caret;
     tvi.stateMask = Controls::TVIS_SELECTED;
@@ -136,6 +157,15 @@ pub unsafe fn tree_clear_selection(tree: HWND) {
     // highlight stays on screen until something else invalidates the tree, which
     // reads exactly like "the text is still selected".
     super::invalidate(tree);
+    let left = wm::SendMessageW(
+        tree,
+        Controls::TVM_GETNEXTITEM,
+        Controls::TVGN_CARET as usize,
+        0,
+    ) as Controls::HTREEITEM;
+    if was_selected || left != 0 {
+        log::info!("tree selection dropped: item {caret:#x} selected={was_selected} caret_now={left:#x}");
+    }
 }
 
 /// Whether any row is currently the caret. Used as the guard around clearing, so

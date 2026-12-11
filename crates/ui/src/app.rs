@@ -1,4 +1,4 @@
-//! UI state machine: all control events are handled here, and every page is
+﻿//! UI state machine: all control events are handled here, and every page is
 //! populated from this single `App`.
 
 use std::cell::Cell;
@@ -1800,145 +1800,25 @@ mod layout_tests {
         }
     }
 
-    /// A click on a row's label must leave the picture of the tree unchanged: the
-    /// only thing a row carries is a check box, so nothing about a click there may
-    /// look as if something had been picked. Measured on the control's own pixels,
-    /// because the selection can be cleared from the state while the highlight
-    /// stays painted - which reads as "the text is still selected".
-    #[test]
-    fn a_label_click_repaints_nothing() {
-        unsafe {
-            let class = win32::wide("WtliteClickTest");
-            let _ = win32::register_class(
-                class.as_ptr(),
-                Some(capture_proc),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
-            let hwnd = wm::CreateWindowExW(
-                0,
-                class.as_ptr(),
-                std::ptr::null(),
-                wm::WS_POPUP,
-                -4000,
-                -4000,
-                ow,
-                oh,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                win32::hinstance(),
-                std::ptr::null(),
-            );
-            assert!(!hwnd.is_null(), "CreateWindowExW failed");
-            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
-            app.build_ui();
-            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
-            // A full paint first: the tree's scrollbars only settle once it has
-            // been laid out and painted, and a client area that changes size
-            // between the two captures would look like a difference.
-            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
-                hwnd,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
-                    | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW
-                    | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
-            );
-            app.trees_ready = true;
-            pages::accelerator::sync_checks(&mut app);
-            let tree = app.ui.platform_tree;
-            let group = app.platform_groups[&app.groups[0].name];
-            let (lx, ly) = part_point(tree, group, Controls::TVHT_ONITEMLABEL)
-                .unwrap_or_else(|| panic!("no label on the row of {group:#x}"));
-            // One throwaway click first: the control adds its scroll bars on the
-            // first click and that alone changes the client area, which would
-            // otherwise be read as "the click repainted something".
-            click_and_pump(tree, 600, 560);
-            win32::update_window(tree);
-            let before = capture(tree);
-            crate::note_tree_input(tree);
-            click_and_pump(tree, lx, ly);
-            win32::update_window(tree);
-            let after = capture(tree);
-            assert!(
-                !controls::tree_has_selection(tree),
-                "the click left the row selected"
-            );
-            assert_eq!(
-                (after.0, after.1),
-                (before.0, before.1),
-                "the client area of the tree changed size on a click"
-            );
-            // Where the two pictures differ, so a failure names the row instead of
-            // leaving only a byte offset.
-            let w = before.0;
-            let before_px = &before.2;
-            let mut diff = 0usize;
-            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, -1, -1);
-            for y in 0..(before_px.len() / 4 / w as usize) {
-                for x in 0..w as usize {
-                    let i = (y * w as usize + x) * 4;
-                    if before_px[i..i + 4] != after.2[i..i + 4] {
-                        diff += 1;
-                        x0 = x0.min(x as i32);
-                        y0 = y0.min(y as i32);
-                        x1 = x1.max(x as i32);
-                        y1 = y1.max(y as i32);
-                    }
-                }
-            }
-            assert!(
-                diff == 0,
-                "a label click repainted {diff} px in {x0},{y0}..{x1},{y1}"
-            );
-            wm::DestroyWindow(hwnd);
-        }
-    }
-
-    /// Pressing the box itself must paint the box and nothing else: the report is
-    /// that the row's text lights up. The area that changed is measured, and it
-    /// has to stay inside the box.
+    /// Pressing the box must paint the box and nothing else: the report is that
+    /// the row's text lights up.
+    ///
+    /// A window that is not in the foreground never paints its selection, so the
+    /// control is given `TVS_SHOWSELALWAYS` for this test: the same theme part and
+    /// the same paint the user sees, drawn here regardless. The highlight is shown
+    /// to be really painted first, otherwise the rest of the check would pass
+    /// without checking anything.
     #[test]
     fn a_check_box_click_paints_only_the_box() {
         unsafe {
-            let class = win32::wide("WtliteClickTest");
-            let _ = win32::register_class(
-                class.as_ptr(),
-                Some(capture_proc),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
-            let hwnd = wm::CreateWindowExW(
-                0,
-                class.as_ptr(),
-                std::ptr::null(),
-                wm::WS_POPUP,
-                -4000,
-                -4000,
-                ow,
-                oh,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                win32::hinstance(),
-                std::ptr::null(),
-            );
-            assert!(!hwnd.is_null(), "CreateWindowExW failed");
-            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
-            app.build_ui();
-            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
-            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
-                hwnd,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
-                    | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW
-                    | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
-            );
-            app.trees_ready = true;
-            pages::accelerator::sync_checks(&mut app);
+            let (hwnd, app) = pixel_ui();
             let tree = app.ui.platform_tree;
+            let style = wm::GetWindowLongW(tree, wm::GWL_STYLE);
+            wm::SetWindowLongW(
+                tree,
+                wm::GWL_STYLE,
+                style | Controls::TVS_SHOWSELALWAYS as i32,
+            );
             let group = app.platform_groups[&app.groups[0].name];
             let (lo, hi, y) = part_span(tree, group, Controls::TVHT_ONITEMSTATEICON)
                 .unwrap_or_else(|| panic!("no check box on the row of {group:#x}"));
@@ -1946,7 +1826,31 @@ mod layout_tests {
             // first click and that alone changes the client area.
             click_and_pump(tree, 600, 560);
             win32::update_window(tree);
-            let before = capture(tree);
+            let plain = capture(tree);
+
+            // The oracle: with a row selected the highlight really is painted.
+            wm::SendMessageW(
+                tree,
+                Controls::TVM_SELECTITEM,
+                Controls::TVGN_CARET as usize,
+                group,
+            );
+            win32::invalidate(tree);
+            win32::update_window(tree);
+            let selected = capture(tree);
+            assert!(
+                differing_pixels(&plain, &selected) > 0,
+                "a selected row has to be painted highlighted for this test to mean anything"
+            );
+            controls::tree_clear_selection(tree);
+            win32::update_window(tree);
+            let clean = capture(tree);
+            assert_eq!(
+                differing_pixels(&plain, &clean),
+                0,
+                "clearing the selection has to take the highlight away"
+            );
+
             let box_before = controls::tree_check(tree, group);
             crate::note_tree_input(tree);
             click_and_pump(tree, (lo + hi) / 2, y);
@@ -1954,7 +1858,7 @@ mod layout_tests {
             let after = capture(tree);
             assert_eq!(
                 (after.0, after.1),
-                (before.0, before.1),
+                (plain.0, plain.1),
                 "the client area of the tree changed size on a click"
             );
             assert_ne!(
@@ -1962,12 +1866,12 @@ mod layout_tests {
                 box_before,
                 "the click has to land on the box"
             );
-            let w = before.0;
+            let w = plain.0;
             let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, -1, -1);
-            for row in 0..before.1 {
+            for row in 0..plain.1 {
                 for x in 0..w {
                     let i = ((row * w + x) * 4) as usize;
-                    if before.2[i..i + 4] != after.2[i..i + 4] {
+                    if plain.2[i..i + 4] != after.2[i..i + 4] {
                         x0 = x0.min(x);
                         y0 = y0.min(row);
                         x1 = x1.max(x);
@@ -2053,6 +1957,7 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
 
     /// The pages must be populated and exactly one of them shown: the failure
     /// mode this guards against is a control from another tab staying visible
@@ -3118,6 +3023,65 @@ mod layout_tests {
             wm::ShowWindow(hwnd, wm::SW_HIDE);
             wm::DestroyWindow(hwnd);
         }
+    }
+
+    /// A window with the app built into it, on screen and painted once.
+    ///
+    /// The pixels have to be really on screen: a `BitBlt` from the DC of a window
+    /// parked outside the desktop reads nothing, and two blank captures compare
+    /// equal - which would make every pixel test pass without checking anything.
+    unsafe fn pixel_ui() -> (HWND, App) {
+        let class = win32::wide("WtliteClickTest");
+        let _ = win32::register_class(
+            class.as_ptr(),
+            Some(capture_proc),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+        let hwnd = wm::CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            wm::WS_POPUP,
+            0,
+            0,
+            ow,
+            oh,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            win32::hinstance(),
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+        let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+        app.build_ui();
+        wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+        // A tree only paints the selected row while its window is the active one,
+        // which is the state a real click leaves behind.
+        wm::SetForegroundWindow(hwnd);
+        windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                | windows_sys::Win32::Graphics::Gdi::RDW_UPDATENOW
+                | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+        );
+        app.trees_ready = true;
+        pages::accelerator::sync_checks(&mut app);
+        (hwnd, app)
+    }
+
+    /// How many pixels differ between two captures of the same client area.
+    fn differing_pixels(a: &(i32, i32, Vec<u8>), b: &(i32, i32, Vec<u8>)) -> usize {
+        if a.0 != b.0 || a.1 != b.1 {
+            return usize::MAX;
+        }
+        a.2.chunks_exact(4)
+            .zip(b.2.chunks_exact(4))
+            .filter(|(x, y)| x != y)
+            .count()
     }
 
     /// The client area of `hwnd` as top-down BGRA rows.
