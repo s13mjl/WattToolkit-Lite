@@ -1015,4 +1015,160 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
+    /// The pages must be populated and exactly one of them shown: the failure
+    /// mode this guards against is a control from another tab staying visible
+    /// (two pages drawn on top of each other) or an empty combo/tab strip.
+    #[test]
+    fn only_the_active_page_is_shown_and_every_page_is_populated() {
+        unsafe {
+            const RIGHT_PANEL: &[&str] = &[
+                "accel_heading",
+                "start",
+                "mode_label",
+                "mode_combo",
+                "proxy_settings",
+                "cert_heading",
+                "cert_install",
+                "cert_remove",
+                "cert_view",
+                "cert_open_dir",
+                "hosts_heading",
+                "hosts_edit",
+                "hosts_reset",
+                "hosts_open",
+                "open_log_dir",
+            ];
+            const ACC_PAGES: &[&[&str]] = &[
+                &["platform_tree"],
+                &["services_tree"],
+                &["script_enable", "script_desc"],
+                &["logs_clear", "logs_label", "logs_edit"],
+                &[
+                    "traffic_up",
+                    "traffic_down",
+                    "traffic_total",
+                    "traffic_chart",
+                    "traffic_list",
+                ],
+                &["nettest_start", "nettest_hint", "nettest_list"],
+            ];
+            const ACC_TABS: [AccTab; 6] = [
+                AccTab::Platform,
+                AccTab::Services,
+                AccTab::Scripts,
+                AccTab::Logs,
+                AccTab::Traffic,
+                AccTab::NetTest,
+            ];
+            const SET_PAGES: &[&[&str]] = &[
+                &["gen_autorun", "gen_minimize", "gen_tray", "gen_gpu", "gen_save"],
+                &[
+                    "accel_mode_label",
+                    "accel_mode_combo",
+                    "accel_startup_run",
+                    "accel_http_https",
+                    "accel_script",
+                    "accel_save",
+                ],
+                &[
+                    "about_icon",
+                    "about_name",
+                    "about_version",
+                    "about_license_label",
+                    "about_license",
+                    "about_upstream_label",
+                    "about_upstream",
+                    "about_secondary_label",
+                    "about_secondary",
+                    "about_desc",
+                ],
+            ];
+            const SET_TABS: [SettingsTab; 3] =
+                [SettingsTab::General, SettingsTab::Accelerate, SettingsTab::About];
+
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            app.layout();
+
+            assert_eq!(win32::text(app.ui.status), "已停止");
+            assert_eq!(win32::text(app.ui.start), "启动加速");
+            assert_eq!(win32::text(app.ui.logs_edit), "(空)");
+            assert!(win32::text(app.ui.traffic_up).starts_with("上行流量"));
+            assert!(win32::text(app.ui.traffic_down).starts_with("下行流量"));
+            for (tabs, items) in [
+                (app.ui.main_tabs, 2isize),
+                (app.ui.acc_tabs, 6),
+                (app.ui.settings_tabs, 3),
+            ] {
+                assert_eq!(
+                    wm::SendMessageW(tabs, Controls::TCM_GETITEMCOUNT, 0, 0),
+                    items,
+                    "tab items"
+                );
+            }
+            let modes = ProxyMode::available().len() as isize;
+            assert_eq!(
+                wm::SendMessageW(app.ui.mode_combo, wm::CB_GETCOUNT, 0, 0),
+                modes,
+                "accelerator mode list"
+            );
+            assert_eq!(
+                wm::SendMessageW(app.ui.accel_mode_combo, wm::CB_GETCOUNT, 0, 0),
+                modes,
+                "settings mode list"
+            );
+
+            for main in [MainTab::Accelerator, MainTab::Settings] {
+                for (ai, acc) in ACC_TABS.iter().enumerate() {
+                    for (si, set) in SET_TABS.iter().enumerate() {
+                        app.main_tab = main;
+                        app.acc_tab = *acc;
+                        app.settings_tab = *set;
+                        app.layout();
+                        let mut want: Vec<&str> = vec!["title", "status", "main_tabs"];
+                        if main == MainTab::Accelerator {
+                            want.extend_from_slice(RIGHT_PANEL);
+                            want.push("acc_tabs");
+                            want.extend_from_slice(ACC_PAGES[ai]);
+                        } else {
+                            want.push("settings_tabs");
+                            want.extend_from_slice(SET_PAGES[si]);
+                        }
+                        want.sort_unstable();
+                        let mut got: Vec<&str> = Vec::new();
+                        for (name, control) in app.ui.named_controls() {
+                            if control.is_null() {
+                                continue;
+                            }
+                            let style = wm::GetWindowLongW(control, wm::GWL_STYLE) as u32;
+                            if style & wm::WS_VISIBLE != 0 {
+                                got.push(name);
+                            }
+                        }
+                        got.sort_unstable();
+                        assert_eq!(got, want, "{main:?}/{acc:?}/{set:?}");
+                    }
+                }
+            }
+            wm::DestroyWindow(hwnd);
+        }
+    }
 }
