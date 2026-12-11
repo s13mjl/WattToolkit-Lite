@@ -439,7 +439,7 @@ fn commit(app: &mut App) {
     // (`ProxyService` L76-L77), not only when acceleration starts, so a selection
     // made and then abandoned still survives the next start.
     app.settings.proxy.support_proxy_services_status = ids;
-    let _ = app.settings.save();
+    let _ = app.save_settings();
     unsafe { sync_checks(app) };
 }
 

@@ -82,6 +82,10 @@ pub struct App {
     /// Last text written to the status bar, so the clock only repaints when a
     /// second actually ticks over.
     pub status_clock: String,
+    /// Whether this instance owns the real settings file. A test builds a UI
+    /// without one (`App::for_test`), and a test that clicks a tree box must not
+    /// rewrite the settings of the machine it runs on.
+    pub persist: bool,
 }
 
 impl Drop for App {
@@ -154,6 +158,7 @@ impl App {
             service_groups: HashMap::new(),
             actions: Vec::new(),
             status_clock: String::new(),
+            persist: true,
         })
     }
 
@@ -274,6 +279,15 @@ impl App {
             self.logs.pop_front();
         }
         self.logs_dirty = true;
+    }
+
+    /// The one place the settings file is written, so a UI built for a test
+    /// (`persist == false`) can never touch the settings of this machine.
+    pub fn save_settings(&mut self) -> Result<(), String> {
+        if !self.persist {
+            return Ok(());
+        }
+        self.settings.save()
     }
 
     pub unsafe fn toast(&mut self, msg: impl Into<String>) {
@@ -437,7 +451,7 @@ impl App {
                 // own, so writing it here is the only way the choice survives a
                 // restart; the settings page's switch shares the same field and
                 // is therefore persisted the moment it is flipped, too.
-                let _ = self.settings.save();
+                let _ = self.save_settings();
             }
             ids::GEN_AUTORUN => {
                 let on = win32::get_check(self.ui.gen_autorun);
@@ -449,7 +463,7 @@ impl App {
                 // a crash that skips the Save button.
                 match r {
                     Ok(()) => {
-                        let _ = self.settings.save();
+                        let _ = self.save_settings();
                         self.toast("开机自启动设置已更新");
                     }
                     Err(e) => {
@@ -458,7 +472,7 @@ impl App {
                         // file and the box back on the state that is real.
                         self.settings.general.auto_run_on_startup = !on;
                         win32::set_check(self.ui.gen_autorun, !on);
-                        let _ = self.settings.save();
+                        let _ = self.save_settings();
                         self.toast(format!("开机自启动设置失败: {e}"));
                     }
                 }
@@ -473,7 +487,7 @@ impl App {
                 self.settings.general.gpu = win32::get_check(self.ui.gen_gpu);
             }
             ids::GEN_SAVE => {
-                let r = self.settings.save();
+                let r = self.save_settings();
                 self.toast(match r {
                     Ok(()) => "设置已保存".to_string(),
                     Err(e) => format!("保存失败: {e}"),
@@ -500,7 +514,7 @@ impl App {
                     win32::get_check(self.ui.accel_http_https);
             }
             ids::ACCEL_SAVE => {
-                let r = self.settings.save();
+                let r = self.save_settings();
                 self.toast(match r {
                     Ok(()) => "设置已保存".to_string(),
                     Err(e) => format!("保存失败: {e}"),
@@ -622,7 +636,7 @@ impl App {
         }
         let ids = state::enabled_ids(&self.groups);
         self.settings.proxy.support_proxy_services_status = ids;
-        let _ = self.settings.save();
+        let _ = self.save_settings();
         let mode = self.settings.proxy.proxy_mode;
         self.starting = true;
         self.start_blocking_thread(mode);
@@ -654,7 +668,7 @@ impl App {
         }
         let was_running = self.proxy.is_running();
         self.settings.proxy.proxy_mode = mode;
-        let _ = self.settings.save();
+        let _ = self.save_settings();
         pages::accelerator::update_mode_combo(self);
         if !was_running {
             self.toast(format!("加速模式: {}", mode.display_name()));
@@ -687,7 +701,7 @@ impl App {
     pub unsafe fn apply_proxy_dialog(&mut self, data: ProxyDialogData) {
         let mode_changed = data.mode != self.settings.proxy.proxy_mode;
         data.apply_to(&mut self.settings.proxy);
-        let _ = self.settings.save();
+        let _ = self.save_settings();
         pages::accelerator::update_mode_combo(self);
         pages::settings::sync(self);
         // The proxy clones its settings when it starts, so a saved change is
@@ -732,7 +746,13 @@ impl App {
     /// proxy runtime, only the controls - which is all the layout test needs.
     pub(crate) unsafe fn for_test(hwnd: HWND, dpi: u32, groups: Vec<wtlite_core::AccelerateProjectGroup>) -> Self {
         let fonts = Fonts::new(dpi);
-        let rgba = vec![0u8; 256 * 256 * 4];
+        // An opaque grey icon. A fully transparent one makes the icon API fall
+        // back to the AND mask, and the snapshot's About page would show a black
+        // square where the logo goes.
+        let mut rgba = vec![128u8; 256 * 256 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         let icons = Icons::from_rgba(&rgba, 256, 256).expect("blank icon");
         let proxy = ProxyManager::new();
         let log_rx = proxy.take_log_rx();
@@ -776,6 +796,7 @@ impl App {
             service_groups: HashMap::new(),
             actions: Vec::new(),
             status_clock: String::new(),
+            persist: false,
         }
     }
 }
@@ -783,11 +804,12 @@ impl App {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use crate::with_app;
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    /// Window procedure that also serves the colours: the snapshot then shows the
-    /// same label/log colours the real window procedure produces.
+    /// Window procedure that also serves the colours and the owner-drawn chart:
+    /// the snapshot then shows the same picture the real window procedure paints.
     unsafe extern "system" fn capture_proc(
         hwnd: HWND,
         msg: u32,
@@ -796,6 +818,9 @@ mod layout_tests {
     ) -> LRESULT {
         if msg == wm::WM_CTLCOLORSTATIC {
             return crate::ctl_color_static(wparam, lparam);
+        }
+        if msg == wm::WM_DRAWITEM {
+            return with_app(|app| app.on_draw_item(lparam)).unwrap_or(0);
         }
         wm::DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -1778,9 +1803,19 @@ mod layout_tests {
                 std::ptr::null(),
             );
             assert!(!hwnd.is_null(), "CreateWindowExW failed");
-            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
-            app.build_ui();
-            app.layout();
+            // The App lives in the thread-local for the whole capture, exactly
+            // like the real message loop: the traffic chart is an owner-drawn
+            // static whose WM_DRAWITEM the parent answers, so an App the window
+            // procedure cannot see would leave the chart blank.
+            crate::APP.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(App::for_test(
+                    hwnd,
+                    96,
+                    wtlite_core::data::built_in_groups(),
+                )));
+            });
+            with_app(|a| a.build_ui());
+            with_app(|a| a.layout());
             // Created before the first paint, exactly like run() does, so the log
             // panel's first erase already has its brush.
             crate::DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
@@ -1804,16 +1839,19 @@ mod layout_tests {
                 ("about", MainTab::Settings, AccTab::Platform, SettingsTab::About),
             ];
             for (name, main, acc, set) in cases {
-                app.main_tab = main;
-                app.acc_tab = acc;
-                app.settings_tab = set;
-                app.layout();
+                with_app(|a| {
+                    a.main_tab = main;
+                    a.acc_tab = acc;
+                    a.settings_tab = set;
+                    a.layout();
+                });
+                let (main_tabs, acc_tabs, settings_tabs) = with_app(|a| {
+                    (a.ui.main_tabs, a.ui.acc_tabs, a.ui.settings_tabs)
+                })
+                .unwrap();
+                controls::tabs_set_sel(main_tabs, if main == MainTab::Settings { 1 } else { 0 });
                 controls::tabs_set_sel(
-                    app.ui.main_tabs,
-                    if main == MainTab::Settings { 1 } else { 0 },
-                );
-                controls::tabs_set_sel(
-                    app.ui.acc_tabs,
+                    acc_tabs,
                     match acc {
                         AccTab::Platform => 0,
                         AccTab::Services => 1,
@@ -1823,7 +1861,7 @@ mod layout_tests {
                         AccTab::NetTest => 5,
                     },
                 );
-                controls::tabs_set_sel(app.ui.settings_tabs, set.index() as i32);
+                controls::tabs_set_sel(settings_tabs, set.index() as i32);
                 Gdi::RedrawWindow(
                     hwnd,
                     std::ptr::null(),
@@ -1871,6 +1909,9 @@ mod layout_tests {
             });
             wm::ShowWindow(hwnd, wm::SW_HIDE);
             wm::DestroyWindow(hwnd);
+            crate::APP.with(|cell| {
+                cell.borrow_mut().take();
+            });
         }
     }
 }
