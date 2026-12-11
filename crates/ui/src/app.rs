@@ -226,7 +226,9 @@ impl App {
         self.write_status();
         // A start runs on its own thread, so the button has to stay out of
         // reach until it settles: a second press would start a second
-        // `start_blocking` while `is_running()` is still false.
+        // `start_blocking` while `is_running()` is still false. The mode
+        // selectors are locked for the same reason - the run in flight already
+        // cloned the settings, so a mode picked now would be saved but not used.
         if running {
             win32::set_text(self.ui.start, "停止加速");
         } else if self.starting {
@@ -235,6 +237,8 @@ impl App {
             win32::set_text(self.ui.start, "启动加速");
         }
         win32::set_enabled(self.ui.start, running || !self.starting);
+        win32::set_enabled(self.ui.mode_combo, !self.starting);
+        win32::set_enabled(self.ui.accel_mode_combo, !self.starting);
         win32::invalidate(self.ui.start);
     }
 
@@ -662,8 +666,11 @@ impl App {
         pages::settings::sync(self);
         // The proxy clones its settings when it starts, so a saved change is
         // read by the next start; a mode change is applied right away, exactly
-        // like the accelerator page's mode selector.
-        if mode_changed && self.proxy.is_running() {
+        // like the accelerator page's mode selector. While a start is in flight
+        // nothing here can reach that run, so say so instead.
+        if self.starting {
+            self.toast("代理设置已保存（重启加速后生效）");
+        } else if mode_changed && self.proxy.is_running() {
             self.restart_accel(self.settings.proxy.proxy_mode);
         } else if self.proxy.is_running() {
             self.toast("代理设置已保存（重启加速后生效）");
