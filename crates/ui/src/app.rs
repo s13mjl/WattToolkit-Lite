@@ -859,6 +859,56 @@ mod layout_tests {
                     }
                 }
             }
+            // Z-order: the owner-drawn page background covers the whole page
+            // area, so anything that overlaps it has to be drawn above it (a
+            // control behind it is on screen but invisible) and the tabs have to
+            // stay behind it. This is the check that catches "the page is blank".
+            let mut ranks: std::collections::HashMap<isize, usize> =
+                std::collections::HashMap::new();
+            let mut h = wm::GetWindow(app.hwnd, wm::GW_CHILD);
+            let mut rank = 0usize;
+            while !h.is_null() && rank < 512 {
+                ranks.insert(h as isize, rank);
+                h = wm::GetWindow(h, wm::GW_HWNDNEXT);
+                rank += 1;
+            }
+            if let Some(&bg_rank) = ranks.get(&(app.ui.page_bg as isize)) {
+                let mut bg_rect: RECT = std::mem::zeroed();
+                wm::GetWindowRect(app.ui.page_bg, &mut bg_rect);
+                let bg = win32::Rect::new(
+                    bg_rect.left - origin.x,
+                    bg_rect.top - origin.y,
+                    bg_rect.right - bg_rect.left,
+                    bg_rect.bottom - bg_rect.top,
+                );
+                for (name, hwnd) in app.ui.named_controls() {
+                    let Some(&r) = ranks.get(&(hwnd as isize)) else {
+                        continue;
+                    };
+                    if name == "page_bg" {
+                        continue;
+                    }
+                    if matches!(name, "main_tabs" | "acc_tabs" | "settings_tabs") {
+                        if bg_rank > r {
+                            out.push(format!("the page background is below {name}"));
+                        }
+                        continue;
+                    }
+                    let mut rc: RECT = std::mem::zeroed();
+                    wm::GetWindowRect(hwnd, &mut rc);
+                    let c = win32::Rect::new(
+                        rc.left - origin.x,
+                        rc.top - origin.y,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                    );
+                    let overlap_w = (c.right().min(bg.right()) - c.x.max(bg.x)).max(0);
+                    let overlap_h = (c.bottom().min(bg.bottom()) - c.y.max(bg.y)).max(0);
+                    if overlap_w > 0 && overlap_h > 0 && r > bg_rank {
+                        out.push(format!("{name} is drawn behind the page background"));
+                    }
+                }
+            }
             out
         }
     }

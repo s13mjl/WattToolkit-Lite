@@ -300,24 +300,6 @@ unsafe extern "system" fn main_proc(
                 );
             });
             force_repaint_all(hwnd);
-            // The page labels are painted with a fixed #F9F9F9 brush on the
-            // assumption that the themed tab control fills its body with that
-            // colour. Nothing in the source can confirm a theme colour, so read
-            // one painted pixel from the uncovered strip between the sub-tabs and
-            // the right-hand panel and put it in the log: a mismatch shows up as
-            // a rectangle behind every label, and this line is what proves or
-            // disproves the assumption on a real machine.
-            let client = win32::client_rect(hwnd);
-            if client.w > 320 && client.h > 120 {
-                let dc = Gdi::GetDC(hwnd);
-                let pixel = Gdi::GetPixel(dc, client.w - 300, client.h / 2);
-                Gdi::ReleaseDC(hwnd, dc);
-                log::info!(
-                    "tab body pixel = #{:06X}{}",
-                    pixel as u32 & 0x00FF_FFFF,
-                    if pixel == 0xFFFF_FFFF { " (unavailable)" } else { "" }
-                );
-            }
             0
         }
         win32::WM_APP_TRAY => {
