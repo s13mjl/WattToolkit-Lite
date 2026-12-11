@@ -2697,6 +2697,29 @@ mod layout_tests {
                 pump(350);
                 shoot(hwnd, name);
             }
+            // The minimum size on the real window: six sub-tabs in a narrow strip
+            // and the pages at their tightest.
+            let (mw, mh) = win32::adjusted_window_size(528, 508, dpi);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                40,
+                40,
+                mw,
+                mh,
+                wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+            );
+            for (index, name) in [(0, "real-min-platform"), (3, "real-min-logs")] {
+                controls::tabs_set_sel(tabs.0, index);
+                let hdr = NMHDR {
+                    hwndFrom: tabs.0,
+                    idFrom: ids::ACC_TABS as usize,
+                    code: Controls::TCN_SELCHANGE,
+                };
+                wm::SendMessageW(hwnd, wm::WM_NOTIFY, 0, &hdr as *const _ as LPARAM);
+                pump(300);
+                shoot(hwnd, name);
+            }
             wm::DestroyWindow(hwnd);
             pump(50);
             crate::DARK_BRUSH.with(|b| {
