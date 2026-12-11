@@ -161,7 +161,7 @@ unsafe fn ctl_color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hdc = wparam as Gdi::HDC;
     let child = lparam as HWND;
     let id = wm::GetDlgCtrlID(child);
-    if id == ids::LOGS_EDIT {
+    if id == ids::LOGS_EDIT || id == ids::LOGS_BG {
         Gdi::SetTextColor(hdc, win32::rgb(222, 226, 232));
         Gdi::SetBkColor(hdc, win32::rgb(33, 36, 43));
         return DARK_BRUSH.with(|b| b.get()) as LRESULT;

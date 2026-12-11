@@ -810,7 +810,7 @@ mod layout_tests {
                 }
                 if matches!(
                     name,
-                    "main_tabs" | "acc_tabs" | "settings_tabs"
+                    "main_tabs" | "acc_tabs" | "settings_tabs" | "logs_bg"
                 ) {
                     continue;
                 }
@@ -1095,7 +1095,7 @@ mod layout_tests {
                 &["platform_tree"],
                 &["services_tree"],
                 &["script_enable", "script_desc"],
-                &["logs_clear", "logs_label", "logs_edit"],
+                &["logs_bg", "logs_clear", "logs_label", "logs_edit"],
                 &[
                     "traffic_up",
                     "traffic_down",
@@ -1600,6 +1600,9 @@ mod layout_tests {
             let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
             app.build_ui();
             app.layout();
+            // Created before the first paint, exactly like run() does, so the log
+            // panel's first erase already has its brush.
+            crate::DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
             wm::ShowWindow(hwnd, wm::SW_SHOWNA);
             Gdi::RedrawWindow(
                 hwnd,

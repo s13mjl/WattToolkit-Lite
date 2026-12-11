@@ -87,6 +87,8 @@ pub unsafe fn build(app: &mut App) {
     app.ui.logs_clear = crate::pages::button(h, "清空", ids::LOGS_CLEAR, ui);
     app.ui.logs_label =
         crate::pages::left_label(h, "代理日志（最新 1000 条）", ids::LOGS_LABEL, ui);
+    app.ui.logs_bg =
+        crate::pages::left_label(h, "", ids::LOGS_BG, app.fonts.ui);
     app.ui.logs_edit = win32::create_control(
         h,
         windows_sys::Win32::UI::Controls::WC_EDITW,
@@ -100,11 +102,6 @@ pub unsafe fn build(app: &mut App) {
         ids::LOGS_EDIT,
         Rect::default(),
         app.fonts.log,
-    );
-    windows_sys::Win32::UI::Controls::SetWindowTheme(
-        app.ui.logs_edit,
-        windows_sys::core::w!("DarkMode_Explorer"),
-        std::ptr::null(),
     );
 
     app.ui.traffic_up = crate::pages::left_label(

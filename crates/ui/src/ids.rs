@@ -31,6 +31,7 @@ pub const SCRIPT_DESC: i32 = 191;
 pub const LOGS_CLEAR: i32 = 200;
 pub const LOGS_LABEL: i32 = 201;
 pub const LOGS_EDIT: i32 = 202;
+pub const LOGS_BG: i32 = 236;
 pub const TRAFFIC_TOTAL: i32 = 210;
 pub const TRAFFIC_LIST: i32 = 211;
 pub const TRAFFIC_UP: i32 = 212;

@@ -35,6 +35,7 @@ pub struct Ui {
     pub logs_clear: HWND,
     pub logs_label: HWND,
     pub logs_edit: HWND,
+    pub logs_bg: HWND,
     pub traffic_up: HWND,
     pub traffic_down: HWND,
     pub traffic_total: HWND,
@@ -129,6 +130,7 @@ impl Ui {
             ("script_desc", self.script_desc),
             ("logs_clear", self.logs_clear),
             ("logs_label", self.logs_label),
+            ("logs_bg", self.logs_bg),
             ("logs_edit", self.logs_edit),
             ("traffic_up", self.traffic_up),
             ("traffic_down", self.traffic_down),
@@ -332,15 +334,17 @@ impl Ui {
             self.logs_label,
             Rect::new(r.x + s(110), r.y + s(12), (r.w - s(120)).max(0), s(22)),
         );
-        win32::place(
-            self.logs_edit,
-            Rect::new(
-                r.x + s(8),
-                r.y + s(42),
-                (r.w - s(16)).max(0),
-                (r.h - s(50)).max(0),
-            ),
+        // Dark backdrop for the read-only log panel: a static fills its client
+        // with the brush WM_CTLCOLORSTATIC returns, so the panel is dark whether
+        // or not the edit itself erases its background.
+        let log_rect = Rect::new(
+            r.x + s(8),
+            r.y + s(42),
+            (r.w - s(16)).max(0),
+            (r.h - s(50)).max(0),
         );
+        win32::place(self.logs_bg, log_rect);
+        win32::place(self.logs_edit, log_rect);
         win32::set_round_region(self.logs_edit, s(10));
         win32::set_edit_padding(self.logs_edit, s(12), s(10), s(12), s(10));
 
@@ -517,6 +521,7 @@ impl Ui {
         win32::set_visible(self.script_enable, acc && acc_tab == AccTab::Scripts);
         win32::set_visible(self.script_desc, acc && acc_tab == AccTab::Scripts);
         let logs = acc && acc_tab == AccTab::Logs;
+        win32::set_visible(self.logs_bg, logs);
         win32::set_visible(self.logs_clear, logs);
         win32::set_visible(self.logs_label, logs);
         win32::set_visible(self.logs_edit, logs);
