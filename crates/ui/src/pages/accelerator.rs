@@ -534,6 +534,11 @@ pub unsafe fn draw_flow_chart(
     use windows_sys::Win32::Graphics::Gdi as G;
     let w = (rect.right - rect.left).max(1);
     let h = (rect.bottom - rect.top).max(1);
+    // The DC handed to an owner-drawn control is shared: everything selected
+    // into it (the font, the pen colours, the text colour and background mode)
+    // has to be put back before returning, or it leaks into whatever the system
+    // draws with that DC next.
+    let saved = G::SaveDC(hdc);
     let bg = G::CreateSolidBrush(win32::rgb(249, 249, 249));
     G::FillRect(hdc, rect, bg);
     G::DeleteObject(bg as _);
@@ -573,4 +578,5 @@ pub unsafe fn draw_flow_chart(
         G::SelectObject(hdc, old);
         G::DeleteObject(pen as _);
     }
+    G::RestoreDC(hdc, saved);
 }
