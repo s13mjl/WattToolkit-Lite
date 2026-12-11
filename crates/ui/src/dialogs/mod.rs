@@ -253,7 +253,11 @@ unsafe extern "system" fn proxy_proc(
         }
         wm::WM_CTLCOLORSTATIC => {
             let hdc = wparam as Gdi::HDC;
+            // The text background has to be the colour of the brush handed back,
+            // otherwise every label is drawn with the DC's default white behind
+            // its glyphs.
             Gdi::SetTextColor(hdc, 0);
+            Gdi::SetBkColor(hdc, Gdi::GetSysColor(Gdi::COLOR_BTNFACE));
             Gdi::GetSysColorBrush(Gdi::COLOR_BTNFACE) as LRESULT
         }
         wm::WM_CTLCOLOREDIT => {
@@ -581,6 +585,9 @@ unsafe extern "system" fn cert_proc(
                 Gdi::GetSysColorBrush(Gdi::COLOR_WINDOW) as LRESULT
             } else {
                 Gdi::SetTextColor(hdc, 0);
+                // Same as the proxy dialog: the brush and the text background
+                // must agree or the labels show white boxes behind their text.
+                Gdi::SetBkColor(hdc, Gdi::GetSysColor(Gdi::COLOR_BTNFACE));
                 Gdi::GetSysColorBrush(Gdi::COLOR_BTNFACE) as LRESULT
             }
         }
