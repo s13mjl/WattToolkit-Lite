@@ -110,9 +110,14 @@ pub unsafe fn edit(
     multiline: bool,
     read_only: bool,
 ) -> HWND {
-    let mut style = wm::ES_AUTOHSCROLL as u32 | wm::WS_TABSTOP;
+    let mut style = wm::WS_TABSTOP;
     if multiline {
-        style = wm::ES_MULTILINE as u32 | wm::ES_AUTOVSCROLL as u32 | wm::WS_VSCROLL;
+        // Word wrap instead of horizontal scrolling, but the tab stop stays: a
+        // multiline edit that cannot be reached from the keyboard cannot be
+        // scrolled either (the certificate text is read-only and long).
+        style |= wm::ES_MULTILINE as u32 | wm::ES_AUTOVSCROLL as u32 | wm::WS_VSCROLL;
+    } else {
+        style |= wm::ES_AUTOHSCROLL as u32;
     }
     if read_only {
         style |= wm::ES_READONLY as u32;
