@@ -1468,6 +1468,11 @@ mod layout_tests {
 
             app.acc_tab = AccTab::Traffic;
             app.layout();
+            // The labels start with the text a refresh writes for no traffic, so
+            // the page never reads "0 字节" next to "0.00 B".
+            assert_eq!(win32::text(app.ui.traffic_total), "总流量: 0.00 B");
+            assert!(win32::text(app.ui.traffic_up).starts_with("上行流量: 0.00 B"));
+            assert!(win32::text(app.ui.traffic_down).starts_with("下行流量: 0.00 B"));
             let now = Instant::now();
             {
                 let stats = app.proxy.stats();

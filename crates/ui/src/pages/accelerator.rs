@@ -124,7 +124,14 @@ pub unsafe fn build(app: &mut App) {
         ids::TRAFFIC_DOWN,
         ui,
     );
-    app.ui.traffic_total = crate::pages::left_label(h, "总流量: 0 字节", ids::TRAFFIC_TOTAL, ui);
+    app.ui.traffic_total = crate::pages::left_label(
+        h,
+        // The same units the refresh writes, so the label does not switch from
+        // "0 字节" to "0.00 B" the first time the page is opened.
+        &format!("总流量: {}", state::display_file_size(0.0)),
+        ids::TRAFFIC_TOTAL,
+        ui,
+    );
     app.ui.traffic_chart = crate::pages::owner_draw(h, ids::TRAFFIC_CHART, ui);
     app.ui.traffic_list = controls::make_list(h, ids::TRAFFIC_LIST, Rect::default(), ui);
     controls::list_columns(app.ui.traffic_list, &[("域名", 300), ("字节", 100)]);
