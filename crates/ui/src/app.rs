@@ -1096,7 +1096,7 @@ mod layout_tests {
 
     #[test]
     fn no_two_visible_controls_overlap_on_any_page() {
-        check(96, &[(528, 508), (960, 680), (1600, 1000)]);
+        check(96, &[(528, 508), (600, 520), (960, 680), (1100, 700), (1600, 1000)]);
         check(120, &[(660, 635), (1200, 850)]);
         check(144, &[(792, 762), (1440, 1020), (2400, 1500)]);
     }
@@ -1488,6 +1488,11 @@ mod layout_tests {
             assert!(win32::text(app.ui.traffic_down).starts_with("下行流量: 4.00 KB"));
             assert!(win32::text(app.ui.traffic_total).contains("6.00 KB"));
             assert_eq!(controls::list_count(app.ui.traffic_list), 1, "one domain row");
+            assert_eq!(
+                controls::list_cell(app.ui.traffic_list, 0, 1),
+                "6.00 KB",
+                "the byte column uses the page's units"
+            );
 
             {
                 let stats = app.proxy.stats();

@@ -247,6 +247,18 @@ pub unsafe fn list_set_cell(hwnd: HWND, row: i32, sub: i32, text: &str) {
     wm::SendMessageW(hwnd, Controls::LVM_SETITEMW, 0, &item as *const _ as LPARAM);
 }
 
+/// One cell's text (used by the tests to check what the list really shows).
+#[cfg(test)]
+pub unsafe fn list_cell(hwnd: HWND, row: i32, sub: i32) -> String {
+    let mut buf = [0u16; 256];
+    let mut item: Controls::LVITEMW = std::mem::zeroed();
+    item.iSubItem = sub;
+    item.pszText = buf.as_mut_ptr();
+    item.cchTextMax = buf.len() as i32;
+    let n = wm::SendMessageW(hwnd, Controls::LVM_GETITEMTEXTW, row as usize, &mut item as *mut _ as LPARAM);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
 pub unsafe fn make_tabs(parent: HWND, id: i32, r: Rect, font: HFONT) -> HWND {
     create_control(
         parent,

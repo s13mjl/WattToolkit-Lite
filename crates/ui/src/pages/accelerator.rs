@@ -134,7 +134,7 @@ pub unsafe fn build(app: &mut App) {
     );
     app.ui.traffic_chart = crate::pages::owner_draw(h, ids::TRAFFIC_CHART, ui);
     app.ui.traffic_list = controls::make_list(h, ids::TRAFFIC_LIST, Rect::default(), ui);
-    controls::list_columns(app.ui.traffic_list, &[("域名", 300), ("字节", 100)]);
+    controls::list_columns(app.ui.traffic_list, &[("域名", 300), ("流量", 100)]);
 
     app.ui.nettest_start = crate::pages::button(h, "开始检测", ids::NETTEST_START, ui);
     app.ui.nettest_hint =
@@ -522,14 +522,19 @@ pub unsafe fn refresh_traffic(app: &mut App) {
     );
     if same_domains {
         for (row, (_, bytes)) in rows.iter().enumerate() {
-            controls::list_set_cell(app.ui.traffic_list, row as i32, 1, &bytes.to_string());
+            // Formatted like the two flow lines above, not as a raw byte count.
+            let text = state::display_file_size(*bytes as f64);
+            controls::list_set_cell(app.ui.traffic_list, row as i32, 1, &text);
         }
     } else {
         controls::list_clear(app.ui.traffic_list);
         for (domain, bytes) in &rows {
             controls::list_add(
                 app.ui.traffic_list,
-                &[domain.clone(), bytes.to_string()],
+                &[
+                    domain.clone(),
+                    state::display_file_size(*bytes as f64),
+                ],
                 0,
             );
         }
