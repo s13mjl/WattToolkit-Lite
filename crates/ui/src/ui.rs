@@ -9,11 +9,6 @@ use crate::win32::{self, controls, Rect};
 pub struct Ui {
     pub title: HWND,
     pub status: HWND,
-    /// Owner-drawn background for the page area. It is created before every page
-    /// control and above the tab controls, so the labels' background brush and
-    /// the pixels behind them are the same colour by construction instead of
-    /// relying on what the themed tab control happens to fill its body with.
-    pub page_bg: HWND,
     pub main_tabs: HWND,
 
     pub accel_heading: HWND,
@@ -111,7 +106,6 @@ impl Ui {
         vec![
             ("title", self.title),
             ("status", self.status),
-            ("page_bg", self.page_bg),
             ("main_tabs", self.main_tabs),
             ("accel_heading", self.accel_heading),
             ("start", self.start),
@@ -196,18 +190,6 @@ impl Ui {
         if display.w <= 0 || display.h <= 0 {
             return;
         }
-        // The page background starts below the tab strips (both tab controls draw
-        // their items in the band above this rect) and inside the page area, so
-        // it repaints the page colour without hiding a tab row.
-        win32::place(
-            self.page_bg,
-            Rect::new(
-                display.x + s(4),
-                display.y + s(28),
-                (display.w - s(8)).max(0),
-                (display.h - s(32)).max(0),
-            ),
-        );
 
         let panel_w = s(280);
         let panel_x = display.right() - panel_w;
@@ -253,13 +235,6 @@ impl Ui {
         // Tab controls paint a frame and a client area; every page control must
         // be above them. Sending the tabs to the bottom keeps the right panel,
         // sub-tabs and pages on top without relying on creation order.
-        //
-        // The owner-drawn page background covers the whole page area, so it has
-        // to sit directly above the tabs and *below* every control: created
-        // before them, it would otherwise be drawn on top of them (a new child is
-        // placed above its earlier siblings), which hides the entire page. Send
-        // it to the bottom first, then the tabs below it.
-        win32::send_to_bottom(self.page_bg);
         for tab in [self.settings_tabs, self.acc_tabs, self.main_tabs] {
             win32::send_to_bottom(tab);
         }
@@ -527,7 +502,7 @@ impl Ui {
         acc_tab: AccTab,
         settings_tab: SettingsTab,
     ) {
-        for h in [self.title, self.status, self.page_bg, self.main_tabs] {
+        for h in [self.title, self.status, self.main_tabs] {
             win32::set_visible(h, true);
         }
         let acc = main_tab == MainTab::Accelerator;

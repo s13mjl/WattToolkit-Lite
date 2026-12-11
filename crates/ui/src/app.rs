@@ -1,4 +1,4 @@
-//! UI state machine: all control events are handled here, and every page is
+﻿//! UI state machine: all control events are handled here, and every page is
 //! populated from this single `App`.
 
 use std::cell::Cell;
@@ -171,10 +171,6 @@ impl App {
             controls::make_tabs(h, ids::MAIN_TABS, win32::Rect::default(), self.fonts.ui);
         controls::tabs_add(self.ui.main_tabs, &["网络加速", "设置"]);
         controls::tabs_set_sel(self.ui.main_tabs, 0);
-        // Created before every page control (and above the tab controls, which
-        // are pushed to the bottom of the z-order on each layout): the page area
-        // then has one colour the labels can rely on.
-        self.ui.page_bg = pages::owner_draw(h, ids::PAGE_BG, self.fonts.ui);
 
         pages::accelerator::build(self);
         pages::settings::build(self);
@@ -367,14 +363,7 @@ impl App {
 
     /// `WM_DRAWITEM`: the traffic chart paints itself.
     pub unsafe fn on_draw_item(&mut self, lparam: LPARAM) -> LRESULT {
-        use windows_sys::Win32::Graphics::Gdi;
         let item = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
-        if item.CtlID as i32 == ids::PAGE_BG {
-            let brush = Gdi::CreateSolidBrush(win32::rgb(249, 249, 249));
-            Gdi::FillRect(item.hDC, &item.rcItem, brush);
-            Gdi::DeleteObject(brush as Gdi::HGDIOBJ);
-            return 1;
-        }
         if item.CtlID as i32 != ids::TRAFFIC_CHART {
             return 0;
         }
@@ -821,7 +810,7 @@ mod layout_tests {
                 }
                 if matches!(
                     name,
-                    "main_tabs" | "acc_tabs" | "settings_tabs" | "page_bg"
+                    "main_tabs" | "acc_tabs" | "settings_tabs"
                 ) {
                     continue;
                 }
@@ -873,8 +862,7 @@ mod layout_tests {
                 h = wm::GetWindow(h, wm::GW_HWNDNEXT);
                 rank += 1;
             }
-            let paper: [(&str, HWND); 4] = [
-                ("page_bg", app.ui.page_bg),
+            let paper: [(&str, HWND); 3] = [
                 ("main_tabs", app.ui.main_tabs),
                 ("acc_tabs", app.ui.acc_tabs),
                 ("settings_tabs", app.ui.settings_tabs),
@@ -906,14 +894,6 @@ mod layout_tests {
                     let overlap_h = (c.bottom().min(p.bottom()) - c.y.max(p.y)).max(0);
                     if overlap_w > 0 && overlap_h > 0 && r > paper_rank {
                         out.push(format!("{name} is drawn behind {paper_name}"));
-                    }
-                    // The page background must cover the tab bodies, not the
-                    // other way round.
-                    if paper_name == "page_bg"
-                        && matches!(name, "main_tabs" | "acc_tabs" | "settings_tabs")
-                        && paper_rank > r
-                    {
-                        out.push(format!("the page background is below {name}"));
                     }
                 }
             }
@@ -1216,7 +1196,7 @@ mod layout_tests {
                         app.settings_tab = *set;
                         app.layout();
                         let mut want: Vec<&str> =
-                            vec!["title", "status", "page_bg", "main_tabs"];
+                            vec!["title", "status", "main_tabs"];
                         if main == MainTab::Accelerator {
                             want.extend_from_slice(RIGHT_PANEL);
                             want.push("acc_tabs");
@@ -1417,6 +1397,7 @@ mod layout_tests {
             let mem = Gdi::CreateCompatibleDC(screen);
             let bitmap = Gdi::CreateCompatibleBitmap(screen, 200, 100);
             let old = Gdi::SelectObject(mem, bitmap as Gdi::HGDIOBJ);
+            let page_colour = Gdi::GetSysColor(Gdi::COLOR_BTNFACE) & 0x00FF_FFFF;
             let mut chart = crate::state::FlowChart::new();
             chart.push(0.0, 0.0);
             chart.push(1024.0, 512.0);
@@ -1432,7 +1413,7 @@ mod layout_tests {
             for y in 0..100 {
                 for x in 0..200 {
                     let px = Gdi::GetPixel(mem, x, y) as u32 & 0x00FF_FFFF;
-                    if px == win32::rgb(249, 249, 249) {
+                    if px == page_colour {
                         background += 1;
                     }
                     if px == win32::rgb(30, 144, 255) {
@@ -1503,57 +1484,6 @@ mod layout_tests {
             assert!(!wm::GetDlgItem(dlg, wm::IDOK).is_null(), "close button");
             wm::SendMessageW(dlg, wm::WM_COMMAND, wm::IDOK as usize, 0);
             assert_eq!(wm::IsWindow(dlg), 0, "the dialog closed");
-            wm::DestroyWindow(hwnd);
-        }
-    }
-
-    /// The page background is owner-drawn too: hand it a real DRAWITEMSTRUCT and
-    /// check that the rectangle ends up in the page colour the labels use.
-    #[test]
-    fn the_page_background_paints_its_colour() {
-        use windows_sys::Win32::Graphics::Gdi;
-        use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
-        unsafe {
-            let class = win32::wide("WtliteLayoutTest");
-            let hwnd = wm::CreateWindowExW(
-                0,
-                class.as_ptr(),
-                std::ptr::null(),
-                wm::WS_POPUP,
-                -4000,
-                -4000,
-                400,
-                300,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                win32::hinstance(),
-                std::ptr::null(),
-            );
-            assert!(!hwnd.is_null(), "CreateWindowExW failed");
-            let mut app = App::for_test(hwnd, 96, Vec::new());
-            app.build_ui();
-
-            let screen = Gdi::GetDC(std::ptr::null_mut());
-            let mem = Gdi::CreateCompatibleDC(screen);
-            let bitmap = Gdi::CreateCompatibleBitmap(screen, 100, 100);
-            let old = Gdi::SelectObject(mem, bitmap as Gdi::HGDIOBJ);
-            let mut item: DRAWITEMSTRUCT = std::mem::zeroed();
-            item.CtlID = ids::PAGE_BG as u32;
-            item.hDC = mem;
-            item.rcItem = windows_sys::Win32::Foundation::RECT {
-                left: 0,
-                top: 0,
-                right: 100,
-                bottom: 100,
-            };
-            let handled = app.on_draw_item(&item as *const _ as LPARAM);
-            let pixel = Gdi::GetPixel(mem, 50, 50) as u32 & 0x00FF_FFFF;
-            Gdi::SelectObject(mem, old);
-            Gdi::DeleteObject(bitmap as Gdi::HGDIOBJ);
-            Gdi::DeleteDC(mem);
-            Gdi::ReleaseDC(std::ptr::null_mut(), screen);
-            assert_eq!(handled, 1, "the page background is an owner-drawn control");
-            assert_eq!(pixel, win32::rgb(249, 249, 249), "page colour");
             wm::DestroyWindow(hwnd);
         }
     }

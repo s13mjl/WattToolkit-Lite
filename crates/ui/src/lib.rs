@@ -1,4 +1,4 @@
-//! WattToolkit-Lite native Win32 frontend.
+﻿//! WattToolkit-Lite native Win32 frontend.
 //!
 //! A single UI thread owns every window, control and GDI object. Background
 //! work is limited to the proxy engine (which owns its own runtime) and the
@@ -45,7 +45,6 @@ const WM_APP_PIPE_COMMAND: u32 = wm::WM_APP + 5;
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
     static DARK_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
-    static PAGE_BRUSH: Cell<Gdi::HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
     static LAST_MOUSE_DOWN: Cell<(usize, Instant)> =
         Cell::new((0, Instant::now()));
 }
@@ -181,15 +180,12 @@ unsafe fn ctl_color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     } else {
         Gdi::SetTextColor(hdc, 0);
     }
-    // The tab control paints its page with the Windows 11 light body colour
-    // (#F9F9F9); title/status sit on the window's button-face background.
-    if id == ids::TITLE || id == ids::STATUS {
-        Gdi::SetBkColor(hdc, Gdi::GetSysColor(Gdi::COLOR_BTNFACE));
-        Gdi::GetSysColorBrush(Gdi::COLOR_BTNFACE) as LRESULT
-    } else {
-        Gdi::SetBkColor(hdc, win32::rgb(249, 249, 249));
-        PAGE_BRUSH.with(|b| b.get()) as LRESULT
-    }
+    // The themed tab control paints its body with the dialog face colour (measured
+    // #F0F0F0 on the reported machine), so every label uses that same colour for
+    // both its text background and its brush - a hardcoded colour put a visible
+    // rectangle behind each label.
+    Gdi::SetBkColor(hdc, Gdi::GetSysColor(Gdi::COLOR_BTNFACE));
+    Gdi::GetSysColorBrush(Gdi::COLOR_BTNFACE) as LRESULT
 }
 
 unsafe fn ctl_color_edit(wparam: WPARAM) -> LRESULT {
@@ -376,7 +372,6 @@ pub fn run(icon: IconData) -> Result<(), String> {
         let dpi = app.dpi;
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
-        PAGE_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(249, 249, 249))));
 
         let (ow, oh) = win32::adjusted_window_size(960, 680, dpi);
         let (sw, sh) = win32::screen_size();
@@ -495,12 +490,6 @@ pub fn run(icon: IconData) -> Result<(), String> {
         drop(app);
         toast::cleanup();
         DARK_BRUSH.with(|b| {
-            let brush = b.replace(std::ptr::null_mut());
-            if !brush.is_null() {
-                Gdi::DeleteObject(brush as Gdi::HGDIOBJ);
-            }
-        });
-        PAGE_BRUSH.with(|b| {
             let brush = b.replace(std::ptr::null_mut());
             if !brush.is_null() {
                 Gdi::DeleteObject(brush as Gdi::HGDIOBJ);

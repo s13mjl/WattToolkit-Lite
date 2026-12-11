@@ -1,4 +1,4 @@
-//! Acceleration page: right control panel + six sub-tabs.
+﻿//! Acceleration page: right control panel + six sub-tabs.
 
 use std::collections::HashMap;
 
@@ -547,9 +547,10 @@ pub unsafe fn draw_flow_chart(
     // has to be put back before returning, or it leaks into whatever the system
     // draws with that DC next.
     let saved = G::SaveDC(hdc);
-    let bg = G::CreateSolidBrush(win32::rgb(249, 249, 249));
+    // The same colour the page labels use (the system face colour), and a stock
+    // brush - it must not be deleted.
+    let bg = G::GetSysColorBrush(G::COLOR_BTNFACE);
     G::FillRect(hdc, rect, bg);
-    G::DeleteObject(bg as _);
     G::SetBkMode(hdc, G::TRANSPARENT as i32);
     G::SelectObject(hdc, font as _);
     G::SetTextColor(hdc, win32::rgb(128, 128, 128));
