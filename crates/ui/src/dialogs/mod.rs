@@ -28,17 +28,22 @@ thread_local! {
 }
 
 pub unsafe fn register() -> bool {
-    win32::register_class(
-        PROXY_CLASS,
-        Some(proxy_proc),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    ) && win32::register_class(
-        CERT_CLASS,
-        Some(cert_proc),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    )
+    register_dialog_class(PROXY_CLASS, Some(proxy_proc))
+        && register_dialog_class(CERT_CLASS, Some(cert_proc))
+}
+
+/// Register one dialog class. A class that already exists counts as success: the
+/// harness runs every test in one process, so a second `register` call must not
+/// report a failure that the caller cannot do anything about.
+unsafe fn register_dialog_class(
+    name: windows_sys::core::PCWSTR,
+    proc_: wm::WNDPROC,
+) -> bool {
+    if win32::register_class(name, proc_, std::ptr::null_mut(), std::ptr::null_mut()) {
+        return true;
+    }
+    windows_sys::Win32::Foundation::GetLastError()
+        == windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
 }
 
 pub fn all() -> Vec<HWND> {
