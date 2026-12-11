@@ -1245,4 +1245,89 @@ mod layout_tests {
             wm::DestroyWindow(hwnd);
         }
     }
+
+    /// The proxy dialog is a plain popup window, so nothing but a real creation
+    /// proves it has every field, the right grouping and a working cancel.
+    #[test]
+    fn the_proxy_dialog_builds_every_field() {
+        use crate::dialogs;
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, Vec::new());
+            app.build_ui();
+            assert!(dialogs::register(), "dialog classes");
+            let data = ProxyDialogData::from_settings(&app.settings.proxy);
+            dialogs::open_proxy(hwnd, app.fonts, app.dpi, data);
+            let class_name = win32::wide("WtliteProxyDialog");
+            let dlg = wm::FindWindowW(class_name.as_ptr(), std::ptr::null());
+            assert!(!dlg.is_null(), "the proxy dialog was created");
+            for id in [
+                ids::proxy::MODE_LABEL,
+                ids::proxy::MODE,
+                ids::proxy::HINT,
+                ids::proxy::PORT_LABEL,
+                ids::proxy::PORT,
+                ids::proxy::DNS_LABEL,
+                ids::proxy::DNS,
+                ids::proxy::USE_DOH,
+                ids::proxy::DOH_LABEL,
+                ids::proxy::DOH,
+                ids::proxy::HTTP_HTTPS,
+                ids::proxy::TLS_DECRYPT,
+                ids::proxy::TLS_HINT,
+                ids::proxy::TWO_LEVEL,
+                ids::proxy::TWO_TYPE_LABEL,
+                ids::proxy::TWO_TYPE,
+                ids::proxy::TWO_IP_LABEL,
+                ids::proxy::TWO_IP,
+                ids::proxy::TWO_PORT_LABEL,
+                ids::proxy::TWO_PORT,
+                ids::proxy::TWO_USER_LABEL,
+                ids::proxy::TWO_USER,
+                ids::proxy::TWO_PASS_LABEL,
+                ids::proxy::TWO_PASS,
+                ids::proxy::BEFORE_DNS,
+                wm::IDOK,
+                wm::IDCANCEL,
+            ] {
+                assert!(
+                    !wm::GetDlgItem(dlg, id).is_null(),
+                    "dialog control id {id}"
+                );
+            }
+            // The two-level fields start hidden while the switch is off.
+            let style = wm::GetWindowLongW(wm::GetDlgItem(dlg, ids::proxy::TWO_IP), wm::GWL_STYLE) as u32;
+            assert_eq!(style & wm::WS_VISIBLE, 0, "two-level fields hidden");
+            // Every mode is offered, and the port carries the configured value.
+            let modes = ProxyMode::available().len() as isize;
+            assert_eq!(
+                wm::SendMessageW(wm::GetDlgItem(dlg, ids::proxy::MODE), wm::CB_GETCOUNT, 0, 0),
+                modes
+            );
+            assert_eq!(
+                win32::text(wm::GetDlgItem(dlg, ids::proxy::PORT)),
+                app.settings.proxy.system_proxy_port.to_string()
+            );
+            // Cancel closes it without touching the settings.
+            wm::SendMessageW(dlg, wm::WM_COMMAND, wm::IDCANCEL as usize, 0);
+            assert_eq!(wm::IsWindow(dlg), 0, "the cancelled dialog is gone");
+            wm::DestroyWindow(hwnd);
+        }
+    }
 }
