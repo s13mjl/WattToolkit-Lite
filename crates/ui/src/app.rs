@@ -2056,6 +2056,98 @@ mod layout_tests {
         }
     }
 
+    /// A checkbox whose id does not match its handler looks perfect on screen and
+    /// changes nothing, so the settings switches are clicked here - through the
+    /// real window procedure, which is what turns `BM_CLICK` into a command.
+    #[test]
+    fn the_settings_switches_reach_their_fields() {
+        use windows_sys::Win32::Graphics::Gdi;
+        unsafe {
+            let class = win32::wide("WtliteMain");
+            let _ = win32::register_class(
+                class.as_ptr(),
+                Some(crate::main_proc),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let dpi = 96;
+            let (ow, oh) = win32::adjusted_window_size(960, 680, dpi);
+            crate::APP.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(App::for_test(
+                    std::ptr::null_mut(),
+                    dpi,
+                    wtlite_core::data::built_in_groups(),
+                )));
+            });
+            let title = win32::wide("WattToolkit-Lite");
+            let hwnd = wm::CreateWindowExW(
+                wm::WS_EX_CONTROLPARENT,
+                class.as_ptr(),
+                title.as_ptr(),
+                wm::WS_OVERLAPPEDWINDOW | wm::WS_CLIPCHILDREN,
+                40,
+                40,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW(WtliteMain) failed");
+            with_app(|a| {
+                a.main_tab = MainTab::Settings;
+                a.settings_tab = SettingsTab::General;
+                a.layout();
+            });
+            Gdi::RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Gdi::RDW_INVALIDATE | Gdi::RDW_UPDATENOW | Gdi::RDW_ALLCHILDREN,
+            );
+
+            let click = |control: HWND| {
+                assert!(!control.is_null(), "control exists");
+                wm::SendMessageW(control, wm::BM_CLICK, 0, 0);
+            };
+            let (min_before, gpu_before, tray_before, gen_minimize, gen_gpu, gen_tray, gen_save) =
+                with_app(|a| {
+                    (
+                        a.settings.general.minimize_on_startup,
+                        a.settings.general.gpu,
+                        a.settings.general.tray_icon,
+                        a.ui.gen_minimize,
+                        a.ui.gen_gpu,
+                        a.ui.gen_tray,
+                        a.ui.gen_save,
+                    )
+                })
+                .unwrap();
+            click(gen_minimize);
+            click(gen_gpu);
+            click(gen_tray);
+            let after = with_app(|a| {
+                (
+                    a.settings.general.minimize_on_startup,
+                    a.settings.general.gpu,
+                    a.settings.general.tray_icon,
+                )
+            })
+            .unwrap();
+            assert_eq!(after.0, !min_before, "启动时最小化到托盘");
+            assert_eq!(after.1, !gpu_before, "使用 GPU 加速渲染");
+            assert_eq!(after.2, !tray_before, "显示托盘图标");
+            click(gen_save);
+            let toast = with_app(|a| a.toast.as_ref().map(|(m, _)| m.clone())).unwrap();
+            assert_eq!(toast.as_deref(), Some("设置已保存"), "保存 reports back");
+            wm::DestroyWindow(hwnd);
+            crate::APP.with(|cell| {
+                cell.borrow_mut().take();
+            });
+        }
+    }
+
     /// The manifest has more rows than the default window shows, and expanding
     /// them scrolls the view to the last group - the rebuilt tree used to open
     /// showing its bottom, so the first groups looked missing.
