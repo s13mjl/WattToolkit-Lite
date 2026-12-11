@@ -676,9 +676,19 @@ pub unsafe fn draw_flow_chart(
         caption.as_ptr(),
         caption.len() as i32,
     );
-    // The caption's line stays out of the plot.
-    let plot_top = rect.top + 16;
-    let plot_h = (h - 18).max(1);
+    // The caption's line stays out of the plot. Measuring the text instead of
+    // assuming a height keeps that true at every DPI: the highest sample is drawn
+    // at the top of the plot area, and a fixed 16 px offset put it through the
+    // bottom of the caption at 125 % and above.
+    let mut text_size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
+    G::GetTextExtentPoint32W(
+        hdc,
+        caption.as_ptr(),
+        caption.len() as i32,
+        &mut text_size,
+    );
+    let plot_top = rect.top + 2 + text_size.cy.max(1) + 3;
+    let plot_h = (rect.bottom - plot_top).max(1);
     for (write, colour) in [
         (false, win32::rgb(30, 144, 255)),
         (true, win32::rgb(205, 92, 92)),

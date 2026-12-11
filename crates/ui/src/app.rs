@@ -1731,6 +1731,7 @@ mod layout_tests {
             pages::accelerator::draw_flow_chart(mem, &rect, &chart, fonts.ui);
             let mut background = 0usize;
             let mut trace = 0usize;
+            let mut trace_top = u32::MAX;
             for y in 0..100 {
                 for x in 0..200 {
                     let px = Gdi::GetPixel(mem, x, y) as u32 & 0x00FF_FFFF;
@@ -1739,6 +1740,7 @@ mod layout_tests {
                     }
                     if px == win32::rgb(30, 144, 255) {
                         trace += 1;
+                        trace_top = trace_top.min(y as u32);
                     }
                 }
             }
@@ -1749,6 +1751,13 @@ mod layout_tests {
             fonts.destroy();
             assert!(background > 1000, "page background painted: {background}");
             assert!(trace > 0, "the read-rate polyline is on the bitmap");
+            // The ceiling sample is drawn at the top of the plot, which has to be
+            // below the caption text: the caption is 12 px at 96 dpi plus its 2 px
+            // inset, so nothing of the line may reach the first 14 rows.
+            assert!(
+                trace_top >= 14,
+                "the polyline runs through the caption (top row {trace_top})"
+            );
         }
     }
 
@@ -2107,6 +2116,25 @@ mod layout_tests {
             crate::DARK_BRUSH.with(|b| b.set(Gdi::CreateSolidBrush(win32::rgb(33, 36, 43))));
             wm::ShowWindow(hwnd, wm::SW_SHOWNA);
 
+            // Real content for the two pages that are empty without a run: the
+            // log lines and the traffic table/chart are only interesting with
+            // values in them.
+            with_app(|a| {
+                for i in 0..8 {
+                    a.push_log(format!(
+                        "2026-12-11 13:0{i}:0{i}Z INFO  wtlite_core::proxy] 加速示例日志行 {i} store.steampowered.com"
+                    ));
+                }
+                let now = Instant::now();
+                let stats = a.proxy.stats();
+                let mut s = stats.lock().unwrap();
+                s.on_flow(wtlite_core::proxy::FlowType::Read, 734_003, now);
+                s.on_flow(wtlite_core::proxy::FlowType::Write, 2_884_812, now);
+                s.note_domain("store.steampowered.com", 1_902_112);
+                s.note_domain("avatars.steamstatic.com", 3_144_576);
+                s.note_domain("api.github.com", 44_110);
+            });
+
             let cases: [(&str, MainTab, AccTab, SettingsTab); 9] = [
                 ("platform", MainTab::Accelerator, AccTab::Platform, SettingsTab::General),
                 ("services", MainTab::Accelerator, AccTab::Services, SettingsTab::General),
@@ -2137,6 +2165,19 @@ mod layout_tests {
                         a.acc_tab = acc;
                         a.settings_tab = set;
                         a.layout();
+                        // The pages are normally refreshed by the timer; the
+                        // capture has no message loop, so ask for the content the
+                        // page would show after a second on screen.
+                        match acc {
+                            AccTab::Logs => {
+                                pages::accelerator::refresh_logs(a);
+                            }
+                            AccTab::Traffic => {
+                                pages::accelerator::refresh_traffic(a);
+                                pages::accelerator::refresh_traffic(a);
+                            }
+                            _ => {}
+                        }
                     });
                     let (main_tabs, acc_tabs, settings_tabs) =
                         with_app(|a| (a.ui.main_tabs, a.ui.acc_tabs, a.ui.settings_tabs)).unwrap();
