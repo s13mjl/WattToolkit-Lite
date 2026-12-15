@@ -5379,13 +5379,20 @@ mod tests {
     }
 
     /// Read until the connection closes or `needle` ends the answer.
+    ///
+    /// The DNS pollution guard answers a bad name only after its resolution
+    /// stages finish. Under CI load those queries (plus the `spawn_blocking`
+    /// system resolver) can take well over ten seconds while hundreds of tests
+    /// share the thread pool; a ten-second read deadline returned an empty
+    /// answer and made this test flake. Give it room instead - a finished guard
+    /// closes the connection, so this only costs time on a real failure.
     async fn read_until(
         tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
         needle: Option<&[u8]>,
     ) -> Vec<u8> {
         let mut answer = Vec::new();
         let mut buf = [0u8; 4096];
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(std::time::Duration::from_secs(3), tls.read(&mut buf)).await
             {
