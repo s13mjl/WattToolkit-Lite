@@ -6745,12 +6745,22 @@ mod tests {
             crate::model::ExternalProxyType::Http,
             &root,
         );
+        // Drive the guard with a loopback DoH stub instead of the machine's
+        // resolver: `localhost.` resolution differs between developer machines
+        // and CI (it can answer a non-loopback address or hang), and then this
+        // test either skips the guard or times out. The stub answers every name
+        // with 127.0.0.1, the guard's exact shape, entirely offline.
+        let doh = crate::dns::doh_wire_stub(std::net::Ipv4Addr::LOCALHOST).await;
+        {
+            let mut cfg = rt.config.write().unwrap();
+            cfg.use_doh = true;
+            cfg.custom_doh_address = doh;
+        }
         let addr = test_mitm_listener(rt, 443).await;
         let connector = test_client(&root);
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        // `localhost.` carries a dot (so `IsDomain` is true) and the OS resolver
-        // answers it from the hosts file with a loopback address - the guard's
-        // exact shape, entirely offline. The agent is never dialled.
+        // `localhost.` carries a dot (so `IsDomain` is true); the DoH stub above
+        // answers it with loopback. The agent is never dialled.
         let mut tls = connector
             .connect(
                 rustls::pki_types::ServerName::try_from("localhost.").unwrap(),
