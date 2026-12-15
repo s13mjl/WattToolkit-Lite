@@ -10,7 +10,7 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
 | 文件 | 说明 |
 |---|---|
 | `WattToolkit-Lite-<版本>-win-x64.zip` | **推荐**：主程序 + WinDivert 运行时（DNS 拦截模式需要），解压即用 |
-| `wattoolkit-lite.exe` | 仅主程序（若已有 WinDivert.dll 时可单独下载） |
+| `wattoolkit-lite-native.exe` | 仅主程序（若已有 WinDivert.dll 时可单独下载） |
 
 > 仓库不再跟踪编译产物，`dist/` 已加入 `.gitignore`。
 
@@ -27,7 +27,7 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
 - **网络检测**：NAT、DoH 延迟（阿里云 / DNSPod / Google）、IPv6、默认域名连接测试（绿/橙/红 三级）
 - **设置**：通用（开机自启、启动时最小化、显示托盘图标、GPU）/ 加速（默认模式、二级代理等）/ 关于
 - **两种界面**：同一套引擎配两个可执行文件，可同时构建、互不依赖
-  - **原生界面**（`wattoolkit-lite.exe`）：原生 Win32 公共控件 + GDI，单窗口
+  - **原生界面**（`wattoolkit-lite-native.exe`）：原生 Win32 公共控件 + GDI，单窗口
   - **浏览器界面**（`wattoolkit-lite-web.exe`）：程序启动后静默驻留系统托盘，双击托盘图标或右键“打开界面”在默认浏览器打开 UI；**关闭页面后程序继续运行，加速继续生效**
 - 代理日志、流量统计、加速时长（状态栏）
 
@@ -39,7 +39,7 @@ crates/
   ui-common/     两个界面共用的 UI 侧代码：命令行/单实例管道、托盘、加速树与流量助手、Win32 助手、启动（日志 + 图标）
   ui-native/     原生 Win32/GDI 界面
   ui-web/        浏览器界面的外壳：托盘、回环 HTTP 服务 + JSON API、把 web/dist 嵌入 exe
-  loader/        原生界面入口 → wattoolkit-lite.exe
+  loader/        原生界面入口 → wattoolkit-lite-native.exe
   loader-web/    浏览器界面入口 → wattoolkit-lite-web.exe
 web/             浏览器界面的 TypeScript 前端（编译后由 ui-web 嵌入 exe）
 ```
@@ -73,10 +73,10 @@ exe 图标、应用清单（Common Controls v6 + system DPI）通过 `build.rs` 
 **原生界面**（不需要 Node）：
 
 ```bat
-cargo build --release -p wattoolkit-lite
+cargo build --release -p wattoolkit-lite-native
 ```
 
-- 可执行文件：`target\release\wattoolkit-lite.exe`
+- 可执行文件：`target\release\wattoolkit-lite-native.exe`
 
 **浏览器界面**：前端用 TypeScript 写在 `web/`，编译产物由 `crates/ui-web/build.rs` 嵌入 exe，因此**先构建前端，再构建 Rust**：
 

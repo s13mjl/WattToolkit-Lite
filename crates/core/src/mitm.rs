@@ -1920,8 +1920,24 @@ pub(crate) fn clear_upstream_pool() {
 }
 
 fn upstream_pool() -> UpstreamPool {
-    static POOL: OnceLock<UpstreamPool> = OnceLock::new();
-    POOL.get_or_init(UpstreamPool::new).clone()
+    // Tests run dozens of mitm scenarios in parallel in one process, all of them
+    // against the same `upstream.test:443` pool key: a shared pool lets one test
+    // reuse a connection another test's upstream has already closed, which is a
+    // 502 that moves from test to test between runs. Each test thread - one
+    // `#[tokio::test]` runtime - gets its own pool, so pooling inside a test is
+    // unchanged while the tests no longer see each other's connections.
+    #[cfg(test)]
+    {
+        thread_local! {
+            static POOL: UpstreamPool = UpstreamPool::new();
+        }
+        POOL.with(UpstreamPool::clone)
+    }
+    #[cfg(not(test))]
+    {
+        static POOL: OnceLock<UpstreamPool> = OnceLock::new();
+        POOL.get_or_init(UpstreamPool::new).clone()
+    }
 }
 
 /// A completed upstream leg: the stream, its response head, the endpoint

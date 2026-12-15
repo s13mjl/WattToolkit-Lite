@@ -24,7 +24,7 @@ BEGIN
             VALUE "CompanyName", "WattToolkit-Lite (browser UI)"
             VALUE "FileDescription", "WattToolkit-Lite (browser UI)"
             VALUE "FileVersion", "1.1.1.0"
-            VALUE "InternalName", "wattoolkit-lite"
+            VALUE "InternalName", "wattoolkit-lite-web"
             VALUE "LegalCopyright", "GPL-3.0"
             VALUE "OriginalFilename", "wattoolkit-lite-web.exe"
             VALUE "ProductName", "WattToolkit-Lite (browser UI)"

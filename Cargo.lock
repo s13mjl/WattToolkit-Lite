@@ -2402,7 +2402,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wattoolkit-lite"
+name = "wattoolkit-lite-native"
 version = "1.1.1"
 dependencies = [
  "embed-resource",

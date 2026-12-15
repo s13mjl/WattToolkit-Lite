@@ -22,12 +22,12 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "WattToolkit-Lite"
-            VALUE "FileDescription", "WattToolkit-Lite"
+            VALUE "FileDescription", "WattToolkit-Lite (native UI)"
             VALUE "FileVersion", "1.1.1.0"
-            VALUE "InternalName", "wattoolkit-lite"
+            VALUE "InternalName", "wattoolkit-lite-native"
             VALUE "LegalCopyright", "GPL-3.0"
-            VALUE "OriginalFilename", "wattoolkit-lite.exe"
-            VALUE "ProductName", "WattToolkit-Lite"
+            VALUE "OriginalFilename", "wattoolkit-lite-native.exe"
+            VALUE "ProductName", "WattToolkit-Lite (native UI)"
             VALUE "ProductVersion", "1.1.1.0"
         END
     END
