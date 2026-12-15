@@ -14,11 +14,9 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-env_logger = "0.11.11"
-image = "0.25.10"
 log = "0.4.34"
-wtlite-core = { path = "../core" }
-wtlite-ui = { path = "../ui" }
+wtlite-ui-common = { path = "../ui-common" }
+wtlite-ui-native = { path = "../ui-native" }
 
 [build-dependencies]
 # Embeds the .ico, application manifest and version info into the exe.

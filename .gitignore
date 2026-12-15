@@ -18,7 +18,14 @@ WinDivert*.h
 # Build output
 /target
 
+# The browser UI's dependencies and compiled output: `npm run build` in web/
+# recreates dist/, and crates/ui-web/build.rs embeds it into the executable.
+/web/node_modules
+/web/dist
+
 # Packaged binaries: published through GitHub Releases, not through git.
 # Committing a ~20 MB exe on every rebuild bloats the repository history.
 /dist
 
+# Agent/project memory (local only)
+/.workbuddy-ai

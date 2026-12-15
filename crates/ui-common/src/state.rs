@@ -15,7 +15,7 @@ pub fn count_domains(s: &str) -> usize {
 }
 
 /// (enabled leaves, total leaves) under a project.
-fn project_counts(p: &AccelerateProject) -> (usize, usize) {
+pub fn project_counts(p: &AccelerateProject) -> (usize, usize) {
     if p.items.is_empty() {
         (usize::from(p.three_state_enable == Some(true)), 1)
     } else {
@@ -24,6 +24,14 @@ fn project_counts(p: &AccelerateProject) -> (usize, usize) {
             (on + o, total + t)
         })
     }
+}
+
+/// (enabled leaves, total leaves) under a group.
+pub fn group_counts(g: &AccelerateProjectGroup) -> (usize, usize) {
+    g.items.iter().fold((0, 0), |(on, total), p| {
+        let (o, t) = project_counts(p);
+        (on + o, total + t)
+    })
 }
 
 pub fn count_project_leaves(p: &AccelerateProject) -> usize {
@@ -288,9 +296,8 @@ impl FlowChart {
         }
     }
 
-    /// The kept samples, oldest first. Only the tests look at them directly; the
-    /// window reads them through `points`/`ceiling`.
-    #[cfg(test)]
+    /// The kept samples, oldest first: the native window draws them through
+    /// `points`/`ceiling`, the browser UI sends them to the page.
     pub fn samples(&self) -> &std::collections::VecDeque<(f64, f64)> {
         &self.samples
     }

@@ -5,7 +5,7 @@ use crate::dialogs;
 use crate::state::ProxyDialogData;
 use crate::tray;
 use crate::win32;
-use crate::{ids, with_app};
+use crate::with_app;
 
 pub enum Action {
     ShellOpen(String),
@@ -35,8 +35,8 @@ pub fn execute(action: Action) {
         Action::TrayMenu => {
             let cmd = unsafe { tray::show_menu() };
             match cmd {
-                ids::TRAY_SHOW => crate::restore_window(),
-                ids::TRAY_EXIT => crate::request_exit(),
+                tray::TRAY_SHOW => crate::restore_window(),
+                tray::TRAY_EXIT => crate::request_exit(),
                 _ => {}
             }
         }

@@ -1,0 +1,23 @@
+[package]
+name = "wattoolkit-lite-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# The release exe embeds a requireAdministrator manifest (see app.manifest).
+# A test harness would inherit it and fail to start without elevation, and this
+# binary has no unit tests of its own, so no test target is needed.
+[[bin]]
+name = "wattoolkit-lite-web"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+log = "0.4.34"
+wtlite-ui-common = { path = "../ui-common" }
+wtlite-ui-web = { path = "../ui-web" }
+
+[build-dependencies]
+# Embeds the .ico, application manifest and version info into the exe.
+embed-resource = "3.0.11"

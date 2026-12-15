@@ -1,4 +1,4 @@
-﻿//! WattToolkit-Lite native Win32 frontend.
+//! WattToolkit-Lite native Win32 frontend.
 //!
 //! A single UI thread owns every window, control and GDI object. Background
 //! work is limited to the proxy engine (which owns its own runtime) and the
@@ -9,17 +9,17 @@
 
 mod actions;
 mod app;
-mod cli;
 mod dialogs;
 mod ids;
 mod pages;
-mod single_instance;
-mod state;
 mod toast;
-mod tray;
 mod types;
 mod ui;
 mod win32;
+
+// Shared with the browser UI (`wtlite-ui-web`); re-exported at the crate root
+// so the modules here keep addressing them as `crate::state`, `crate::tray`, …
+pub use wtlite_ui_common::{cli, single_instance, state, tray, IconData};
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -31,16 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use app::App;
 
-pub struct IconData {
-    pub rgba: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
-
 const WM_APP_INIT_SYNC: u32 = wm::WM_APP + 3;
-/// A command arrived over the single-instance pipe (`key_show` / `shutdown` /
-/// `proxy …`); `wparam` carries the `single_instance::CMD_*` id.
-const WM_APP_PIPE_COMMAND: u32 = wm::WM_APP + 5;
+use wtlite_ui_common::WM_APP_PIPE_COMMAND;
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
@@ -432,7 +424,7 @@ pub fn run(icon: IconData) -> Result<(), String> {
         with_app(|a| a.ui.toast = toast_hwnd);
 
         let want_tray = with_app(|a| a.settings.general.tray_icon).unwrap_or(true);
-        let tray_enabled = tray::init(hwnd, icon_tray, want_tray);
+        let tray_enabled = tray::init(hwnd, icon_tray, want_tray, "打开主窗口");
         with_app(|a| a.tray_enabled = tray_enabled);
 
         with_app(|a| a.layout());
@@ -502,8 +494,7 @@ pub fn run(icon: IconData) -> Result<(), String> {
             if msg.message == wm::WM_LBUTTONDOWN || msg.message == wm::WM_LBUTTONDBLCLK {
                 note_tree_input(msg.hwnd);
             } else if msg.message == wm::WM_KEYDOWN
-                && msg.wParam
-                    == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE as usize
+                && msg.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE as usize
             {
                 note_tree_input(msg.hwnd);
             }

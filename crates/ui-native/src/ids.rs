@@ -65,9 +65,8 @@ pub const ABOUT_SECONDARY_LABEL: i32 = 267;
 pub const ABOUT_SECONDARY: i32 = 268;
 pub const ABOUT_DESC: i32 = 269;
 
-// Tray menu
-pub const TRAY_SHOW: usize = 9001;
-pub const TRAY_EXIT: usize = 9002;
+// The tray menu's command ids live in `wtlite_ui_common::tray` (TRAY_SHOW /
+// TRAY_EXIT), because the browser UI reads the same menu.
 
 // Proxy settings dialog
 pub mod proxy {

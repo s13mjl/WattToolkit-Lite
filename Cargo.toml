@@ -2,8 +2,11 @@
 resolver = "2"
 members = [
     "crates/core",
-    "crates/ui",
+    "crates/ui-common",
+    "crates/ui-native",
+    "crates/ui-web",
     "crates/loader",
+    "crates/loader-web",
 ]
 
 [workspace.package]

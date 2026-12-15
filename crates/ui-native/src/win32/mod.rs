@@ -10,18 +10,18 @@ use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
-use windows_sys::Win32::UI::Shell;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+// The helpers the browser UI also needs (`wide`, `hinstance`, `register_class`,
+// `shell_open`, `WM_APP_TRAY`) live in `wtlite_ui_common::win32`; re-exported
+// here so this crate's modules keep calling `win32::wide`, `win32::register_class`, …
+pub use wtlite_ui_common::win32::{hinstance, register_class, shell_open, wide, WM_APP_TRAY};
 
 pub const WM_SETFONT: u32 = 0x0030;
 pub const EM_SETLIMITTEXT: u32 = 0x00C5;
 
-pub const COLOR_BTNFACE_IDX: i32 = Gdi::COLOR_BTNFACE;
-
-pub const WM_APP_TRAY: u32 = wm::WM_APP + 2;
 pub const TIMER_UI: usize = 1;
 
 #[inline]
@@ -32,10 +32,6 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 pub const COLOR_RUNNING: u32 = 0x0000_8C00; // rgb(0,140,0)
 pub const COLOR_STOPPED: u32 = 0x0078_7878; // rgb(120,120,120)
 pub const COLOR_LINK: u32 = 0x00A0_5A00; // rgb(0,90,160)
-
-pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 #[inline]
 pub fn scale(dpi: u32, v: i32) -> i32 {
@@ -91,33 +87,6 @@ impl From<Rect> for RECT {
     fn from(r: Rect) -> Self {
         r.to_win_rect()
     }
-}
-
-pub unsafe fn hinstance() -> *mut c_void {
-    GetModuleHandleW(std::ptr::null())
-}
-
-pub unsafe fn class_background() -> Gdi::HBRUSH {
-    (COLOR_BTNFACE_IDX + 1) as usize as Gdi::HBRUSH
-}
-
-pub unsafe fn register_class(
-    name: windows_sys::core::PCWSTR,
-    proc_: wm::WNDPROC,
-    icon: wm::HICON,
-    icon_small: wm::HICON,
-) -> bool {
-    let mut wc: wm::WNDCLASSEXW = std::mem::zeroed();
-    wc.cbSize = std::mem::size_of::<wm::WNDCLASSEXW>() as u32;
-    wc.style = wm::CS_HREDRAW | wm::CS_VREDRAW;
-    wc.lpfnWndProc = proc_;
-    wc.hInstance = hinstance();
-    wc.hIcon = icon;
-    wc.hIconSm = icon_small;
-    wc.hCursor = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
-    wc.hbrBackground = class_background();
-    wc.lpszClassName = name;
-    wm::RegisterClassExW(&wc) != 0
 }
 
 pub unsafe fn create_control(
@@ -336,20 +305,6 @@ pub unsafe fn edit_selection(hwnd: HWND) -> (i32, i32) {
 
 pub unsafe fn is_window(hwnd: HWND) -> bool {
     wm::IsWindow(hwnd) != 0
-}
-
-pub unsafe fn shell_open(target: &str) -> bool {
-    let op = wide("open");
-    let file = wide(target);
-    let r = Shell::ShellExecuteW(
-        std::ptr::null_mut(),
-        op.as_ptr(),
-        file.as_ptr(),
-        std::ptr::null(),
-        std::ptr::null(),
-        wm::SW_SHOWNORMAL,
-    );
-    r as isize > 32
 }
 
 pub unsafe fn begin_paint(hwnd: HWND) -> (Gdi::HDC, Gdi::PAINTSTRUCT) {

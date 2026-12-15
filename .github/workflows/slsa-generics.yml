@@ -31,6 +31,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.3
 
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # `crates/ui-web/build.rs` embeds web/dist into the executable and refuses to
+      # build without it.
+      - name: Install the browser UI dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build the browser UI
+        working-directory: web
+        run: npm run build
+
       - name: Build
         run: cargo build --release --locked
 
@@ -38,9 +54,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force staging, dist | Out-Null
           Copy-Item target/release/wattoolkit-lite.exe staging/
+          Copy-Item target/release/wattoolkit-lite-web.exe staging/
           # The DNS interception mode needs the driver next to the exe.
           Copy-Item vendor/windivert/WinDivert.dll, vendor/windivert/WinDivert64.sys staging/
-          Copy-Item target/release/wattoolkit-lite.exe dist/
+          Copy-Item target/release/wattoolkit-lite.exe, target/release/wattoolkit-lite-web.exe dist/
 
       - name: Zip bundle
         run: |
@@ -54,13 +71,14 @@ jobs:
         run: |
           set -euo pipefail
           # The generator wants sha256sum's own format, base64 encoded on one line.
-          echo "hashes=$(sha256sum wattoolkit-lite.exe WattToolkit-Lite-*-win-x64.zip | base64 -w0)" >> "$GITHUB_OUTPUT"
+          echo "hashes=$(sha256sum wattoolkit-lite.exe wattoolkit-lite-web.exe WattToolkit-Lite-*-win-x64.zip | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: bins-windows-x64
           path: |
             dist/wattoolkit-lite.exe
+            dist/wattoolkit-lite-web.exe
             dist/WattToolkit-Lite-*-win-x64.zip
           if-no-files-found: error
           retention-days: 5

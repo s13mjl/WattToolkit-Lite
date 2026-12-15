@@ -6,11 +6,16 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Shell;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-use crate::ids;
 use crate::win32::{self, wide};
 
 const TRAY_ID: u32 = 1;
 const TOOLTIP: &str = "WattToolkit-Lite";
+
+/// Commands the right-click menu returns. Both UIs match on these, so the
+/// values only have to be distinct; they keep the numbers the native UI's
+/// `ids` module used to hand out.
+pub const TRAY_SHOW: usize = 9001;
+pub const TRAY_EXIT: usize = 9002;
 
 struct TrayState {
     hwnd: HWND,
@@ -52,14 +57,16 @@ unsafe fn remove_icon(hwnd: HWND, icon: wm::HICON) {
     Shell::Shell_NotifyIconW(Shell::NIM_DELETE, &nid);
 }
 
-pub unsafe fn init(hwnd: HWND, icon: wm::HICON, want_enabled: bool) -> bool {
+/// `show_label` is the menu entry that opens the UI: the native window calls it
+/// 打开主窗口, the browser UI 打开界面.
+pub unsafe fn init(hwnd: HWND, icon: wm::HICON, want_enabled: bool, show_label: &str) -> bool {
     let menu = wm::CreatePopupMenu();
     if !menu.is_null() {
-        let show = wide("打开主窗口");
+        let show = wide(show_label);
         let exit = wide("退出");
-        wm::AppendMenuW(menu, wm::MF_STRING, ids::TRAY_SHOW, show.as_ptr());
+        wm::AppendMenuW(menu, wm::MF_STRING, TRAY_SHOW, show.as_ptr());
         wm::AppendMenuW(menu, wm::MF_SEPARATOR, 0, std::ptr::null());
-        wm::AppendMenuW(menu, wm::MF_STRING, ids::TRAY_EXIT, exit.as_ptr());
+        wm::AppendMenuW(menu, wm::MF_STRING, TRAY_EXIT, exit.as_ptr());
     }
     let taskbar_created = wm::RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated"));
     let enabled = want_enabled && add_icon(hwnd, icon);

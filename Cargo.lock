@@ -2406,11 +2406,19 @@ name = "wattoolkit-lite"
 version = "1.1.1"
 dependencies = [
  "embed-resource",
- "env_logger",
- "image",
  "log",
- "wtlite-core",
- "wtlite-ui",
+ "wtlite-ui-common",
+ "wtlite-ui-native",
+]
+
+[[package]]
+name = "wattoolkit-lite-web"
+version = "1.1.1"
+dependencies = [
+ "embed-resource",
+ "log",
+ "wtlite-ui-common",
+ "wtlite-ui-web",
 ]
 
 [[package]]
@@ -2650,13 +2658,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "wtlite-ui"
+name = "wtlite-ui-common"
+version = "1.1.1"
+dependencies = [
+ "env_logger",
+ "image",
+ "log",
+ "windows-sys 0.61.2",
+ "wtlite-core",
+]
+
+[[package]]
+name = "wtlite-ui-native"
 version = "1.1.1"
 dependencies = [
  "log",
  "tokio",
  "windows-sys 0.61.2",
  "wtlite-core",
+ "wtlite-ui-common",
+]
+
+[[package]]
+name = "wtlite-ui-web"
+version = "1.1.1"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+ "wtlite-core",
+ "wtlite-ui-common",
 ]
 
 [[package]]
