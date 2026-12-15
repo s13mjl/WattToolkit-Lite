@@ -80,7 +80,7 @@ mod tests {
     /// machine; the address is printed because the token is only ever handed out
     /// in the URL fragment.
     ///
-    /// `cargo test -p wtlite-ui -- --ignored serve_the_page --nocapture --exact`
+    /// `cargo test -p wtlite-ui-web -- --ignored web::tests::serve_the_page --nocapture --exact --test-threads=1`
     /// and create the file `WTLITE_STOP` names to end it.
     #[test]
     #[ignore]
