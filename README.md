@@ -22,6 +22,7 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
   - PAC / 系统代理模式：CONNECT 到 TLS 且根证书已被系统信任时同样在本地解密后转发（上游 SNI 可控、按端点回退），否则退回裸 TCP 隧道（`ForwardDestination` 别名仍优先拨号）
   - 系统代理 / PAC 模式：正向代理（CONNECT 隧道 + 绝对 URI 转发），加速域名优先拨号清单 `ipAddress` 配置的上游地址，再按自定义 DNS/DoH 解析
   - 加速项目数据：**Steam 服务**、**Github**（对齐官方客户端的加速清单）
+- **加速插件**：把声明式 JSON 插件放入 `%LOCALAPPDATA%\WattToolkit-Lite\plugins\<名称>\plugin.json`（或 `plugins\<名称>.json`），重启后即可在加速树中看到插件自定义的域名与分级条目；插件只描述数据、不执行代码。开发文档见 [docs/plugin-development.md](docs/plugin-development.md)，示例见 [docs/examples/plugins/demo/plugin.json](docs/examples/plugins/demo/plugin.json)
 - **证书管理**：生成 / 安装 / 删除 / 查看本地根证书（沿用原项目硬编码名 `SteamTools Certificate`，RSA-2048/SHA-256，有效期 300 天；旧版 ECDSA 根仍可读取）
 - **Hosts 管理**：编辑 / 重置 / 打开，使用与原项目一致的 `# Steam++ Start/End` 标记块（并兼容清理旧版 `# WattToolkit-Lite` 块）
 - **网络检测**：NAT、DoH 延迟（阿里云 / DNSPod / Google）、IPv6、默认域名连接测试（绿/橙/红 三级）
@@ -42,6 +43,7 @@ crates/
   loader/        原生界面入口 → wattoolkit-lite-native.exe
   loader-web/    浏览器界面入口 → wattoolkit-lite-web.exe
 web/             浏览器界面的 TypeScript 前端（编译后由 ui-web 嵌入 exe）
+docs/            开发文档（加速插件格式见 plugin-development.md）
 ```
 
 `crates/ui-native` 与 `crates/ui-web` 只依赖 `core` 和 `ui-common`，互不依赖：改一个界面不会影响另一个，构建其中一个也不需要另一个的前置条件（原生界面不需要 Node）。

@@ -19,6 +19,7 @@ pub mod mitm;
 pub mod model;
 pub mod nettest;
 pub mod paths;
+pub mod plugin;
 pub mod proxy;
 pub mod service;
 pub mod settings;

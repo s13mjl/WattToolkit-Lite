@@ -104,7 +104,8 @@ impl AccelerateService {
         if let Some(groups) = cached {
             return Ok(groups);
         }
-        let groups = data::built_in_groups();
+        let mut groups = data::built_in_groups();
+        crate::plugin::attach(&mut groups);
         self.store(groups.clone(), "built-in");
         Ok(groups)
     }
@@ -118,7 +119,8 @@ impl AccelerateService {
         if let Some(groups) = self.load_cache_best() {
             return Ok(groups);
         }
-        let groups = data::built_in_groups();
+        let mut groups = data::built_in_groups();
+        crate::plugin::attach(&mut groups);
         self.store(groups.clone(), "built-in");
         Ok(groups)
     }
@@ -151,8 +153,12 @@ impl AccelerateService {
             "加速清单（API）已加载：{} 个分组",
             groups.len()
         );
-        self.store(groups.clone(), "api");
+        // The cache keeps the official list only; installed plugins are
+        // attached for the runtime view after it has been written.
         self.save_cache(&groups);
+        let mut groups = groups;
+        crate::plugin::attach(&mut groups);
+        self.store(groups.clone(), "api");
         Some(groups)
     }
 
@@ -224,6 +230,8 @@ impl AccelerateService {
                 path.display(),
                 groups.len()
             );
+            let mut groups = groups;
+            crate::plugin::attach(&mut groups);
             self.store(groups.clone(), source);
             return Some(groups);
         }

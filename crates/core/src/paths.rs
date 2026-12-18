@@ -34,6 +34,14 @@ pub fn settings_dir() -> std::path::PathBuf {
     p
 }
 
+/// Installed acceleration plugins: `<plugins>/<name>/plugin.json` (preferred)
+/// or `<plugins>/<name>.json`, see `docs/plugin-development.md`.
+pub fn plugins_dir() -> std::path::PathBuf {
+    let p = local_app_data().join("plugins");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
 /// LOCAL_ACCELERATE cache file path.
 pub fn local_accelerate_path() -> std::path::PathBuf {
     cache_dir().join("LOCAL_ACCELERATE.json")

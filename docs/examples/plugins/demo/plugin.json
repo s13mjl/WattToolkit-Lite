@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "com.example.demo",
+  "name": "示例插件",
+  "version": "1.0.0",
+  "description": "演示插件格式：自定义域名、转发目标与分级结构。",
+  "author": "Example",
+  "homepage": "https://example.com/plugin",
+  "order": 0,
+  "groups": [
+    {
+      "name": "示例站点",
+      "order": 0,
+      "items": [
+        {
+          "id": "example-site",
+          "name": "Example 网站",
+          "domains": ["example.com", "*.example.com"],
+          "listenDomains": ["example.com", "www.example.com"],
+          "forward": "203.0.113.10",
+          "ipAddress": ["203.0.113.11"],
+          "sni": "@domain",
+          "userAgent": "Chrome/150.0.0.0; ${origin}",
+          "ignoreCert": true,
+          "checked": true,
+          "order": 0
+        },
+        {
+          "name": "分类容器（仅用于界面分组）",
+          "items": [
+            {
+              "id": "inner",
+              "name": "条目 A",
+              "domains": ["a.example.org"],
+              "forward": "mirror.example.net"
+            }
+          ]
+        },
+        {
+          "id": "path-parent",
+          "name": "带路径子规则的站点",
+          "domains": ["path.example.org"],
+          "forward": "path.example.org",
+          "items": [
+            {
+              "id": "path-private",
+              "name": "私有路径",
+              "domains": ["https://path.example.org/private"],
+              "forward": "mirror.example.net",
+              "sni": "cdn.example.net",
+              "ignoreCert": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
