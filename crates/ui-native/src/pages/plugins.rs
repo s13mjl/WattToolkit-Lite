@@ -86,7 +86,13 @@ pub unsafe fn refresh_detail(app: &mut App) {
         Some(plugin) => detail_text(plugin),
         None => empty_text(),
     };
-    win32::set_text(app.ui.plugins_detail, &text);
+    win32::set_text(app.ui.plugins_detail, &for_edit(&text));
+}
+
+/// A multiline edit control only starts a new line on CRLF; plain `\n` is
+/// swallowed and the whole detail ends up as one running paragraph.
+fn for_edit(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 fn empty_text() -> String {
@@ -212,6 +218,16 @@ fn write_project(p: &AccelerateProject, depth: usize, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_edit_control_gets_crlf_line_breaks() {
+        let converted = for_edit("a\nb\r\nc\n\n");
+        assert_eq!(converted, "a\r\nb\r\nc\r\n\r\n");
+        assert!(
+            !converted.replace("\r\n", "").contains('\n'),
+            "no bare LF may reach the edit control"
+        );
+    }
 
     #[test]
     fn the_detail_text_lists_metadata_and_declared_entries() {
