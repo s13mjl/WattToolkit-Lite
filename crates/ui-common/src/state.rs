@@ -14,6 +14,35 @@ pub fn count_domains(s: &str) -> usize {
         .count()
 }
 
+/// Split a semicolon-separated manifest field into its non-empty entries.
+pub fn split_domains(s: &str) -> Vec<String> {
+    s.split(';')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// (rule entries with domains, matched domain patterns) over a slice of groups.
+pub fn plugin_counts(groups: &[AccelerateProjectGroup]) -> (usize, usize) {
+    fn walk(project: &AccelerateProject, rules: &mut usize, domains: &mut usize) {
+        if !project.match_domain_names.trim().is_empty() {
+            *rules += 1;
+            *domains += count_domains(&project.match_domain_names);
+        }
+        for child in &project.items {
+            walk(child, rules, domains);
+        }
+    }
+    let (mut rules, mut domains) = (0, 0);
+    for group in groups {
+        for project in &group.items {
+            walk(project, &mut rules, &mut domains);
+        }
+    }
+    (rules, domains)
+}
+
 /// (enabled leaves, total leaves) under a project.
 pub fn project_counts(p: &AccelerateProject) -> (usize, usize) {
     if p.items.is_empty() {

@@ -330,6 +330,11 @@ pub fn handle(state: &State, request: &Request) -> Response {
             json(&dto::status(&app))
         }
         ("GET", "cert/info") => json(&dto::cert_info(&app)),
+        ("GET", "plugins") => json(&dto::plugins()),
+        ("POST", "plugins/reload") => {
+            let plugins = app.reload_plugins();
+            json(&dto::plugins_reloaded(&app, &plugins))
+        }
         ("GET", "about") => json(&dto::about()),
         ("POST", _) if route.starts_with("accel/") => {
             match &route["accel/".len()..] {
@@ -482,5 +487,27 @@ mod tests {
         let broken = call(&state, "POST", "/api/settings/accel", "not json");
         assert_eq!(broken.status, 400);
         assert_eq!(call(&state, "GET", "/api/nowhere", "").status, 404);
+    }
+
+    #[test]
+    fn the_plugin_endpoints_answer_with_a_list_and_a_reload() {
+        let state = state();
+        let list = call(&state, "GET", "/api/plugins", "");
+        assert_eq!(list.status, 200);
+        let plugins: serde_json::Value =
+            serde_json::from_slice(&list.body).expect("a plugins document");
+        assert!(plugins["dir"].is_string(), "{plugins}");
+        assert!(plugins["plugins"].is_array(), "{plugins}");
+
+        let reloaded = call(&state, "POST", "/api/plugins/reload", "");
+        assert_eq!(reloaded.status, 200);
+        let body: serde_json::Value =
+            serde_json::from_slice(&reloaded.body).expect("a reload document");
+        assert!(body["plugins"].is_array(), "{body}");
+        assert_eq!(body["status"]["version"], wtlite_core::APP_VERSION);
+        assert!(
+            body["status"]["toast"].is_object(),
+            "the reload reports back"
+        );
     }
 }

@@ -496,6 +496,24 @@ pub unsafe fn list_set_cell(hwnd: HWND, row: i32, sub: i32, text: &str) {
     wm::SendMessageW(hwnd, Controls::LVM_SETITEMW, 0, &item as *const _ as LPARAM);
 }
 
+/// Select one row of a single-selection list view. The notification this sends
+/// is suppressed, so the caller states what the selection means itself.
+pub unsafe fn list_select(hwnd: HWND, index: i32) {
+    if hwnd.is_null() || index < 0 {
+        return;
+    }
+    let _g = suppress();
+    let mut item: Controls::LVITEMW = std::mem::zeroed();
+    item.state = Controls::LVIS_SELECTED | Controls::LVIS_FOCUSED;
+    item.stateMask = Controls::LVIS_SELECTED | Controls::LVIS_FOCUSED;
+    wm::SendMessageW(
+        hwnd,
+        Controls::LVM_SETITEMSTATE,
+        index as usize,
+        &item as *const _ as LPARAM,
+    );
+}
+
 /// One cell's text (used by the tests to check what the list really shows).
 #[cfg(test)]
 pub unsafe fn list_cell(hwnd: HWND, row: i32, sub: i32) -> String {

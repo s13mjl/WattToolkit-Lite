@@ -2,8 +2,9 @@
 //! `web/src/types.ts`.
 
 use serde::Serialize;
-use wtlite_core::model::{AccelerateProject, AccelerateProjectGroup, ProxyMode};
+use wtlite_core::model::{AccelerateProject, AccelerateProjectGroup, ProxyMode, ProxyType};
 use wtlite_core::nettest::TestColor;
+use wtlite_core::plugin::LoadedPlugin;
 
 use crate::app::App;
 use crate::state;
@@ -467,6 +468,147 @@ pub fn cert_info(app: &App) -> CertInfoDto {
     CertInfoDto {
         info: cert.info(),
         installed: cert.is_installed(),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginNodeDto {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub checked: bool,
+    pub domains: Vec<String>,
+    pub listen_domains: Vec<String>,
+    pub forward: Option<String>,
+    pub ip_address: Vec<String>,
+    pub proxy_type: &'static str,
+    pub port: u16,
+    pub sni: Option<String>,
+    pub user_agent: Option<String>,
+    pub ignore_cert: bool,
+    pub items: Vec<PluginNodeDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginGroupDto {
+    pub name: String,
+    pub items: Vec<PluginNodeDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    pub homepage: String,
+    pub source: String,
+    pub group_count: usize,
+    pub rule_count: usize,
+    pub domain_count: usize,
+    pub groups: Vec<PluginGroupDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsDto {
+    pub dir: String,
+    pub plugins: Vec<PluginDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsReloadedDto {
+    pub dir: String,
+    pub plugins: Vec<PluginDto>,
+    pub status: StatusDto,
+}
+
+fn non_empty(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn plugin_node(p: &AccelerateProject) -> PluginNodeDto {
+    let checked = if p.items.is_empty() {
+        p.three_state_enable == Some(true)
+    } else {
+        state::container_enabled(p)
+    };
+    PluginNodeDto {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        kind: if p.items.is_empty() {
+            "leaf"
+        } else {
+            "container"
+        },
+        checked,
+        domains: state::split_domains(&p.match_domain_names),
+        listen_domains: state::split_domains(&p.listen_domain_names),
+        forward: non_empty(&p.forward_domain_names),
+        ip_address: p.ip_address.iter().map(ToString::to_string).collect(),
+        proxy_type: match p.proxy_type {
+            ProxyType::Redirect => "redirect",
+            _ => "normal",
+        },
+        port: p.port,
+        sni: non_empty(&p.fake_server_name),
+        user_agent: non_empty(&p.fake_user_agent),
+        ignore_cert: p.ignore_ssl_cert_verification,
+        items: p.items.iter().map(plugin_node).collect(),
+    }
+}
+
+fn plugin_dto(plugin: &LoadedPlugin) -> PluginDto {
+    let (rule_count, domain_count) = state::plugin_counts(&plugin.groups);
+    PluginDto {
+        id: plugin.id.clone(),
+        name: plugin.name.clone(),
+        version: plugin.version.clone(),
+        description: plugin.description.clone(),
+        author: plugin.author.clone(),
+        homepage: plugin.homepage.clone(),
+        source: plugin.source.display().to_string(),
+        group_count: plugin.groups.len(),
+        rule_count,
+        domain_count,
+        groups: plugin
+            .groups
+            .iter()
+            .map(|group| PluginGroupDto {
+                name: group.name.clone(),
+                items: group.items.iter().map(plugin_node).collect(),
+            })
+            .collect(),
+    }
+}
+
+fn plugins_from(plugins: &[LoadedPlugin]) -> PluginsDto {
+    PluginsDto {
+        dir: wtlite_core::paths::plugins_dir().display().to_string(),
+        plugins: plugins.iter().map(plugin_dto).collect(),
+    }
+}
+
+pub fn plugins() -> PluginsDto {
+    let plugins = wtlite_core::plugin::load_installed();
+    plugins_from(&plugins)
+}
+
+pub fn plugins_reloaded(app: &App, plugins: &[LoadedPlugin]) -> PluginsReloadedDto {
+    let data = plugins_from(plugins);
+    PluginsReloadedDto {
+        dir: data.dir,
+        plugins: data.plugins,
+        status: status(app),
     }
 }
 

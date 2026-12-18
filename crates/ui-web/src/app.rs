@@ -422,6 +422,38 @@ impl App {
         }
     }
 
+    /// Re-scan the plugins directory and swap the plugin groups into the
+    /// acceleration tree. A running proxy holds the groups it started with, so
+    /// the toast says a restart is needed - like every other setting cloned at
+    /// start.
+    pub fn reload_plugins(&mut self) -> Vec<wtlite_core::plugin::LoadedPlugin> {
+        let running = self.proxy.is_running() || self.starting;
+        let groups = self.accel.reload_plugins();
+        if !groups.is_empty() {
+            self.groups = groups;
+            state::apply_selection(
+                &mut self.groups,
+                &self.settings.proxy.support_proxy_services_status,
+            );
+            let ids = state::enabled_ids(&self.groups);
+            self.accel.apply_enabled(&ids);
+            self.settings.proxy.support_proxy_services_status = ids;
+            let _ = self.save_settings();
+            self.tree_rev += 1;
+        }
+        let plugins = wtlite_core::plugin::load_installed();
+        self.push_log(format!("[plugins] 已重新加载 {} 个插件", plugins.len()));
+        if running {
+            self.toast(format!(
+                "已重新加载 {} 个插件（重启加速后生效）",
+                plugins.len()
+            ));
+        } else {
+            self.toast(format!("已重新加载 {} 个插件", plugins.len()));
+        }
+        plugins
+    }
+
     pub fn switch_proxy_mode(&mut self, mode: ProxyMode) {
         if self.settings.proxy.proxy_mode == mode {
             return;

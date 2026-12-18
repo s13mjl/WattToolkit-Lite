@@ -11,6 +11,8 @@ import type {
   NetTest,
   NodeKind,
   OpenTarget,
+  Plugins,
+  PluginsReloaded,
   ProxyDialogData,
   ProxySettings,
   Settings,
@@ -147,5 +149,13 @@ export class Api {
 
   about(): Promise<About> {
     return this.get<About>('/api/about');
+  }
+
+  plugins(): Promise<Plugins> {
+    return this.get<Plugins>('/api/plugins');
+  }
+
+  reloadPlugins(): Promise<PluginsReloaded> {
+    return this.post<PluginsReloaded>('/api/plugins/reload');
   }
 }

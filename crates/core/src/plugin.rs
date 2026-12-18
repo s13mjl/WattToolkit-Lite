@@ -41,6 +41,9 @@ pub struct LoadedPlugin {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub description: String,
+    pub author: String,
+    pub homepage: String,
     /// The file the plugin was read from.
     pub source: PathBuf,
     pub groups: Vec<AccelerateProjectGroup>,
@@ -237,6 +240,9 @@ pub fn load_installed_from(dir: &Path) -> Vec<LoadedPlugin> {
                 id,
                 name: manifest.name.trim().to_string(),
                 version: manifest.version.trim().to_string(),
+                description: manifest.description.trim().to_string(),
+                author: manifest.author.trim().to_string(),
+                homepage: manifest.homepage.trim().to_string(),
                 source: path,
                 groups,
             },
@@ -1009,7 +1015,7 @@ mod tests {
         let temp = TempPlugins::new("load");
         temp.write(
             "dir-plugin/plugin.json",
-            r#"{"id":"com.test.dir","name":"目录插件","groups":[{"name":"Steam 服务","items":[{"id":"d","name":"Dir","domains":["dir.example"]}]}]}"#,
+            r#"{"id":"com.test.dir","name":"目录插件","version":"1.2.3","description":"目录插件描述","author":"Tester","homepage":"https://example.com/dir","groups":[{"name":"Steam 服务","items":[{"id":"d","name":"Dir","domains":["dir.example"]}]}]}"#,
         );
         temp.write(
             "file-plugin.json",
@@ -1025,6 +1031,15 @@ mod tests {
         let plugins = load_installed_from(&temp.dir);
         let ids: Vec<&str> = plugins.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["com.test.dir", "com.test.file"]);
+        assert_eq!(plugins[0].version, "1.2.3");
+        assert_eq!(plugins[0].description, "目录插件描述");
+        assert_eq!(plugins[0].author, "Tester");
+        assert_eq!(plugins[0].homepage, "https://example.com/dir");
+        assert_eq!(
+            plugins[0].source,
+            temp.dir.join("dir-plugin").join("plugin.json")
+        );
+        assert!(plugins[1].description.is_empty());
 
         let mut groups = vec![AccelerateProjectGroup {
             name: "Steam 服务".to_string(),

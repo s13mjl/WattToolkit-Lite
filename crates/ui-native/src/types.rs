@@ -3,6 +3,7 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MainTab {
     Accelerator,
+    Plugins,
     Settings,
 }
 

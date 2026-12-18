@@ -7,9 +7,10 @@ import { Toasts } from './toast.js';
 import type { Settings, Status, Tree } from './types.js';
 import { AcceleratorView, type AccTab } from './views/accelerator.js';
 import { showCertDialog, showProxyDialog } from './views/dialogs.js';
+import { PluginsView } from './views/plugins.js';
 import { SettingsView } from './views/settings.js';
 
-type MainTab = 'accelerator' | 'settings';
+type MainTab = 'accelerator' | 'plugins' | 'settings';
 
 const POLL_MS = 1000;
 const ACC_TABS: AccTab[] = ['platform', 'services', 'script', 'logs', 'traffic', 'nettest'];
@@ -52,6 +53,7 @@ class Page implements Host {
   readonly api: Api;
   private readonly toasts: Toasts;
   private readonly accelerator: AcceleratorView;
+  private readonly pluginsView: PluginsView;
   private readonly settingsView: SettingsView;
   private readonly banner: HTMLElement;
   private readonly version: HTMLElement;
@@ -69,7 +71,9 @@ class Page implements Host {
     token: string,
   ) {
     this.api = new Api(token);
-    this.mainTab = stored('wtlite-main-tab') === 'settings' ? 'settings' : 'accelerator';
+    const savedMain = stored('wtlite-main-tab');
+    this.mainTab =
+      savedMain === 'settings' || savedMain === 'plugins' ? savedMain : 'accelerator';
     const accTab = stored('wtlite-acc-tab');
     this.accelerator = new AcceleratorView(
       this,
@@ -79,6 +83,7 @@ class Page implements Host {
         void this.poll();
       },
     );
+    this.pluginsView = new PluginsView(this);
     this.settingsView = new SettingsView(this);
 
     const logo = h('img', {
@@ -97,6 +102,7 @@ class Page implements Host {
     const nav = h('nav', { class: 'nav' });
     const items: [MainTab, string, string][] = [
       ['accelerator', '网络加速', ICONS.zap],
+      ['plugins', '插件', ICONS.package],
       ['settings', '设置', ICONS.settings],
     ];
     for (const [tab, label, svg] of items) {
@@ -158,7 +164,14 @@ class Page implements Host {
           nav,
           h('div', { class: 'sidebar-foot' }, themeButton),
         ),
-        h('main', { class: 'main' }, this.banner, this.accelerator.el, this.settingsView.el),
+        h(
+          'main',
+          { class: 'main' },
+          this.banner,
+          this.accelerator.el,
+          this.pluginsView.el,
+          this.settingsView.el,
+        ),
       ),
     );
     root.classList.remove('app-loading');
@@ -231,6 +244,7 @@ class Page implements Host {
     this.mainTab = tab;
     remember('wtlite-main-tab', tab);
     this.accelerator.el.hidden = tab !== 'accelerator';
+    this.pluginsView.el.hidden = tab !== 'plugins';
     this.settingsView.el.hidden = tab !== 'settings';
     for (const [id, button] of this.nav) {
       const active = id === tab;
@@ -239,7 +253,10 @@ class Page implements Host {
       else button.removeAttribute('aria-current');
     }
     if (tab === 'settings') void this.loadSettings();
-    else void this.poll();
+    else if (tab === 'plugins') {
+      void this.pluginsView.refresh();
+      void this.poll();
+    } else void this.poll();
   }
 
   private syncTheme(): void {

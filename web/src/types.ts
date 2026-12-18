@@ -176,6 +176,54 @@ export interface About {
   description: string;
 }
 
+export interface PluginNode {
+  id: string;
+  name: string;
+  kind: 'leaf' | 'container';
+  /** Declared default check state (leaves), or "all leaves below are on" for containers. */
+  checked: boolean;
+  domains: string[];
+  listenDomains: string[];
+  forward: string | null;
+  ipAddress: string[];
+  proxyType: 'normal' | 'redirect';
+  port: number;
+  sni: string | null;
+  userAgent: string | null;
+  ignoreCert: boolean;
+  items: PluginNode[];
+}
+
+export interface PluginGroup {
+  name: string;
+  items: PluginNode[];
+}
+
+export interface Plugin {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  homepage: string;
+  source: string;
+  groupCount: number;
+  ruleCount: number;
+  domainCount: number;
+  groups: PluginGroup[];
+}
+
+export interface Plugins {
+  dir: string;
+  plugins: Plugin[];
+}
+
+export interface PluginsReloaded {
+  dir: string;
+  plugins: Plugin[];
+  status: Status;
+}
+
 export type GeneralField = 'autoRunOnStartup' | 'minimizeOnStartup' | 'trayIcon' | 'gpu';
 export type AccelField = 'programStartupRunProxy' | 'enableHttpProxyToHttps' | 'isEnableScript';
 export type OpenTarget = 'cert-dir' | 'log-dir' | 'hosts-edit' | 'hosts-reveal';

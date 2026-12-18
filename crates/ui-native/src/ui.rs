@@ -68,6 +68,12 @@ pub struct Ui {
     pub about_secondary: HWND,
     pub about_desc: HWND,
 
+    pub plugins_heading: HWND,
+    pub plugins_count: HWND,
+    pub plugins_reload: HWND,
+    pub plugins_list: HWND,
+    pub plugins_detail: HWND,
+
     pub toast: HWND,
 }
 
@@ -162,6 +168,11 @@ impl Ui {
             ("about_secondary_label", self.about_secondary_label),
             ("about_secondary", self.about_secondary),
             ("about_desc", self.about_desc),
+            ("plugins_heading", self.plugins_heading),
+            ("plugins_count", self.plugins_count),
+            ("plugins_reload", self.plugins_reload),
+            ("plugins_list", self.plugins_list),
+            ("plugins_detail", self.plugins_detail),
         ]
     }
 
@@ -216,6 +227,7 @@ impl Ui {
             (display.h - s(32)).max(0),
         );
         self.place_settings_pages(s, set_page, display);
+        self.place_plugins_page(s, display);
 
         // Leave room for the vertical scrollbar so a full-width column pair does
         // not force a horizontal scrollbar.
@@ -408,6 +420,54 @@ impl Ui {
         );
     }
 
+    unsafe fn place_plugins_page(&self, s: impl Fn(i32) -> i32, display: Rect) {
+        let heading_h = s(28);
+        let heading_w = s(80);
+        win32::place(
+            self.plugins_heading,
+            Rect::new(display.x + s(12), display.y + s(4), heading_w, heading_h),
+        );
+        let reload_w = s(104);
+        win32::place(
+            self.plugins_reload,
+            Rect::new(
+                display.right() - s(12) - reload_w,
+                display.y + s(4),
+                reload_w,
+                heading_h,
+            ),
+        );
+        let count_x = display.x + s(12) + heading_w + s(12);
+        let count_right = display.right() - s(12) - reload_w - s(12);
+        win32::place(
+            self.plugins_count,
+            Rect::new(
+                count_x,
+                display.y + s(4),
+                (count_right - count_x).max(0),
+                heading_h,
+            ),
+        );
+        let body_y = display.y + s(4) + heading_h + s(8);
+        let body_h = (display.bottom() - body_y - s(8)).max(0);
+        let list_w = (((display.w - s(24)) * 34 / 100).clamp(s(200), s(300))).max(0);
+        let list_w = list_w.min((display.w - s(20)).max(0));
+        let list_rect = Rect::new(display.x + s(12), body_y, list_w, body_h);
+        win32::place(self.plugins_list, list_rect);
+        let detail_x = list_rect.right() + s(10);
+        let detail_w = (display.right() - s(12) - detail_x).max(0);
+        win32::place(
+            self.plugins_detail,
+            Rect::new(detail_x, body_y, detail_w, body_h),
+        );
+        if !self.plugins_list.is_null() && list_w > 0 {
+            let inner = (list_w - s(24)).max(0);
+            let c0 = inner * 58 / 100;
+            controls::list_set_column_width(self.plugins_list, 0, c0);
+            controls::list_set_column_width(self.plugins_list, 1, (inner - c0).max(0));
+        }
+    }
+
     unsafe fn place_settings_pages(&self, s: impl Fn(i32) -> i32, r: Rect, display: Rect) {
         let w = (r.w - s(40)).max(s(180));
         win32::place(
@@ -511,6 +571,7 @@ impl Ui {
         }
         let acc = main_tab == MainTab::Accelerator;
         let set = main_tab == MainTab::Settings;
+        let plugins = main_tab == MainTab::Plugins;
 
         for h in self.right_panel() {
             win32::set_visible(h, acc);
@@ -561,5 +622,11 @@ impl Ui {
         win32::set_visible(self.about_secondary_label, about);
         win32::set_visible(self.about_secondary, about);
         win32::set_visible(self.about_desc, about);
+
+        win32::set_visible(self.plugins_heading, plugins);
+        win32::set_visible(self.plugins_count, plugins);
+        win32::set_visible(self.plugins_reload, plugins);
+        win32::set_visible(self.plugins_list, plugins);
+        win32::set_visible(self.plugins_detail, plugins);
     }
 }

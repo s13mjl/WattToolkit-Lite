@@ -20,6 +20,9 @@ pub struct AccelerateService {
 
 struct GroupsState {
     groups: Vec<AccelerateProjectGroup>,
+    /// The official groups before plugins are attached, so reloading plugins
+    /// does not have to fetch or read the manifest again.
+    base: Vec<AccelerateProjectGroup>,
     source: String,
     loaded_at: Option<SystemTime>,
 }
@@ -57,6 +60,7 @@ impl AccelerateService {
         Self {
             inner: Arc::new(RwLock::new(GroupsState {
                 groups: Vec::new(),
+                base: Vec::new(),
                 source: "none".into(),
                 loaded_at: None,
             })),
@@ -64,7 +68,12 @@ impl AccelerateService {
         }
     }
 
-    fn store(&self, groups: Vec<AccelerateProjectGroup>, source: &str) {
+    fn store_with_base(
+        &self,
+        groups: Vec<AccelerateProjectGroup>,
+        base: Vec<AccelerateProjectGroup>,
+        source: &str,
+    ) {
         let mut groups = groups;
         // The original's DTO bindings show a parent checkbox as the summary of
         // its children; derive that once here so a loaded manifest never shows
@@ -73,9 +82,30 @@ impl AccelerateService {
             g.recompute_enable();
         }
         let mut g = self.inner.write().unwrap();
-        g.groups = groups.clone();
+        g.groups = groups;
+        g.base = base;
         g.source = source.to_string();
         g.loaded_at = Some(SystemTime::now());
+    }
+
+    #[cfg(test)]
+    fn store(&self, groups: Vec<AccelerateProjectGroup>, source: &str) {
+        let base = groups.clone();
+        self.store_with_base(groups, base, source);
+    }
+
+    /// Attach the installed plugins to a copy of the official groups (which
+    /// also becomes the base for a later [`Self::reload_plugins`]) and return
+    /// the resulting list.
+    fn store_loaded(
+        &self,
+        base: Vec<AccelerateProjectGroup>,
+        source: &str,
+    ) -> Vec<AccelerateProjectGroup> {
+        let mut groups = base.clone();
+        crate::plugin::attach(&mut groups);
+        self.store_with_base(groups.clone(), base, source);
+        groups
     }
 
     /// Load groups: API first, then the newest readable cache, then built-in.
@@ -104,9 +134,7 @@ impl AccelerateService {
         if let Some(groups) = cached {
             return Ok(groups);
         }
-        let mut groups = data::built_in_groups();
-        crate::plugin::attach(&mut groups);
-        self.store(groups.clone(), "built-in");
+        let groups = self.store_loaded(data::built_in_groups(), "built-in");
         Ok(groups)
     }
 
@@ -119,9 +147,7 @@ impl AccelerateService {
         if let Some(groups) = self.load_cache_best() {
             return Ok(groups);
         }
-        let mut groups = data::built_in_groups();
-        crate::plugin::attach(&mut groups);
-        self.store(groups.clone(), "built-in");
+        let groups = self.store_loaded(data::built_in_groups(), "built-in");
         Ok(groups)
     }
 
@@ -156,9 +182,7 @@ impl AccelerateService {
         // The cache keeps the official list only; installed plugins are
         // attached for the runtime view after it has been written.
         self.save_cache(&groups);
-        let mut groups = groups;
-        crate::plugin::attach(&mut groups);
-        self.store(groups.clone(), "api");
+        let groups = self.store_loaded(groups, "api");
         Some(groups)
     }
 
@@ -230,9 +254,7 @@ impl AccelerateService {
                 path.display(),
                 groups.len()
             );
-            let mut groups = groups;
-            crate::plugin::attach(&mut groups);
-            self.store(groups.clone(), source);
+            let groups = self.store_loaded(groups, source);
             return Some(groups);
         }
         None
@@ -240,6 +262,25 @@ impl AccelerateService {
 
     pub fn groups(&self) -> Vec<AccelerateProjectGroup> {
         self.inner.read().unwrap().groups.clone()
+    }
+
+    /// Re-scan the plugins directory and rebuild the runtime list from the
+    /// official groups, returning the new list (and updating [`Self::groups`]).
+    /// Before any official list has been loaded (startup in flight) the stored
+    /// list is returned unchanged.
+    pub fn reload_plugins(&self) -> Vec<AccelerateProjectGroup> {
+        let (base, source) = {
+            let g = self.inner.read().unwrap();
+            if g.base.is_empty() {
+                return g.groups.clone();
+            }
+            (g.base.clone(), g.source.clone())
+        };
+        let mut groups = base.clone();
+        crate::plugin::attach(&mut groups);
+        // The manifest source stays what it was: only the plugin layer changed.
+        self.store_with_base(groups.clone(), base, &source);
+        groups
     }
 
     pub fn source(&self) -> String {

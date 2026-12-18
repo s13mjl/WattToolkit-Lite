@@ -177,6 +177,11 @@ pub(crate) unsafe fn ctl_color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT
         Gdi::SetBkColor(hdc, win32::rgb(33, 36, 43));
         return DARK_BRUSH.with(|b| b.get()) as LRESULT;
     }
+    if id == ids::PLUGINS_DETAIL {
+        Gdi::SetTextColor(hdc, 0);
+        Gdi::SetBkColor(hdc, 0x00FF_FFFF);
+        return Gdi::GetSysColorBrush(Gdi::COLOR_WINDOW) as LRESULT;
+    }
     if id == ids::STATUS {
         Gdi::SetTextColor(
             hdc,

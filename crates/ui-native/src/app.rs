@@ -53,6 +53,10 @@ pub struct App {
     pub main_tab: MainTab,
     pub acc_tab: AccTab,
     pub settings_tab: SettingsTab,
+    /// Installed plugins, shown on the 插件 page and refreshed by 「重新加载」.
+    pub plugins: Vec<wtlite_core::plugin::LoadedPlugin>,
+    /// Row of `plugins` selected in the list.
+    pub plugin_selected: usize,
     pub toast: Option<(String, Instant)>,
     pub running: bool,
     /// A start is in flight on its worker thread. `is_running()` stays false
@@ -148,6 +152,8 @@ impl App {
             main_tab: MainTab::Accelerator,
             acc_tab: AccTab::Platform,
             settings_tab: SettingsTab::General,
+            plugins: wtlite_core::plugin::load_installed(),
+            plugin_selected: 0,
             toast: None,
             running: false,
             starting: false,
@@ -192,11 +198,12 @@ impl App {
         self.ui.status = pages::label(h, "已停止", ss_status, ids::STATUS, self.fonts.ui);
         self.ui.main_tabs =
             controls::make_tabs(h, ids::MAIN_TABS, win32::Rect::default(), self.fonts.ui);
-        controls::tabs_add(self.ui.main_tabs, &["网络加速", "设置"]);
+        controls::tabs_add(self.ui.main_tabs, &["网络加速", "插件", "设置"]);
         controls::tabs_set_sel(self.ui.main_tabs, 0);
 
         pages::accelerator::build(self);
         pages::settings::build(self);
+        pages::plugins::build(self);
         win32::set_text(self.ui.logs_edit, "(空)");
         self.refresh_status();
         self.layout();
@@ -507,6 +514,7 @@ impl App {
                 self.logs_dirty = false;
                 pages::accelerator::refresh_logs(self);
             }
+            ids::PLUGINS_RELOAD => self.reload_plugins(),
             ids::NETTEST_START => pages::accelerator::start_nettest(self),
             ids::SCRIPT_ENABLE | ids::ACCEL_SCRIPT => {
                 let on = if id == ids::SCRIPT_ENABLE {
@@ -608,19 +616,26 @@ impl App {
         let id = controls::notify_id(lparam);
         if id == ids::MAIN_TABS && code == Controls::TCN_SELCHANGE {
             let tab = controls::tabs_sel(self.ui.main_tabs);
-            self.main_tab = if tab == 1 {
-                MainTab::Settings
-            } else {
-                MainTab::Accelerator
+            self.main_tab = match tab {
+                1 => MainTab::Plugins,
+                2 => MainTab::Settings,
+                _ => MainTab::Accelerator,
             };
-            if self.main_tab == MainTab::Settings {
-                pages::settings::sync(self);
-                self.layout();
-            } else {
-                pages::accelerator::update_mode_combo(self);
-                self.refresh_status();
-                self.layout();
-                self.refresh_active_acc_page();
+            match self.main_tab {
+                MainTab::Settings => {
+                    pages::settings::sync(self);
+                    self.layout();
+                }
+                MainTab::Plugins => {
+                    self.layout();
+                    pages::plugins::rebuild(self);
+                }
+                MainTab::Accelerator => {
+                    pages::accelerator::update_mode_combo(self);
+                    self.refresh_status();
+                    self.layout();
+                    self.refresh_active_acc_page();
+                }
             }
             return 0;
         }
@@ -653,6 +668,13 @@ impl App {
                 }
                 return 0;
             }
+        }
+        if id == ids::PLUGINS_LIST && code == Controls::LVN_ITEMCHANGED {
+            let info = &*(lparam as *const Controls::NMLISTVIEW);
+            if info.iItem >= 0 && info.uNewState & Controls::LVIS_SELECTED != 0 {
+                pages::plugins::on_select(self, info.iItem as usize);
+            }
+            return 0;
         }
         if id == ids::NETTEST_LIST && code == Controls::NM_CUSTOMDRAW {
             let cd = &mut *(lparam as *mut Controls::NMLVCUSTOMDRAW);
@@ -726,6 +748,40 @@ impl App {
         self.start_blocking_thread(mode);
         self.refresh_status();
         self.toast(format!("正在启动加速…（{}）", mode.display_name()));
+    }
+
+    /// Re-scan the plugins directory, swap the plugin groups into the
+    /// acceleration trees and refill the 插件 page. A running proxy keeps the
+    /// groups it started with, so the toast says a restart is needed.
+    pub unsafe fn reload_plugins(&mut self) {
+        let running = self.proxy.is_running() || self.starting;
+        let groups = self.accel.reload_plugins();
+        if !groups.is_empty() {
+            self.groups = groups;
+            state::apply_selection(
+                &mut self.groups,
+                &self.settings.proxy.support_proxy_services_status,
+            );
+            let ids = state::enabled_ids(&self.groups);
+            self.accel.apply_enabled(&ids);
+            self.settings.proxy.support_proxy_services_status = ids;
+            let _ = self.save_settings();
+            pages::accelerator::rebuild_platform(self);
+            pages::accelerator::rebuild_services(self);
+            pages::accelerator::sync_checks(self);
+        }
+        self.plugins = wtlite_core::plugin::load_installed();
+        if self.plugin_selected >= self.plugins.len() {
+            self.plugin_selected = 0;
+        }
+        pages::plugins::rebuild(self);
+        let count = self.plugins.len();
+        self.push_log(format!("[plugins] 已重新加载 {count} 个插件"));
+        if running {
+            self.toast(format!("已重新加载 {count} 个插件（重启加速后生效）"));
+        } else {
+            self.toast(format!("已重新加载 {count} 个插件"));
+        }
     }
 
     pub unsafe fn stop_accel(&mut self) {
@@ -857,6 +913,8 @@ impl App {
             main_tab: MainTab::Accelerator,
             acc_tab: AccTab::Platform,
             settings_tab: SettingsTab::General,
+            plugins: Vec::new(),
+            plugin_selected: 0,
             toast: None,
             running: false,
             starting: false,
@@ -1144,7 +1202,7 @@ mod layout_tests {
                     oh,
                     wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
                 );
-                for main in [MainTab::Accelerator, MainTab::Settings] {
+                for main in [MainTab::Accelerator, MainTab::Plugins, MainTab::Settings] {
                     for acc in [
                         AccTab::Platform,
                         AccTab::Services,
@@ -2145,7 +2203,7 @@ mod layout_tests {
             assert!(win32::text(app.ui.traffic_up).starts_with("上行流量"));
             assert!(win32::text(app.ui.traffic_down).starts_with("下行流量"));
             for (tabs, items) in [
-                (app.ui.main_tabs, 2isize),
+                (app.ui.main_tabs, 3isize),
                 (app.ui.acc_tabs, 6),
                 (app.ui.settings_tabs, 3),
             ] {
@@ -2167,7 +2225,7 @@ mod layout_tests {
                 "settings mode list"
             );
 
-            for main in [MainTab::Accelerator, MainTab::Settings] {
+            for main in [MainTab::Accelerator, MainTab::Plugins, MainTab::Settings] {
                 for (ai, acc) in ACC_TABS.iter().enumerate() {
                     for (si, set) in SET_TABS.iter().enumerate() {
                         app.main_tab = main;
@@ -2180,6 +2238,14 @@ mod layout_tests {
                             want.extend_from_slice(RIGHT_PANEL);
                             want.push("acc_tabs");
                             want.extend_from_slice(ACC_PAGES[ai]);
+                        } else if main == MainTab::Plugins {
+                            want.extend_from_slice(&[
+                                "plugins_heading",
+                                "plugins_count",
+                                "plugins_reload",
+                                "plugins_list",
+                                "plugins_detail",
+                            ]);
                         } else {
                             want.push("settings_tabs");
                             want.extend_from_slice(SET_PAGES[si]);
@@ -2696,10 +2762,19 @@ mod layout_tests {
             };
 
             // Settings: the settings strip shows, the accelerator one hides.
-            controls::tabs_set_sel(app.ui.main_tabs, 1);
+            controls::tabs_set_sel(app.ui.main_tabs, 2);
             notify(&mut app, ids::MAIN_TABS, Controls::TCN_SELCHANGE);
             assert_eq!(app.main_tab, MainTab::Settings);
             assert!(visible(app.ui.settings_tabs));
+            assert!(!visible(app.ui.acc_tabs));
+
+            // Plugins: its own controls show, everything else hides.
+            controls::tabs_set_sel(app.ui.main_tabs, 1);
+            notify(&mut app, ids::MAIN_TABS, Controls::TCN_SELCHANGE);
+            assert_eq!(app.main_tab, MainTab::Plugins);
+            assert!(visible(app.ui.plugins_list));
+            assert!(visible(app.ui.plugins_detail));
+            assert!(!visible(app.ui.settings_tabs));
             assert!(!visible(app.ui.acc_tabs));
 
             // Back to the accelerator, then pick the traffic sub-tab.
@@ -3381,7 +3456,14 @@ mod layout_tests {
                     });
                     let (main_tabs, acc_tabs, settings_tabs) =
                         with_app(|a| (a.ui.main_tabs, a.ui.acc_tabs, a.ui.settings_tabs)).unwrap();
-                    controls::tabs_set_sel(main_tabs, if main == MainTab::Settings { 1 } else { 0 });
+                    controls::tabs_set_sel(
+                        main_tabs,
+                        match main {
+                            MainTab::Accelerator => 0,
+                            MainTab::Plugins => 1,
+                            MainTab::Settings => 2,
+                        },
+                    );
                     controls::tabs_set_sel(
                         acc_tabs,
                         match acc {

@@ -1,6 +1,7 @@
 //! Page build helpers and the two top-level pages.
 
 pub mod accelerator;
+pub mod plugins;
 pub mod settings;
 
 use windows_sys::Win32::Foundation::HWND;
