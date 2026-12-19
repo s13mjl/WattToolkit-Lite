@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "wattoolkit-lite-native"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "embed-resource",
  "log",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "wattoolkit-lite-web"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "embed-resource",
  "log",
@@ -2626,7 +2626,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wtlite-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "wtlite-ui-common"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "env_logger",
  "image",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "wtlite-ui-native"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "log",
  "tokio",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "wtlite-ui-web"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "log",
  "serde",

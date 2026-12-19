@@ -1,6 +1,6 @@
 {
   "name": "watttoolkit-lite-web",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "Browser UI of WattToolkit-Lite; compiled into the executable by crates/ui/build.rs",
