@@ -466,8 +466,47 @@ fn scoped_listen(list: &str) -> String {
         .join(";")
 }
 
+/// `Steam 白山云CDN 修复` only works through its six `Redirect` children
+/// (`https://<sub>.st.dl.eccdnx.com` -> per-subdomain mirror, which rewrites
+/// `Host`). The parent alone is `ProxyType.Local` with
+/// `ForwardDomainNames`/`FakeServerName` = `store.cdn.queniuqe.com`: it keeps
+/// the original `Host` (`*.st.dl.eccdnx.com`), and that mirror answers every
+/// such Host with `403` / `X-Tengine-Error: non-existent domain`. The live API
+/// (2026-12-19) returns the entry with `Items: []`, so enabling it (a saved
+/// selection or a group tick) turns every Steam China CDN request on a page
+/// into a 403 and leaves the page without styles, scripts and images. Without
+/// children the entry can only break things, so it is dropped and the hosts
+/// stay direct; it returns by itself once the manifest carries the children
+/// again.
+fn is_childless_cdn_repair(proj: &AccelerateProject) -> bool {
+    if !proj.items.is_empty() || proj.proxy_type != ProxyType::Normal {
+        return false;
+    }
+    // A pinned IP (`ForwardDomainNames` parsing as one) or no forward at all is
+    // a different shape: it keeps the original Host on purpose and can work.
+    let Some(forward) = proj
+        .forward_domain_names
+        .as_deref()
+        .map(str::trim)
+        .filter(|forward| !forward.is_empty())
+    else {
+        return false;
+    };
+    if forward.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let mut patterns = proj
+        .match_domain_names
+        .split(';')
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .peekable();
+    patterns.peek().is_some()
+        && patterns.all(|pattern| pattern_host(pattern).as_deref() == Some("st.dl.eccdnx.com"))
+}
+
 fn scope_project(mut proj: AccelerateProject) -> Option<AccelerateProject> {
-    if !project_supported(&proj) {
+    if !project_supported(&proj) || is_childless_cdn_repair(&proj) {
         return None;
     }
     proj.listen_domain_names = scoped_listen(&proj.listen_domain_names);
@@ -576,6 +615,72 @@ mod tests {
             scoped[0].items[0].listen_domain_names,
             "github.com;1.2.3.4 raw.githubusercontent.com;*.github.com"
         );
+    }
+
+    /// The live API (2026-12-19) ships `Steam 白山云CDN 修复` with `Items: []`.
+    /// The remaining parent keeps the original `Host` and dials
+    /// `store.cdn.queniuqe.com`, which answers 403 for every
+    /// `*.st.dl.eccdnx.com` Host, so enabling it strips the store page of its
+    /// CSS/JS and images. The childless shape must be dropped; a manifest that
+    /// still carries the `Redirect` children (the built-in snapshot, the
+    /// original's cache) keeps the entry untouched.
+    #[test]
+    fn a_childless_cdn_repair_entry_is_dropped() {
+        let repair = |children: Vec<AccelerateProject>| {
+            Project::new(
+                "fa00e37f-d42d-4c34-ad5c-78c8656af769",
+                "Steam 白山云CDN 修复",
+                99,
+            )
+            .domains("*.st.dl.eccdnx.com")
+            .listen("media.st.dl.eccdnx.com")
+            .forward("store.cdn.queniuqe.com")
+            .sni("store.cdn.queniuqe.com")
+            .checked(false)
+            .children(children)
+            .done()
+        };
+        let steam_group = |proj| group("Steam 服务", 1, true, vec![proj]);
+
+        let scoped = scope_groups(vec![steam_group(repair(Vec::new()))]);
+        assert!(
+            scoped.is_empty(),
+            "the childless repair cannot work and must be dropped"
+        );
+
+        let child = Project::new(
+            "ec118c6d-4733-4cc9-b727-2258037e2418",
+            "Steam 媒体 修复项",
+            99,
+        )
+        .domains("https://media.st.dl.eccdnx.com")
+        .listen("media.st.dl.eccdnx.com")
+        .forward("media.cdn.queniuqe.com")
+        .redirect()
+        .ignore_cert(true)
+        .done();
+        let scoped = scope_groups(vec![steam_group(repair(vec![child]))]);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].items.len(), 1);
+        assert_eq!(scoped[0].items[0].items.len(), 1);
+
+        // The built-in snapshot carries the six children, so scoping keeps it.
+        let built_in = scope_groups(built_in_groups());
+        let steam = built_in.iter().find(|g| g.name == "Steam 服务").unwrap();
+        let cdn = steam
+            .items
+            .iter()
+            .find(|p| p.name == "Steam 白山云CDN 修复")
+            .unwrap();
+        assert_eq!(cdn.items.len(), 6);
+
+        // A redirect entry rewrites the Host and is not the broken shape.
+        let redirect = Project::new("cdn", "Steam 白山云CDN 修复", 99)
+            .domains("*.st.dl.eccdnx.com")
+            .forward("store.cdn.queniuqe.com")
+            .redirect()
+            .done();
+        assert_eq!(scope_groups(vec![steam_group(redirect)]).len(), 1);
     }
 
     #[test]
