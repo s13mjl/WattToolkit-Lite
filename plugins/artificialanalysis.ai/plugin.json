@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "ai.artificialanalysis",
+  "name": "Artificial Analysis",
+  "version": "1.0.0",
+  "description": "Artificial Analysis 网站加速：主域名默认解析到不可达的 Vercel 地址，改为连接可达的 Vercel 边缘 IP 并携带正确 SNI。",
+  "author": "WattToolkit-Lite plugins",
+  "homepage": "https://artificialanalysis.ai",
+  "order": 0,
+  "groups": [
+    {
+      "name": "Artificial Analysis",
+      "order": 0,
+      "items": [
+        {
+          "id": "site",
+          "name": "Artificial Analysis 网站",
+          "domains": ["artificialanalysis.ai", "www.artificialanalysis.ai"],
+          "forward": "76.76.21.98",
+          "ipAddress": [
+            "76.76.21.9",
+            "76.76.21.61",
+            "66.33.60.67",
+            "64.29.17.65",
+            "216.150.1.1",
+            "216.198.79.1"
+          ],
+          "sni": "@domain",
+          "checked": true,
+          "order": 0
+        }
+      ]
+    }
+  ]
+}
