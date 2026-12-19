@@ -10,7 +10,8 @@ WattToolkit-Lite 是一个使用 Rust 重写 [WattToolkit (Steam++)](https://git
 | 文件 | 说明 |
 |---|---|
 | `WattToolkit-Lite-<版本>-win-x64.zip` | **推荐**：主程序 + WinDivert 运行时（DNS 拦截模式需要），解压即用 |
-| `wattoolkit-lite-native.exe` | 仅主程序（若已有 WinDivert.dll 时可单独下载） |
+| `wattoolkit-lite-native.exe` | 原生界面主程序（若已有 WinDivert.dll 时可单独下载） |
+| `wattoolkit-lite-web.exe` | 浏览器界面主程序（若已有 WinDivert.dll 时可单独下载） |
 
 > 仓库不再跟踪编译产物，`dist/` 已加入 `.gitignore`。
 
