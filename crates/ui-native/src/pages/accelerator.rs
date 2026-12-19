@@ -156,12 +156,12 @@ pub unsafe fn rebuild_platform(app: &mut App) {
     // A rebuild replaces the rows of a tree the user may already be looking at:
     // the fetched manifest arrives a moment after startup, and a rebuild used to
     // reopen every group and jump the view back to the first row under the
-    // user's hands. Keep the rows that were closed - new rows start open like
-    // every other - and the row that was at the top of the view.
-    let mut closed: HashSet<String> = HashSet::new();
+    // user's hands. Every row starts collapsed; keep the rows the user opened
+    // open, and the row that was at the top of the view.
+    let mut opened: HashSet<String> = HashSet::new();
     for (item, node) in &app.platform_nodes {
-        if !controls::tree_expanded(tree, *item) {
-            closed.insert(row_key(node));
+        if controls::tree_expanded(tree, *item) {
+            opened.insert(row_key(node));
         }
     }
     let top = app
@@ -192,13 +192,13 @@ pub unsafe fn rebuild_platform(app: &mut App) {
                 p,
                 &mut app.platform_nodes,
                 &mut app.platform_leaves,
-                &closed,
+                &opened,
             );
         }
-        // The previous UI had every group open by default (`collapsed` empty meant
-        // "all expanded"). Expanding only now, once the children exist, is also
-        // the only way the state sticks: an item without children cannot expand.
-        if !closed.contains(&row_key(&NodeRef::Group(g.name.clone()))) {
+        // Groups start collapsed; only a row the user opened is reopened.
+        // Expanding only now, once the children exist, is also the only way the
+        // state sticks: an item without children cannot expand.
+        if opened.contains(&row_key(&NodeRef::Group(g.name.clone()))) {
             controls::tree_expand(tree, group_item);
         }
     }
@@ -233,7 +233,7 @@ unsafe fn insert_project(
     p: &AccelerateProject,
     nodes: &mut HashMap<isize, NodeRef>,
     leaves: &mut HashMap<String, HTREEITEM>,
-    closed: &HashSet<String>,
+    opened: &HashSet<String>,
 ) {
     if p.items.is_empty() {
         let label = format!(
@@ -263,10 +263,10 @@ unsafe fn insert_project(
             nodes.insert(item, NodeRef::Container(p.id.clone()));
         }
         for c in &p.items {
-            insert_project(tree, item, c, nodes, leaves, closed);
+            insert_project(tree, item, c, nodes, leaves, opened);
         }
-        // Containers were `default_open(true)` in the previous UI.
-        if !closed.contains(&row_key(&NodeRef::Container(p.id.clone()))) {
+        // Containers start collapsed too; only a row the user opened is reopened.
+        if opened.contains(&row_key(&NodeRef::Container(p.id.clone()))) {
             controls::tree_expand(tree, item);
         }
     }
@@ -281,12 +281,13 @@ pub unsafe fn rebuild_services(app: &mut App) {
     controls::tree_clear(tree);
     app.services_leaves.clear();
     app.service_groups.clear();
-    // Same as the platform tree: a rebuild must not reopen a group the user
-    // closed, nor move the view away from the row they were reading.
-    let mut closed: HashSet<String> = HashSet::new();
+    // Same as the platform tree: a rebuild keeps a group the user opened open,
+    // every other group starts collapsed, and it does not move the view away
+    // from the row the user was reading.
+    let mut opened: HashSet<String> = HashSet::new();
     for (name, item) in &app.service_groups {
-        if !controls::tree_expanded(tree, *item) {
-            closed.insert(name.clone());
+        if controls::tree_expanded(tree, *item) {
+            opened.insert(name.clone());
         }
     }
     // Keyed by the leaf's id, not by the handle: the rebuild replaces every
@@ -312,9 +313,8 @@ pub unsafe fn rebuild_services(app: &mut App) {
         for p in &g.items {
             insert_service_leaves(tree, group_item, p, &mut app.services_leaves);
         }
-        // Every group is a plain header here, so it has to be open or the whole
-        // service list is just group names.
-        if !closed.contains(&g.name) {
+        // Groups start collapsed; only the ones the user opened are expanded.
+        if opened.contains(&g.name) {
             controls::tree_expand(tree, group_item);
         }
     }

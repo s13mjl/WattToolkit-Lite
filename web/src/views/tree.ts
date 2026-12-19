@@ -26,12 +26,12 @@ interface Row {
 
 /** The two acceleration trees. A row's box means "every leaf below me is on",
  * a partly enabled row shows an empty box, and ticking it switches the rest on
- * - the semantics of the old tree control, kept. Rows the user closed stay
- * closed across a rebuild. */
+ * - the semantics of the old tree control, kept. Every branch starts collapsed,
+ * and rows the user opened stay open across a rebuild. */
 abstract class TreeView {
   readonly el: HTMLElement;
   protected readonly body: HTMLElement;
-  private readonly collapsed = new Set<string>();
+  private readonly expanded = new Set<string>();
   private readonly pending = new Set<string>();
   private last: Tree | null = null;
 
@@ -57,11 +57,11 @@ abstract class TreeView {
 
   protected row(row: Row, depth: number): HTMLElement {
     const hasChildren = row.children.length > 0;
-    const expanded = !this.collapsed.has(row.key);
+    const expanded = this.expanded.has(row.key);
     const toggle = hasChildren
       ? () => {
-          if (this.collapsed.has(row.key)) this.collapsed.delete(row.key);
-          else this.collapsed.add(row.key);
+          if (this.expanded.has(row.key)) this.expanded.delete(row.key);
+          else this.expanded.add(row.key);
           if (this.last) this.render(this.last);
         }
       : null;

@@ -1858,7 +1858,7 @@ mod layout_tests {
                 seen.len(),
                 check_changes.len()
             );
-            assert!(!expanded, "a row that was open is closed by its glyph");
+            assert!(expanded, "a row that was closed is opened by its glyph");
             assert!(
                 check_changes.is_empty(),
                 "opening a row reported a check change: {check_changes:?}"
@@ -2032,11 +2032,11 @@ mod layout_tests {
     }
 
     /// The fetched manifest arrives a moment after startup and rebuilds both
-    /// trees. A rebuild must not reopen a group the user closed, nor throw the
-    /// view back to the first row - that is the tree jumping under the user's
-    /// hands right after they open or close a group.
+    /// trees. A rebuild must keep the group the user opened open and the closed
+    /// ones closed, and must not throw the view back to the first row - that is
+    /// the tree jumping under the user's hands right after they open a group.
     #[test]
-    fn a_rebuilt_tree_keeps_its_closed_rows_and_its_view() {
+    fn a_rebuilt_tree_keeps_its_open_rows_and_its_view() {
         unsafe {
             ensure_test_class();
             let class = win32::wide("WtliteLayoutTest");
@@ -2068,12 +2068,19 @@ mod layout_tests {
                     | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
             );
             let tree = app.ui.platform_tree;
+            let first = app.groups[0].name.clone();
             let last = app.groups[app.groups.len() - 1].name.clone();
-            let item = app.platform_groups[&last];
-            wm::SendMessageW(tree, Controls::TVM_EXPAND, Controls::TVE_COLLAPSE as usize, item);
-            // One line down, so the row at the top is not the first row either -
-            // otherwise "kept the view" would be satisfied by scrolling to the
-            // top.
+            let first_item = app.platform_groups[&first];
+            let last_item = app.platform_groups[&last];
+            assert!(
+                !controls::tree_expanded(tree, first_item)
+                    && !controls::tree_expanded(tree, last_item),
+                "every group starts collapsed"
+            );
+            // Open the last group, leave the first one closed: the rebuild has to
+            // remember both. Its children give the view something to scroll to, so
+            // the top row is no longer the first row.
+            controls::tree_expand(tree, last_item);
             wm::SendMessageW(tree, wm::WM_VSCROLL, wm::SB_LINEDOWN as usize, 0);
             let top_before = app
                 .platform_nodes
@@ -2083,10 +2090,15 @@ mod layout_tests {
 
             pages::accelerator::rebuild_platform(&mut app);
 
+            let first_item = app.platform_groups[&first];
             let last_item = app.platform_groups[&last];
             assert!(
-                !controls::tree_expanded(tree, last_item),
-                "the group the user closed is still closed after the rebuild"
+                !controls::tree_expanded(tree, first_item),
+                "the group that was closed is still closed after the rebuild"
+            );
+            assert!(
+                controls::tree_expanded(tree, last_item),
+                "the group the user opened is still open after the rebuild"
             );
             let top_after = app
                 .platform_nodes
@@ -3035,6 +3047,60 @@ mod layout_tests {
         }
     }
 
+    /// Both trees open with every branch collapsed: a fresh start shows only
+    /// the top-level group rows, not every leaf underneath. Rebuilding is the
+    /// only path that may reopen rows, and only ones the user opened.
+    #[test]
+    fn the_trees_start_collapsed() {
+        unsafe {
+            let class = win32::wide("WtliteLayoutTest");
+            ensure_test_class();
+            let (ow, oh) = win32::adjusted_window_size(960, 680, 96);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                wm::WS_POPUP,
+                -4000,
+                -4000,
+                ow,
+                oh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win32::hinstance(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
+            app.build_ui();
+            let platform = app.ui.platform_tree;
+            assert!(!app.platform_groups.is_empty(), "the manifest has groups");
+            for (name, item) in &app.platform_groups {
+                assert!(
+                    !controls::tree_expanded(platform, *item),
+                    "platform group {name} starts collapsed"
+                );
+            }
+            for (item, node) in &app.platform_nodes {
+                if let NodeRef::Container(id) = node {
+                    assert!(
+                        !controls::tree_expanded(platform, *item),
+                        "platform container {id} starts collapsed"
+                    );
+                }
+            }
+            let services = app.ui.services_tree;
+            assert!(!app.service_groups.is_empty(), "the services have groups");
+            for (name, item) in &app.service_groups {
+                assert!(
+                    !controls::tree_expanded(services, *item),
+                    "services group {name} starts collapsed"
+                );
+            }
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
     /// The services tree stays hidden until its tab is opened, and a check-box tree
     /// builds its state image list on its first paint - which drops every check
     /// image set while it was hidden. The page then showed all boxes empty while
@@ -3216,6 +3282,21 @@ mod layout_tests {
         assert!(!hwnd.is_null(), "CreateWindowExW failed");
         let mut app = App::for_test(hwnd, 96, wtlite_core::data::built_in_groups());
         app.build_ui();
+        // The pixel tests click leaf rows; open every platform branch so leaves
+        // are on screen (the collapsed startup state has its own test).
+        let tree = app.ui.platform_tree;
+        for item in app.platform_groups.values() {
+            controls::tree_expand(tree, *item);
+        }
+        let containers: Vec<isize> = app
+            .platform_nodes
+            .iter()
+            .filter(|(_, node)| matches!(node, NodeRef::Container(_)))
+            .map(|(item, _)| *item)
+            .collect();
+        for item in containers {
+            controls::tree_expand(tree, item);
+        }
         wm::ShowWindow(hwnd, wm::SW_SHOWNA);
         // A tree only paints the selected row while its window is the active one,
         // which is the state a real click leaves behind.
