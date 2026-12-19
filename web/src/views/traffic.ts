@@ -164,17 +164,31 @@ export class TrafficView {
     const series = (values: number[], stroke: string): void => {
       const count = values.length;
       if (count < 2) return;
+      const points = values.map((value, i) => {
+        const x = left + (i * plotWidth) / (count - 1);
+        const ratio = chart.ceiling > 0 ? value / chart.ceiling : 0;
+        const y = bottom - Math.min(1, Math.max(0, ratio)) * plotHeight;
+        return { x, y };
+      });
       ctx.strokeStyle = stroke;
       ctx.lineWidth = 2;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const x = left + (i * plotWidth) / (count - 1);
-        const ratio = chart.ceiling > 0 ? values[i] / chart.ceiling : 0;
-        const y = bottom - Math.min(1, Math.max(0, ratio)) * plotHeight;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      ctx.moveTo(points[0].x, points[0].y);
+      // Catmull-Rom spline converted to cubic Bezier segments: the curve passes
+      // through every sample while rounding the corners between them.
+      const clampY = (y: number): number => Math.min(bottom, Math.max(top, y));
+      for (let i = 0; i < count - 1; i++) {
+        const p0 = points[Math.max(0, i - 1)];
+        const p1 = points[i];
+        const p2 = points[i + 1];
+        const p3 = points[Math.min(count - 1, i + 2)];
+        const c1x = p1.x + (p2.x - p0.x) / 6;
+        const c1y = clampY(p1.y + (p2.y - p0.y) / 6);
+        const c2x = p2.x - (p3.x - p1.x) / 6;
+        const c2y = clampY(p2.y - (p3.y - p1.y) / 6);
+        ctx.bezierCurveTo(c1x, c1y, c2x, c2y, p2.x, p2.y);
       }
       ctx.stroke();
     };
